@@ -75,6 +75,8 @@ pub struct River {
     pub name: String,
     pub cells: Vec<usize>,
     pub length: f64,
+    pub parent: u32,
+    pub basin: u32,
     pub removed: bool,
 }
 
@@ -774,32 +776,123 @@ impl MapData {
         }
         lines[self.culture_line - 6] = serde_json::to_string(&Value::Array(raw_cultures))?;
 
-        // Rivers/routes: rename + tombstone only, other fields preserved.
-        let mut raw_rivers = self.raw_rivers.clone();
-        for entry in raw_rivers.iter_mut() {
+        // Rivers/routes: Azgaar has no tombstone for these - deletion is
+        // filtering the entry out of the array (ids keep their gaps, as in
+        // ARE itself), clearing cell river/flux/confluence refs, lake
+        // inlets/outlet, and rebuilding cell route links. Verified against
+        // Azgaar source (Rivers.remove / Routes.remove / save.ts) and by
+        // reloading an edited file in Azgaar v1.163.2: a `removed:true`
+        // entry resurrects, a filtered entry stays deleted.
+        let removed_rivers: std::collections::HashSet<u32> =
+            self.rivers.iter().filter(|r| r.removed).map(|r| r.id).collect();
+        let removed_routes: std::collections::HashSet<u32> =
+            self.routes.iter().filter(|r| r.removed).map(|r| r.id).collect();
+        let mut raw_rivers: Vec<Value> = Vec::new();
+        for mut entry in self.raw_rivers.clone() {
             if let Some(id) = entry["i"].as_u64() {
+                if removed_rivers.contains(&(id as u32)) { continue; }
                 if let Some(r) = self.rivers.iter().find(|r| r.id as u64 == id) {
                     entry["name"] = Value::String(r.name.clone());
-                    if r.removed { entry["removed"] = Value::Bool(true); }
-                    else if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
                 }
             }
+            raw_rivers.push(entry);
         }
         if self.rivers_line < lines.len() {
             lines[self.rivers_line] = serde_json::to_string(&Value::Array(raw_rivers))?;
         }
-        let mut raw_routes = self.raw_routes.clone();
-        for entry in raw_routes.iter_mut() {
+        let mut raw_routes: Vec<Value> = Vec::new();
+        for mut entry in self.raw_routes.clone() {
             if let Some(id) = entry["i"].as_u64() {
+                if removed_routes.contains(&(id as u32)) { continue; }
                 if let Some(r) = self.routes.iter().find(|r| r.id as u64 == id) {
                     entry["name"] = Value::String(r.name.clone());
-                    if r.removed { entry["removed"] = Value::Bool(true); }
-                    else if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                }
+            }
+            raw_routes.push(entry);
+        }
+        if self.routes_line < lines.len() {
+            lines[self.routes_line] = serde_json::to_string(&Value::Array(raw_routes.clone()))?;
+        }
+        if !removed_rivers.is_empty() {
+            // pack.cells.r / fl / conf are records +16/+14/+12 from grid;
+            // grid precipitation (+2) is what Azgaar resets flux to.
+            let grid_prec = csv_f64(&lines[self.grid_h_line + 1]);
+            for offset in [16usize] {
+                let idx = self.state_line - 19 + offset;
+                if idx >= lines.len() { continue; }
+                let mut arr = csv_f64(&lines[idx]);
+                if arr.len() != self.cells.len() { continue; }
+                if offset == 16 {
+                    for v in arr.iter_mut() {
+                        if removed_rivers.contains(&(*v as u32)) { *v = 0.0; }
+                    }
+                }
+                lines[idx] = arr.iter().map(|v| {
+                    if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
+                }).collect::<Vec<_>>().join(",");
+            }
+            // fl/conf cleared where the river was removed: recompute from
+            // the original r record before it was rewritten above is not
+            // possible here, so use river cell lists instead.
+            let dead_cells: std::collections::HashSet<usize> = self.rivers.iter()
+                .filter(|r| r.removed).flat_map(|r| r.cells.iter().copied()).collect();
+            for offset in [14usize, 12] {
+                let idx = self.state_line - 19 + offset;
+                if idx >= lines.len() { continue; }
+                let mut arr = csv_f64(&lines[idx]);
+                if arr.len() != self.cells.len() { continue; }
+                for &i in &dead_cells {
+                    if i < arr.len() {
+                        arr[i] = if offset == 14 {
+                            self.cells.get(i).and_then(|c| grid_prec.get(c.grid).copied()).unwrap_or(0.0)
+                        } else { 0.0 };
+                    }
+                }
+                lines[idx] = arr.iter().map(|v| {
+                    if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
+                }).collect::<Vec<_>>().join(",");
+            }
+            // Lakes forget removed rivers (pack.features, record +6).
+            let fidx = self.state_line - 19 + 6;
+            if fidx < lines.len() {
+                if let Ok(mut feats) = serde_json::from_str::<Value>(&lines[fidx]) {
+                    if let Some(arr) = feats.as_array_mut() {
+                        for f in arr.iter_mut() {
+                            if let Some(inlets) = f.get_mut("inlets").and_then(|v| v.as_array_mut()) {
+                                inlets.retain(|v| !removed_rivers.contains(&(v.as_u64().unwrap_or(0) as u32)));
+                            }
+                            if f.get("outlet").and_then(|v| v.as_u64())
+                                .map(|o| removed_rivers.contains(&(o as u32))).unwrap_or(false) {
+                                f["outlet"] = Value::from(0);
+                            }
+                        }
+                    }
+                    lines[fidx] = serde_json::to_string(&feats)?;
                 }
             }
         }
-        if self.routes_line < lines.len() {
-            lines[self.routes_line] = serde_json::to_string(&Value::Array(raw_routes))?;
+        if !removed_routes.is_empty() {
+            // Rebuild pack.cells.routes links from surviving routes'
+            // point cells, exactly like Azgaar Routes.buildLinks.
+            let mut links: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+            for entry in &raw_routes {
+                let rid = entry["i"].as_u64().unwrap_or(0) as u32;
+                let cells: Vec<u64> = entry["points"].as_array().map(|pts| {
+                    pts.iter().filter_map(|p| p[2].as_u64()).collect()
+                }).unwrap_or_default();
+                for w in cells.windows(2) {
+                    if w[0] != w[1] {
+                        links.entry(w[0].to_string()).or_default().insert(w[1].to_string(), rid);
+                        links.entry(w[1].to_string()).or_default().insert(w[0].to_string(), rid);
+                    }
+                }
+            }
+            let idx = self.state_line - 19 + 30;
+            if idx < lines.len() {
+                lines[idx] = serde_json::to_string(&links)?;
+            }
         }
 
         let text = lines.join("\r\n") + "\r\n";
@@ -811,9 +904,9 @@ impl MapData {
             || check.active_rivers().count() != self.active_rivers().count()
             || check.active_routes().count() != self.active_routes().count()
             || check.rivers.iter().any(|r| self.rivers.iter().find(|o| o.id == r.id)
-                .map(|o| o.name != r.name || o.removed != r.removed).unwrap_or(true))
+                .map(|o| o.name != r.name || o.removed).unwrap_or(true))
             || check.routes.iter().any(|r| self.routes.iter().find(|o| o.id == r.id)
-                .map(|o| o.name != r.name || o.removed != r.removed).unwrap_or(true))
+                .map(|o| o.name != r.name || o.removed).unwrap_or(true))
             || check.integrity_error().is_some()
         {
             return Err(MapError::Format(
@@ -925,10 +1018,13 @@ impl MapData {
             c.color = col; true
         } else { false }
     }
+    /// Azgaar Rivers.remove: the river plus every tributary (parent/basin).
     pub fn delete_river(&mut self, id: u32) -> bool {
-        if let Some(r) = self.rivers.iter_mut().find(|r| r.id == id && !r.removed) {
-            r.removed = true; true
-        } else { false }
+        if !self.rivers.iter().any(|r| r.id == id && !r.removed) { return false; }
+        for r in self.rivers.iter_mut() {
+            if r.id == id || r.parent == id || r.basin == id { r.removed = true; }
+        }
+        true
     }
     pub fn delete_route(&mut self, id: u32) -> bool {
         if let Some(r) = self.routes.iter_mut().find(|r| r.id == id && !r.removed) {
@@ -1290,6 +1386,8 @@ fn parse_rivers(line: &str) -> Result<Vec<River>> {
                 .map(|a| a.iter().filter_map(|c| c.as_u64().map(|c| c as usize)).collect())
                 .unwrap_or_default(),
             length: r["length"].as_f64().unwrap_or(0.0),
+            parent: r["parent"].as_u64().unwrap_or(0) as u32,
+            basin: r["basin"].as_u64().unwrap_or(0) as u32,
             removed: r["removed"].as_bool().unwrap_or(false),
         })
         .collect())
@@ -1462,9 +1560,36 @@ mod tests {
         map.save(&out).unwrap();
         let re = MapData::load(&out).unwrap();
         assert_eq!(re.rivers.iter().find(|r| r.id == river_id).unwrap().name, "Testwater");
-        assert!(re.routes.iter().find(|r| r.id == route_id).unwrap().removed);
+        // Azgaar deletion = entry filtered out, id gap kept, no tombstone.
+        assert!(re.routes.iter().all(|r| r.id != route_id));
+        assert_eq!(re.routes.len(), 47);
         assert_eq!(re.active_routes().count(), 47);
+        let saved = std::fs::read_to_string(&out).unwrap();
+        assert!(!saved.contains("\"removed\":true,\"name\""));
+        // Cell route links no longer reference the deleted route.
+        let gl = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let links: Value = serde_json::from_str(saved.lines().nth(gl + 30).unwrap()).unwrap();
+        assert!(links.as_object().unwrap().values()
+            .all(|m| m.as_object().unwrap().values().all(|v| v.as_u64() != Some(route_id as u64))));
         assert_eq!(re.cultures.iter().find(|c| c.id == culture_id).unwrap().color, [0x0a, 0x1b, 0x2c]);
+        // River deletion cascades to tributaries and filters entries out.
+        let mut map2 = MapData::load(&path).unwrap();
+        let main = map2.rivers.iter().find(|r| r.parent == r.id
+            && map2.rivers.iter().any(|t| t.parent == r.id && t.id != r.id)).unwrap().id;
+        let before = map2.rivers.len();
+        assert!(map2.delete_river(main));
+        let gone = map2.rivers.iter().filter(|r| r.removed).count();
+        assert!(gone > 1, "tributaries cascade");
+        let out2 = std::env::temp_dir().join("fantasy-generator-river-delete.map");
+        map2.save(&out2).unwrap();
+        let re2 = MapData::load(&out2).unwrap();
+        assert_eq!(re2.rivers.len(), before - gone);
+        assert!(re2.rivers.iter().all(|r| r.id != main && r.parent != main && r.basin != main));
+        let saved2 = std::fs::read_to_string(&out2).unwrap();
+        let gl2 = saved2.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let rarr: Vec<u32> = saved2.lines().nth(gl2 + 16).unwrap()
+            .split(',').map(|v| v.parse().unwrap_or(0)).collect();
+        assert!(rarr.iter().all(|&v| v != main), "cell river refs cleared");
     }
 
     #[test]

@@ -105,15 +105,17 @@ fn main() -> ExitCode {
                 if let Some(r) = m.rivers.iter_mut().find(|r| !r.removed) {
                     r.name = format!("{}-Edited", r.name);
                 }
-                // Exercise tombstones: delete a river + a route, rename a route.
-                if let Some(r) = m.rivers.iter_mut().filter(|r| !r.removed).nth(1) {
-                    r.removed = true;
-                }
+                // Delete a leaf river (no tributaries) + a route: Azgaar
+                // deletion filters entries out, so counts drop by exactly 1.
+                let leaf = m.rivers.iter().filter(|r| !r.removed)
+                    .find(|r| !m.rivers.iter().any(|t| t.id != r.id && (t.parent == r.id || t.basin == r.id)))
+                    .map(|r| r.id);
+                if let Some(id) = leaf { m.delete_river(id); }
                 if let Some(r) = m.routes.iter_mut().find(|r| !r.removed) {
                     r.name = format!("{}-Edited", r.name);
                 }
-                if let Some(r) = m.routes.iter_mut().filter(|r| !r.removed).nth(1) {
-                    r.removed = true;
+                if let Some(id) = m.routes.iter().filter(|r| !r.removed).nth(1).map(|r| r.id) {
+                    m.delete_route(id);
                 }
                 m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
                 Ok(format!("painted {painted} cells, renamed capital+river+route, deleted 1 river + 1 route, saved {out}"))
