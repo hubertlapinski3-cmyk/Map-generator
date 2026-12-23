@@ -23,7 +23,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.15, pass 15):
+Working now (v0.19, pass 19):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -72,8 +72,10 @@ Working now (v0.15, pass 15):
   recomputes aggregates/poles (Azgaar redraws from data on load).
   Edited files reload-verified in Azgaar v1.163.2: paint/rename/
   delete, provinces+notes, biome paint, blank scaffold, state
-  forms/groups, river/route/culture creation (pass-14/15 reload
-  verification pending)
+  forms/groups, river/route/culture creation, climate/coords +
+  flip transform, generated names + label style (passes 12–15).
+  Pass-16–19 files are save/reload-verified locally; Azgaar
+  reload verification for those passes is pending
 - World editor: climate (equator/pole temperatures, precipitation,
   winds) + coordinates (lat/lon frame, map size/shifts), optional
   temperature/precipitation recompute and opt-in biome re-derivation
@@ -81,7 +83,6 @@ Working now (v0.15, pass 15):
 - Transform: flip/rotate (90°/180°/270°) with pack-cell permutation
   + reference remapping, integrity + outline-spike checked, with
   undo — unlike Azgaar's destructive resample transform
-  (Azgaar reload of pass-14 files pending)
 - Relief icons layer (GUI/atlas/SVG): mountains/hills by height,
   trees/grass/swamp/dunes/cacti by biome icon pool + density,
   Azgaar type names, deterministic; derived live, sparser than
@@ -119,6 +120,38 @@ Working now (v0.15, pass 15):
   (far side hides), mesh is coast-smoothed and scene-cached;
   palette + 3D controls sit in a dedicated inspector panel.
   CLI: `--render3d in.map out.png atlas|true|globe|section`
+- Submap / resample (World modal + CLI `--crop` / `--resample`):
+  crop to a region at ×1/×2 density or resample the whole canvas
+  ×0.5/×2, Azgaar-style — a new grid is sampled from the old map
+  (coasts/borders shift ~a cell, heights smoothed at ×2), and
+  kingdoms/towns/cultures/provinces/rivers/routes intersecting
+  the region keep their ids, names and notes. Capitals that
+  leave the region are replaced by the largest remaining town,
+  or founded at the kingdom's most populous cell; rivers/routes
+  are clipped to their longest in-region run and re-joined;
+  lat/lon frame and distance scale follow the crop. Religions,
+  zones, markets, journeys and wars are cleared rather than left
+  stale. Integrity + outline-spike + save-preflight checked,
+  full-snapshot undo, and Save prompts for a new file so the
+  original is never overwritten by a submap
+
+## Feature matrix
+
+| Area | Status |
+|---|---|
+| Azgaar `.map` load/save | ✅ round-trip self-check, unknown lines preserved, reload-verified in Azgaar v1.163.2 through pass 15 |
+| Kingdoms / provinces / cultures / biomes | ✅ paint, fill, create, delete, forms/types/expansionism, exact-hex colours |
+| Towns | ✅ add/move/delete, population, capital, group, notes |
+| Rivers / routes | ✅ create by waypoints/points, edit course, delete cascade, groups, discharge width |
+| Heightmap | ✅ paint (coastline locked), 15-colour doodle import, blank-world scaffold |
+| World climate / coordinates | ✅ temps, precipitation, winds, lat/lon frame, optional recompute |
+| Transform | ✅ flip/rotate exact remap; ✅ submap crop + canvas resample (pass 19) |
+| Labels / names | ✅ declutter, per-group style saved to `.map`, culture-flavoured name generator |
+| Relief / palettes | ✅ derived icons + record write-back; 6 topography palettes exact-hex |
+| 3D | ✅ atlas / true-scale / on-Earth globe / cross-section, snapshot PNG |
+| Export | ✅ atlas PNG (legend), SVG (layer-aware), GeoJSON, JSON |
+| Generator (world creation) | ❌ later — scaffold + name generator only |
+| Religions / markers / military / emblems / wars / zones | 🚫 out of scope by design |
 
 ## Usage
 
@@ -128,6 +161,8 @@ cargo run -- --check path/to/map.map  # parse + summary
 cargo run -- --render path/to/map.map out.png
 cargo run -- --bench path/to/map.map
 cargo run -- --transform in.map out.map flip-h   # flip-v|rot90|rot180|rot270
+cargo run -- --crop in.map out.map 240 60 720 540 2   # submap x0 y0 x1 y1 [scale]
+cargo run -- --resample in.map out.map 0.5            # whole-canvas density
 cargo run -- --export-svg in.map out.svg         # also --export-geojson / --export-json
 cargo run -- --render3d in.map out.png atlas     # true|globe|section
 cargo run -- --palette-sheet in.map out.png      # ARE in every palette
@@ -138,7 +173,7 @@ MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
 
 ## Roadmap
 
-Editor passes 1–14 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
+Editor passes 1–19 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
 for the honest Azgaar-tool audit). Next: generator phase (rivers
 from drainage → cultures/settlements/states by 1300s rules →
 routes), then signed Mac/Windows installers once CI runs.

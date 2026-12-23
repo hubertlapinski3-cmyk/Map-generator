@@ -4,7 +4,8 @@ Editor first, generator later. Mac/Windows desktop, pure Rust + egui.
 Azgaar `.map` load **and** save compatibility is a hard requirement,
 verified by reloading edited files in Azgaar v1.163.2 (paint/rename/
 delete, provinces+notes, biome, blank scaffold, pass-12 forms/groups,
-pass-13 river/route/culture creation; pass-14/15 pending).
+pass-13 river/route/culture creation, pass-14 climate/transform,
+pass-15 names/labels; pass-16–19 Azgaar reload pending).
 Skip forever: religions, markers, military, emblems, events/wars, zones (event/hazard layer).
 
 ## Azgaar tool audit (pass 12, vs Azgaar source controllers/)
@@ -14,7 +15,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 
 | Azgaar area | FantasyGenerator | Notes |
 |---|---|---|
-| Heightmap editor (paint, image converter) | 🟡 | Height brush (coastline locked), 15-colour doodle import + apply + blank scaffold. No erase-to-ocean / resample |
+| Heightmap editor (paint, image converter) | 🟡 | Height brush (coastline locked), 15-colour doodle import + apply + blank scaffold. No erase-to-ocean |
 | Biomes editor + paint | ✅ | Paint/erase, Azgaar-verified. Opt-in FG Whittaker re-derive (pass 14, not Azgaar rules) |
 | Lakes / coastline / features overview | 🟡 | Lakes render + river-delete cleanup; no lake editor, no feature rename |
 | World editor (climate, coordinates) | 🟡 | **Equator/pole temps, precipitation, winds, lat/lon frame, map size/shifts editable; optional temp/precip recompute + opt-in biome re-derive** (pass 14). Precip pattern rescaled, not regenerated; no seasonal climate |
@@ -29,13 +30,13 @@ Map/country-creation tools only. Status is honest: ✅ done,
 | Style editor / presets | 🟡 | Fixed Islamabad atlas + dark editor, layer toggles incl. grid + legend + **relief icons** (pass 15), kingdom wash. No per-layer style editing beyond label style |
 | Labels | 🟡 | Collision-aware labels, inline rename, **per-group size/ink/halo saved to style record** (pass 15). No label paths/curved text |
 | Measure / cell info | 🟡 | Measure in real units; hover readout. No elevation profile |
-| Transform / submap / wrap tools | 🟡 | **Flip/rotate with pack permutation + reference remap, spike-checked, undoable** (pass 14, Azgaar reload pending). No resample/submap/wrap/shift/scale (Azgaar's transform is destructive resampling) |
+| Transform / submap / wrap tools | 🟡 | **Flip/rotate exact remap** (pass 14) + **submap crop / canvas resample** (pass 19: sampled grid, intersecting entities keep ids, capital promotion/founding, clipped rivers/routes, integrity+spike+save preflight, undo, Save-As prompt). No wrap/shift |
 | Export PNG / SVG / GeoJSON / JSON | ✅ | Atlas PNG with **labelled legend band**; SVG **honours layer toggles** (pass 13); GeoJSON, JSON. No tiles/print tiling |
 | Save/load .map, autosave, recent | ✅ | Atomic save, round-trip self-check, unknown lines preserved |
 | Religions / markers / military / emblems / wars / chronicle / zones | 🚫 | Hubert: skip (zones are event/hazard-adjacent) |
 | Generator (climate→rivers→cultures→states) | ❌ | Later, per spec. Heightmap scaffold is the seed |
 
-## Done so far (passes 1–15)
+## Done so far (passes 1–19)
 
 - [x] Exact pack geometry (JS Delaunator port, ARE outlines byte-exact)
 - [x] Editor shell: docked panels, grouped verb tools, segmented views,
@@ -50,12 +51,13 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Relief record write-back (preserve/regenerate), density/size, PNG river/route + SVG town labels, curated name stems, kingdom label mode (pass 16)
 - [x] 3D visualisation (atlas/true-scale/globe/cross-section) + topography palettes (pass 17)
 - [x] Exact palette rendering in Azgaar (no Ancient sepia/blur/opacity), globe backface culling + depth overlays, cached/smoother 3D mesh, dedicated palette/3D panel (pass 18)
-- [x] Azgaar reload verification for edit classes through pass 15 (pass 16/17 pending)
+- [x] Submap crop + canvas resample safe subset (pass 19)
+- [x] Azgaar reload verification for edit classes through pass 15 (pass 16–19 pending)
 
 ## Next candidates (in value order)
 
 - [ ] Burg citadel/walls flags; river widthFactor; route split/join
-- [ ] Resample/submap/shift/scale transform (destructive, own pass)
+- [ ] Wrap/shift transform
 - [ ] Generator phase: rivers from drainage, then cultures/settlements/states
 - [ ] Signed Mac/Windows installers (needs push + CI first)
 

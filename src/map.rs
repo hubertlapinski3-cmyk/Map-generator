@@ -448,6 +448,26 @@ fn voronoi_neighbors(
     )
 }
 
+/// What a crop/resample kept (for GUI/CLI status + tests).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubmapReport {
+    pub width: f64, pub height: f64,
+    pub cells: usize, pub land: usize,
+    pub states: usize, pub burgs: usize, pub cultures: usize,
+    pub provinces: usize, pub rivers: usize, pub routes: usize,
+    pub founded_capitals: usize,
+}
+impl SubmapReport {
+    pub fn summary(&self) -> String {
+        format!("{:.0}×{:.0}, {} cells ({} land), {} kingdoms, {} towns, {} cultures, {} provinces, {} rivers, {} routes{}",
+            self.width, self.height, self.cells, self.land, self.states,
+            self.burgs, self.cultures, self.provinces, self.rivers, self.routes,
+            if self.founded_capitals > 0 {
+                format!(", {} founded capital(s)", self.founded_capitals)
+            } else { String::new() })
+    }
+}
+
 impl MapData {
     pub fn load(path: &Path) -> Result<MapData> {
         let text = std::fs::read_to_string(path)?;
@@ -2833,6 +2853,957 @@ impl MapData {
         }
         map.geometry_dirty = true;
         Ok(map)
+    }
+
+
+    /// Crop to a rectangle (map coordinates) at `scale` output px
+    /// per input px (1 = same density, 2 = Azgaar-style ×2 submap).
+    /// Entities intersecting the region are preserved with their
+    /// ids; everything outside is tombstoned/filtered exactly as
+    /// Azgaar deletion does. Undo is the caller's full snapshot.
+    pub fn cropped(&self, x0: f64, y0: f64, x1: f64, y1: f64, scale: f64)
+        -> Result<(MapData, SubmapReport)> {
+        self.resample_region(x0, y0, x1, y1, scale, true)
+    }
+
+    /// Resample the whole canvas at `scale` (0.5 = half density,
+    /// 2 = double density, same world extent and km scale).
+    pub fn resampled(&self, scale: f64) -> Result<(MapData, SubmapReport)> {
+        self.resample_region(0.0, 0.0, self.width, self.height, scale, false)
+    }
+
+    fn resample_region(&self, x0: f64, y0: f64, x1: f64, y1: f64,
+                       scale: f64, submap: bool) -> Result<(MapData, SubmapReport)> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let bad = |m: String| MapError::Format(m);
+        if self.lines.len() <= self.grid_line + 50 {
+            return Err(bad("submap aborted: map record layout too short".into()));
+        }
+        if ![x0, y0, x1, y1, scale].iter().all(|v| v.is_finite())
+            || !(0.25..=4.0).contains(&scale) {
+            return Err(bad("submap aborted: bad rectangle or scale (0.25–4)".into()));
+        }
+        let (x0, y0) = (x0.clamp(0.0, self.width), y0.clamp(0.0, self.height));
+        let (x1, y1) = (x1.clamp(0.0, self.width), y1.clamp(0.0, self.height));
+        if x1 - x0 < self.spacing * 4.0 || y1 - y0 < self.spacing * 4.0 {
+            return Err(bad("submap aborted: region smaller than 4 cells".into()));
+        }
+        let out_w = ((x1 - x0) * scale).round();
+        let out_h = ((y1 - y0) * scale).round();
+        if out_w < 64.0 || out_h < 64.0 || out_w > 4000.0 || out_h > 4000.0 {
+            return Err(bad(format!("submap aborted: output {out_w:.0}×{out_h:.0} out of range")));
+        }
+        let spacing = self.spacing;
+        let cells_x = ((out_w / spacing).round() as usize).max(4);
+        let cells_y = ((out_h / spacing).round() as usize).max(4);
+        if cells_x * cells_y > 60_000 {
+            return Err(bad("submap aborted: over 60k grid points (lower the scale)".into()));
+        }
+        // Nearest original pack cell, bucketed by spacing.
+        let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, c) in self.cells.iter().enumerate() {
+            buckets.entry(((c.x / spacing).floor() as i32,
+                           (c.y / spacing).floor() as i32)).or_default().push(i);
+        }
+        let nearest_pack = |sx: f64, sy: f64| -> usize {
+            let (bx, by) = ((sx / spacing).floor() as i32, (sy / spacing).floor() as i32);
+            let mut best = (f64::MAX, 0usize);
+            for ring in 0..64i32 {
+                for dx in -ring..=ring {
+                    for dy in -ring..=ring {
+                        if dx.abs() != ring && dy.abs() != ring { continue; }
+                        if let Some(v) = buckets.get(&(bx + dx, by + dy)) {
+                            for &i in v {
+                                let c = &self.cells[i];
+                                let d = (c.x - sx).powi(2) + (c.y - sy).powi(2);
+                                if d < best.0 { best = (d, i); }
+                            }
+                        }
+                    }
+                }
+                if best.0 < ((ring as f64) * spacing).powi(2) && ring > 0 { break; }
+            }
+            best.1
+        };
+        // New grid: deterministic jitter, Azgaar Grid.generate style.
+        let mut rng: u64 = 0x9e3779b97f4a7c15u64
+            ^ ((x0 * 100.0) as u64).wrapping_mul(0x100000001b3)
+            ^ ((y0 * 100.0) as u64).rotate_left(17)
+            ^ ((scale * 1000.0) as u64).rotate_left(31) | 1;
+        let mut next = move || {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(cells_x * cells_y);
+        for row in 0..cells_y {
+            for col in 0..cells_x {
+                let x = ((col as f64 + 0.5) * out_w / cells_x as f64
+                    + (next() - 0.5) * spacing * 0.9).clamp(1.0, out_w - 1.0);
+                let y = ((row as f64 + 0.5) * out_h / cells_y as f64
+                    + (next() - 0.5) * spacing * 0.9).clamp(1.0, out_h - 1.0);
+                points.push((round2(x), round2(y)));
+            }
+        }
+        let mut boundary: Vec<(f64, f64)> = Vec::new();
+        let step = spacing * 2.0;
+        let mut bx = 0.0;
+        while bx <= out_w { boundary.push((bx, -spacing)); boundary.push((bx, out_h + spacing)); bx += step; }
+        let mut by = 0.0;
+        while by <= out_h { boundary.push((-spacing, by)); boundary.push((out_w + spacing, by)); by += step; }
+        let src = |x: f64, y: f64| (x0 + x / scale, y0 + y / scale);
+        let n = points.len();
+        let mut heights = vec![0.0f64; n];
+        let mut temps = vec![10.0f64; n];
+        let mut precs = vec![4.0f64; n];
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let (sx, sy) = src(x, y);
+            let cell = &self.cells[nearest_pack(sx, sy)];
+            heights[i] = self.grid_heights.get(cell.grid).copied().unwrap_or(cell.height);
+            temps[i] = self.grid_temp.get(cell.grid).copied().unwrap_or(10.0);
+            precs[i] = self.grid_prec.get(cell.grid).copied().unwrap_or(4.0);
+        }
+        let (neigh, border, _) = voronoi_neighbors(&points, &boundary);
+        if scale >= 2.0 {
+            // Azgaar Resample.smoothHeightmap at scale >= 2.
+            let old = heights.clone();
+            for i in 0..n {
+                let mut sum = old[i];
+                for &j in &neigh[i] { sum += old[j]; }
+                let mean = sum / (neigh[i].len() + 1) as f64;
+                heights[i] = if old[i] < SEA_LEVEL { mean.min(SEA_LEVEL - 1.0) }
+                    else { mean.max(SEA_LEVEL) };
+            }
+        }
+        // Coast types + feature components (scaffold logic).
+        let mut types = vec![0i64; n];
+        let mut dist = vec![usize::MAX; n];
+        let mut queue: VecDeque<usize> = Default::default();
+        for i in 0..n {
+            if heights[i] >= SEA_LEVEL {
+                dist[i] = 0;
+                if neigh[i].iter().any(|&j| heights[j] < SEA_LEVEL) { types[i] = 1; }
+                queue.push_back(i);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for &v in &neigh[u] {
+                if dist[v] == usize::MAX {
+                    dist[v] = dist[u] + 1;
+                    if heights[v] < SEA_LEVEL {
+                        types[v] = if dist[v] <= 9 { -(dist[v] as i64) } else { 0 };
+                    }
+                    queue.push_back(v);
+                }
+            }
+        }
+        let mut feature_of = vec![0u32; n];
+        let mut features: Vec<Value> = vec![Value::from(0)];
+        for i in 0..n {
+            if feature_of[i] != 0 { continue; }
+            let land = heights[i] >= SEA_LEVEL;
+            let id = features.len() as u32;
+            let mut stack = vec![i];
+            feature_of[i] = id;
+            let mut cells = 0usize;
+            let mut touches = false;
+            while let Some(u) = stack.pop() {
+                cells += 1;
+                if border[u] { touches = true; }
+                for &v in &neigh[u] {
+                    if feature_of[v] == 0 && (heights[v] >= SEA_LEVEL) == land {
+                        feature_of[v] = id;
+                        stack.push(v);
+                    }
+                }
+            }
+            let (ftype, subtype) = if land { ("island", "continent") }
+                else if touches { ("ocean", "ocean") } else { ("lake", "freshwater") };
+            features.push(serde_json::json!({
+                "i": id, "type": ftype, "land": land, "border": touches,
+                "cells": cells, "firstCell": 0, "vertices": [], "area": 0,
+                "shoreline": [], "height": 0, "tags": [], "subtype": subtype,
+                "name": format!("{} {}", if land { "Landmass" }
+                    else if ftype == "lake" { "Lake" } else { "Ocean" }, id)
+            }));
+        }
+        // Pack reconstruction (parse rules) + sampled source cell.
+        let split2 = spacing * spacing;
+        let mut pack_grid: Vec<usize> = Vec::new();
+        let mut pack_pts: Vec<(f64, f64)> = Vec::new();
+        for i in 0..n {
+            let (h, t) = (heights[i], types[i] as f64);
+            if h < SEA_LEVEL && t != -1.0 && t != -2.0 { continue; }
+            if t == -2.0 {
+                let is_lake = features.get(feature_of[i] as usize)
+                    .and_then(|f| f["type"].as_str()) == Some("lake");
+                if i % 4 == 0 || is_lake { continue; }
+            }
+            pack_grid.push(i);
+            pack_pts.push(points[i]);
+            if (t == 1.0 || t == -1.0) && !border[i] {
+                for &e in &neigh[i] {
+                    if i > e || types[e] as f64 != t { continue; }
+                    let (x, y) = points[i];
+                    let (ex, ey) = points[e];
+                    if (y - ey).powi(2) + (x - ex).powi(2) < split2 { continue; }
+                    pack_grid.push(i);
+                    pack_pts.push((((x + ex) / 2.0 * 10.0).round() / 10.0,
+                                    ((y + ey) / 2.0 * 10.0).round() / 10.0));
+                }
+            }
+        }
+        let pack_n = pack_grid.len();
+        let pack_src: Vec<usize> = pack_pts.iter().map(|&(x, y)| {
+            let (sx, sy) = src(x, y);
+            nearest_pack(sx, sy)
+        }).collect();
+        let pack_land: Vec<bool> = pack_grid.iter()
+            .map(|&gi| heights[gi] >= SEA_LEVEL).collect();
+        if pack_land.iter().filter(|&&l| l).count() < 10 {
+            return Err(bad("submap aborted: region holds under 10 land cells".into()));
+        }
+        for (pi, &gi) in pack_grid.iter().enumerate() {
+            let fid = feature_of[gi] as usize;
+            if let Some(f) = features.get_mut(fid) {
+                let cur = f["packCells"].as_u64().unwrap_or(0);
+                if cur == 0 { f["firstCell"] = Value::from(pi); }
+                f["packCells"] = Value::from(cur + 1);
+            }
+        }
+        for f in features.iter_mut().skip(1) {
+            if let Some(o) = f.as_object_mut() {
+                let pc = o.remove("packCells").and_then(|v| v.as_u64()).unwrap_or(0);
+                o.insert("cells".into(), Value::from(pc));
+                o.insert("area".into(), Value::from(
+                    (pc as f64 * spacing * spacing / (scale * scale)) as u64));
+            }
+        }
+        let mut pack_features = features.clone();
+        {
+            let pack_feature: Vec<u32> = pack_grid.iter().map(|&gi| feature_of[gi]).collect();
+            let tri = pack_triangulation(&pack_pts, &boundary);
+            for f in pack_features.iter_mut().skip(1) {
+                let (fid, ftype) = (f["i"].as_u64().unwrap_or(0) as u32,
+                                    f["type"].as_str().unwrap_or("").to_string());
+                if ftype == "ocean" { continue; }
+                f["group"] = Value::String(
+                    if ftype == "lake" { "freshwater".into() } else { "sea_island".into() });
+                match feature_outline_tri(&tri, &pack_pts, &pack_feature, fid) {
+                    Some((start, raw)) => {
+                        let mut chain = clean_outline(&raw, &tri, &pack_pts,
+                                                      &pack_feature, fid, spacing);
+                        if chain.len() < 3 {
+                            return Err(bad(format!(
+                                "submap aborted: feature {fid} outline too short")));
+                        }
+                        if ftype == "lake" { chain.reverse(); }
+                        f["firstCell"] = Value::from(start);
+                        f["vertices"] = serde_json::json!(chain);
+                    }
+                    None => return Err(bad(format!(
+                        "submap aborted: feature {fid} outline failed"))),
+                }
+            }
+        }
+        // Sampled pack arrays.
+        let area_ratio = 1.0 / (scale * scale);
+        let sampled = |f: &dyn Fn(&Cell) -> f64| -> Vec<f64> {
+            pack_src.iter().map(|&s| f(&self.cells[s])).collect()
+        };
+        let mut state_arr = sampled(&|c| c.state as f64);
+        let mut culture_arr = sampled(&|c| c.culture as f64);
+        let mut biome_arr = sampled(&|c| c.biome as f64);
+        let mut province_arr = sampled(&|c| c.province as f64);
+        let mut pop_arr = sampled(&|c| c.population * area_ratio);
+        let flux_arr = sampled(&|c| c.flux);
+        for i in 0..pack_n {
+            if !pack_land[i] {
+                state_arr[i] = 0.0; culture_arr[i] = 0.0;
+                biome_arr[i] = 0.0; province_arr[i] = 0.0; pop_arr[i] = 0.0;
+            } else if biome_arr[i] == 0.0 {
+                biome_arr[i] = 6.0; // parse repair refines if needed
+            }
+            if province_arr[i] != 0.0 {
+                let ok = self.provinces.iter().any(|p| p.id as f64 == province_arr[i]
+                    && !p.removed && p.state as f64 == state_arr[i]);
+                if !ok { province_arr[i] = 0.0; }
+            }
+        }
+        let mut kept_states: HashSet<u32> = state_arr.iter()
+            .map(|&v| v as u32).filter(|&v| v != 0).collect();
+        let mut kept_cultures: HashSet<u32> = culture_arr.iter()
+            .map(|&v| v as u32).filter(|&v| v != 0).collect();
+        let kept_provinces: HashSet<u32> = province_arr.iter()
+            .map(|&v| v as u32).filter(|&v| v != 0).collect();
+        let inside = |x: f64, y: f64| x >= x0 && x <= x1 && y >= y0 && y <= y1;
+        let proj = |x: f64, y: f64| (round2((x - x0) * scale), round2((y - y0) * scale));
+        let nearest_new = |sx: f64, sy: f64| -> usize {
+            let (px, py) = proj(sx, sy);
+            pack_pts.iter().enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    ((a.0 - px).powi(2) + (a.1 - py).powi(2))
+                        .partial_cmp(&((b.0 - px).powi(2) + (b.1 - py).powi(2))).unwrap()
+                }).map(|(i, _)| i).unwrap_or(0)
+        };
+        // Burgs: inside by position or by cell (port on the edge).
+        let mut kept_burgs: HashSet<u32> = self.active_burgs()
+            .filter(|b| inside(b.x, b.y)
+                || self.cells.get(b.cell).map(|c| inside(c.x, c.y)).unwrap_or(false))
+            .map(|b| b.id).collect();
+        // Burg cells: nearest LAND cell (coastal burgs must not
+        // land on water after resampling), collisions resolved
+        // capital > population > id; losers relocate to a free
+        // land cell nearby or are dropped from the submap.
+        let mut burg_cells: HashMap<u32, usize> = HashMap::new();
+        {
+            let mut order: Vec<&Burg> = self.active_burgs()
+                .filter(|b| kept_burgs.contains(&b.id)).collect();
+            order.sort_by(|a, b| b.capital.cmp(&a.capital)
+                .then(b.population.partial_cmp(&a.population).unwrap())
+                .then(a.id.cmp(&b.id)));
+            let mut claimed: HashSet<usize> = HashSet::new();
+            let mut dropped: Vec<u32> = Vec::new();
+            for b in order {
+                let (px, py) = proj(b.x.clamp(x0, x1), b.y.clamp(y0, y1));
+                let mut cands: Vec<(f64, usize)> = pack_pts.iter().enumerate()
+                    .filter(|(i, _)| pack_land[*i])
+                    .map(|(i, &(x, y))| ((x - px).powi(2) + (y - py).powi(2), i))
+                    .filter(|(d, _)| *d <= (spacing * 3.0).powi(2))
+                    .collect();
+                cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                match cands.iter().find(|(_, i)| !claimed.contains(i)) {
+                    Some(&(_, cell)) => { claimed.insert(cell); burg_cells.insert(b.id, cell); }
+                    None => dropped.push(b.id),
+                }
+                // A burg keeps its kingdom/culture alive even if
+                // sampling missed their cells.
+                if b.state != 0 { kept_states.insert(b.state); }
+                if b.culture != 0 { kept_cultures.insert(b.culture); }
+            }
+            for id in dropped { kept_burgs.remove(&id); }
+            for b in self.active_burgs().filter(|b| kept_burgs.contains(&b.id)) {
+                if let Some(&cell) = burg_cells.get(&b.id) {
+                    if state_arr[cell] == 0.0 && b.state != 0 {
+                        state_arr[cell] = b.state as f64;
+                    }
+                    if culture_arr[cell] == 0.0 && b.culture != 0 {
+                        culture_arr[cell] = b.culture as f64;
+                    }
+                }
+            }
+        }
+        // Rivers: longest contiguous in-region run, remapped and
+        // neighbour-joined through the new pack graph.
+        let (new_neigh, _, _) = voronoi_neighbors(&pack_pts, &boundary);
+        let join_path = |a: usize, b: usize| -> Vec<usize> {
+            if a == b { return vec![a]; }
+            let mut prev = vec![usize::MAX; pack_n];
+            let mut q: VecDeque<usize> = VecDeque::from([a]);
+            prev[a] = a;
+            while let Some(u) = q.pop_front() {
+                if u == b { break; }
+                for &v in &new_neigh[u] {
+                    if prev[v] == usize::MAX { prev[v] = u; q.push_back(v); }
+                }
+            }
+            if prev[b] == usize::MAX { return vec![a, b]; }
+            let mut path = vec![b];
+            let mut cur = b;
+            while cur != a { cur = prev[cur]; path.push(cur); }
+            path.reverse();
+            path
+        };
+        let longest_run = |flags: &[bool]| -> (usize, usize) {
+            let (mut best, mut cur) = ((0usize, 0usize), (0usize, 0usize));
+            for (i, &f) in flags.iter().enumerate() {
+                if f {
+                    if cur.1 == 0 { cur.0 = i; }
+                    cur.1 += 1;
+                    if cur.1 > best.1 { best = cur; }
+                } else { cur.1 = 0; }
+            }
+            best
+        };
+        let mut river_courses: HashMap<u32, Vec<usize>> = HashMap::new();
+        for r in self.active_rivers() {
+            let flags: Vec<bool> = r.cells.iter()
+                .map(|&c| self.cells.get(c).map(|cell| inside(cell.x, cell.y))
+                    .unwrap_or(false)).collect();
+            let (start, len) = longest_run(&flags);
+            if len < 2 { continue; }
+            let mut course: Vec<usize> = Vec::new();
+            for &c in &r.cells[start..start + len] {
+                let cell = &self.cells[c];
+                let mapped = nearest_new(cell.x, cell.y);
+                if let Some(&last) = course.last() {
+                    if last == mapped { continue; }
+                    for step in join_path(last, mapped).into_iter().skip(1) {
+                        if course.last() != Some(&step) { course.push(step); }
+                    }
+                } else { course.push(mapped); }
+            }
+            // Truncate loops (join paths can revisit cells).
+            let mut dedup: Vec<usize> = Vec::new();
+            for c in course {
+                if let Some(pos) = dedup.iter().position(|&x| x == c) {
+                    dedup.truncate(pos + 1);
+                } else { dedup.push(c); }
+            }
+            if dedup.len() >= 2 { river_courses.insert(r.id, dedup); }
+        }
+        // Routes: longest contiguous in-region point run.
+        let mut route_points: HashMap<u32, Vec<((f64, f64), usize)>> = HashMap::new();
+        for r in self.active_routes() {
+            let flags: Vec<bool> = r.points.iter().map(|&(x, y)| inside(x, y)).collect();
+            let (start, len) = longest_run(&flags);
+            if len < 2 { continue; }
+            let mut pts: Vec<((f64, f64), usize)> = Vec::new();
+            for &(x, y) in &r.points[start..start + len] {
+                let cell = nearest_new(x, y);
+                if pts.last().map(|&(_, c)| c) == Some(cell) { continue; }
+                pts.push((proj(x, y), cell));
+            }
+            if pts.len() >= 2 { route_points.insert(r.id, pts); }
+        }
+        // Rewrite records.
+        let mut lines = self.lines.clone();
+        let gl = self.grid_line;
+        let parse_rec = |line: &str| -> Option<Value> {
+            // Sanitize lone surrogates (JS-written notes) like transform.
+            let mut clean = String::with_capacity(line.len());
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u'
+                    && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(code) = u32::from_str_radix(&line[i + 2..i + 6], 16) {
+                        if (0xD800..0xE000).contains(&code) {
+                            let paired = code < 0xDC00 && i + 11 < bytes.len()
+                                && bytes[i + 6] == b'\\' && bytes[i + 7] == b'u'
+                                && bytes[i + 8..i + 12].iter().all(|b| b.is_ascii_hexdigit())
+                                && u32::from_str_radix(&line[i + 8..i + 12], 16)
+                                    .map(|c| (0xDC00..0xE000).contains(&c)).unwrap_or(false);
+                            if !paired { clean.push_str("\\ufffd"); i += 6; continue; }
+                        }
+                    }
+                }
+                let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                clean.push_str(&line[i..i + ch_len]);
+                i += ch_len;
+            }
+            serde_json::from_str(&clean).ok()
+        };
+        // Fail loud: a record we cannot parse must not survive
+        // stale at full-map size in the cropped file.
+        for off in [7usize, 8, 9, 23, 24, 26, 29, 31, 40] {
+            let line = &lines[gl + off];
+            if !line.trim().is_empty() && parse_rec(line).is_none() {
+                return Err(bad(format!(
+                    "submap aborted: entity record +{off} unparseable")));
+            }
+        }
+        if parse_rec(&lines[1]).is_none() {
+            return Err(bad("submap aborted: settings record unparseable".into()));
+        }
+        let new_name = if submap && !self.name.ends_with("(submap)") {
+            format!("{} (submap)", self.name)
+        } else { self.name.clone() };
+        let lat_n = self.world.lat_at(y0, self.height);
+        let lat_s = self.world.lat_at(y1, self.height);
+        let lon_w = self.world.lon_at(x0, self.width);
+        let lon_e = self.world.lon_at(x1, self.width);
+        {
+            let mut parts: Vec<String> = lines[0].split('|').map(|s| s.to_string()).collect();
+            if parts.len() > 5 {
+                parts[4] = format!("{}", out_w as i64);
+                parts[5] = format!("{}", out_h as i64);
+                lines[0] = parts.join("|");
+            }
+            if let Some(mut settings) = parse_rec(&lines[1].clone()) {
+                settings["graph"]["width"] = Value::from(out_w as i64);
+                settings["graph"]["height"] = Value::from(out_h as i64);
+                settings["graph"]["points"] = Value::from(n);
+                settings["lore"]["name"] = Value::String(new_name.clone());
+                settings["units"]["distance"]["scale"] =
+                    Value::from(self.distance_scale / scale);
+                settings["geography"]["coordinates"]["latN"] = Value::from(round2(lat_n));
+                settings["geography"]["coordinates"]["latS"] = Value::from(round2(lat_s));
+                settings["geography"]["coordinates"]["lonW"] = Value::from(round2(lon_w));
+                settings["geography"]["coordinates"]["lonE"] = Value::from(round2(lon_e));
+                settings["geography"]["coordinates"]["latT"] =
+                    Value::from(round2((lat_n - lat_s).abs()));
+                settings["geography"]["coordinates"]["lonT"] =
+                    Value::from(round2((lon_e - lon_w).abs()));
+                settings["geography"]["mapSize"] =
+                    Value::from(round2(((lat_n - lat_s).abs() / 1.8).clamp(0.1, 100.0)));
+                lines[1] = settings.to_string();
+            }
+            for l in lines.iter_mut().take(gl) {
+                if l.contains("<svg") {
+                    *l = l.replace(&format!("width=\"{}\"", self.width as i64),
+                                   &format!("width=\"{}\"", out_w as i64))
+                          .replace(&format!("height=\"{}\"", self.height as i64),
+                                   &format!("height=\"{}\"", out_h as i64));
+                }
+            }
+        }
+        let csv_f = |vals: &[f64]| vals.iter().map(|v| {
+            if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
+        }).collect::<Vec<_>>().join(",");
+        let at = |lines: &mut Vec<String>, off: usize, val: String| {
+            if gl + off < lines.len() { lines[gl + off] = val; }
+        };
+        at(&mut lines, 0, format!(
+            "{{\"spacing\":{spacing},\"cellsX\":{cells_x},\"cellsY\":{cells_y},\"boundary\":{},\"points\":{},\"features\":{}}}",
+            serde_json::to_string(&boundary).unwrap(),
+            serde_json::to_string(&points).unwrap(),
+            serde_json::to_string(&features).unwrap()));
+        at(&mut lines, 1, csv_f(&heights));
+        at(&mut lines, 2, csv_f(&precs));
+        at(&mut lines, 3, feature_of.iter().map(|f| f.to_string())
+            .collect::<Vec<_>>().join(","));
+        at(&mut lines, 4, types.iter().map(|t| t.to_string())
+            .collect::<Vec<_>>().join(","));
+        at(&mut lines, 5, csv_f(&temps));
+        at(&mut lines, 6, serde_json::to_string(&pack_features).unwrap());
+        // Pack arrays (known + unknown sampled by source cell).
+        at(&mut lines, 10, csv_f(&biome_arr));
+        let mut burg_arr = vec![0.0f64; pack_n];
+        for b in self.active_burgs().filter(|b| kept_burgs.contains(&b.id)) {
+            if let Some(&cell) = burg_cells.get(&b.id) { burg_arr[cell] = b.id as f64; }
+        }
+        at(&mut lines, 11, csv_f(&burg_arr));
+        at(&mut lines, 12, vec!["0".to_string(); pack_n].join(","));
+        at(&mut lines, 13, csv_f(&culture_arr));
+        at(&mut lines, 14, csv_f(&flux_arr));
+        at(&mut lines, 15, csv_f(&pop_arr));
+        let mut river_arr = vec![0.0f64; pack_n];
+        for (&rid, course) in &river_courses {
+            for &c in course { if river_arr[c] == 0.0 { river_arr[c] = rid as f64; } }
+        }
+        at(&mut lines, 16, csv_f(&river_arr));
+        at(&mut lines, 19, csv_f(&state_arr));
+        at(&mut lines, 21, csv_f(&province_arr));
+        // Unknown/economy/religion pack arrays: scaffold defaults,
+        // never sampled — religions/markets are cleared below, so
+        // sampled ids would dangle. Same for untouched records.
+        for off in [17usize, 18, 20, 34, 48, 49] {
+            at(&mut lines, off, vec!["0".to_string(); pack_n].join(","));
+        }
+        at(&mut lines, 38, vec!["1".to_string(); pack_n].join(","));
+        at(&mut lines, 22, String::new());
+        at(&mut lines, 33, "[]".into());
+        at(&mut lines, 35, String::new());
+        at(&mut lines, 39, String::new());
+        at(&mut lines, 41, "[]".into());
+        at(&mut lines, 45, "{}".into());
+        at(&mut lines, 47, "[]".into());
+        // Entity records: shift/scale coordinates, filter outside.
+        let shift_xy = |e: &mut Value| {
+            if let (Some(x), Some(y)) = (e["x"].as_f64(), e["y"].as_f64()) {
+                let (nx, ny) = proj(x, y);
+                e["x"] = Value::from(nx);
+                e["y"] = Value::from(ny);
+            }
+        };
+        // Cultures (+7): centre remapped; non-intersecting tombstoned
+        // after parse via removed flag.
+        if let Some(mut v) = parse_rec(&lines[gl + 7].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                for e in a.iter_mut() {
+                    if !e.is_object() { continue; }
+                    let id = e["i"].as_u64().unwrap_or(0) as u32;
+                    e["area"] = Value::from(0);
+                    if id != 0 && kept_cultures.contains(&id) {
+                        let first = (0..pack_n).find(|&i| culture_arr[i] as u32 == id)
+                            .unwrap_or(0);
+                        e["center"] = Value::from(first);
+                    }
+                }
+            }
+            lines[gl + 7] = v.to_string();
+        }
+        // States (+8): pole + regiments inside only (Azgaar drops
+        // out-of-submap regiments rather than relocating them).
+        if let Some(mut v) = parse_rec(&lines[gl + 8].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                for e in a.iter_mut() {
+                    if !e.is_object() { continue; }
+                    if let Some(o) = e.as_object_mut() {
+                        if let Some(econ) = o.get_mut("economy").and_then(|v| v.as_object_mut()) {
+                            econ.remove("tariffs");
+                        }
+                    }
+                    if let Some(pole) = e["pole"].as_array().cloned() {
+                        if pole.len() >= 2 {
+                            if let (Some(x), Some(y)) = (pole[0].as_f64(), pole[1].as_f64()) {
+                                let (nx, ny) = proj(x.clamp(x0, x1), y.clamp(y0, y1));
+                                e["pole"] = serde_json::json!([nx, ny]);
+                            }
+                        }
+                    }
+                    if let Some(regs) = e["military"].as_array_mut() {
+                        regs.retain(|r| {
+                            let (x, y) = (r["x"].as_f64().unwrap_or(-1.0),
+                                          r["y"].as_f64().unwrap_or(-1.0));
+                            inside(x, y)
+                        });
+                        for r in regs.iter_mut() {
+                            shift_xy(r);
+                            if let (Some(bx), Some(by)) = (r["bx"].as_f64(), r["by"].as_f64()) {
+                                let (nx, ny) = proj(bx, by);
+                                r["bx"] = Value::from(nx);
+                                r["by"] = Value::from(ny);
+                            }
+                            if let (Some(x), Some(y)) = (r["x"].as_f64(), r["y"].as_f64()) {
+                                r["cell"] = Value::from(nearest_new(
+                                    x0 + x / scale, y0 + y / scale));
+                            }
+                        }
+                    }
+                }
+            }
+            lines[gl + 8] = v.to_string();
+        }
+        // Burgs (+9).
+        if let Some(mut v) = parse_rec(&lines[gl + 9].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                for e in a.iter_mut() {
+                    if !e.is_object() { continue; }
+                    let id = e["i"].as_u64().unwrap_or(0) as u32;
+                    if let Some(o) = e.as_object_mut() {
+                        o.remove("product");
+                        o.remove("production");
+                    }
+                    if kept_burgs.contains(&id) {
+                        if let Some(b) = self.burgs.iter().find(|b| b.id == id) {
+                            let (nx, ny) = proj(b.x.clamp(x0, x1), b.y.clamp(y0, y1));
+                            e["x"] = Value::from(nx);
+                            e["y"] = Value::from(ny);
+                            e["cell"] = Value::from(
+                                burg_cells.get(&b.id).copied().unwrap_or(0));
+                        }
+                        if let Some(o) = e.as_object_mut() { o.remove("removed"); }
+                    } else {
+                        e["removed"] = Value::Bool(true);
+                        e["capital"] = Value::from(0);
+                    }
+                }
+            }
+            lines[gl + 9] = v.to_string();
+        }
+        // Religions (+23): keep only the sentinel; aggregates of a
+        // clipped religion would be stale (religions out of scope).
+        if let Some(v) = parse_rec(&lines[gl + 23].clone()) {
+            if let Some(mut first) = v.as_array().and_then(|a| a.first().cloned()) {
+                if first.is_object() {
+                    for k in ["cells", "area", "urban", "rural"] {
+                        first[k] = Value::from(0);
+                    }
+                }
+                lines[gl + 23] = format!("[{first}]");
+            }
+        }
+        // Provinces (+24): pole clamped/shifted.
+        if let Some(mut v) = parse_rec(&lines[gl + 24].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                for e in a.iter_mut() {
+                    if !e.is_object() { continue; }
+                    if let Some(pole) = e["pole"].as_array().cloned() {
+                        if pole.len() >= 2 {
+                            if let (Some(x), Some(y)) = (pole[0].as_f64(), pole[1].as_f64()) {
+                                let (nx, ny) = proj(x.clamp(x0, x1), y.clamp(y0, y1));
+                                e["pole"] = serde_json::json!([nx, ny]);
+                            }
+                        }
+                    }
+                }
+            }
+            lines[gl + 24] = v.to_string();
+        }
+        // Rivers (+26): filtered to clipped courses.
+        if let Some(mut v) = parse_rec(&lines[gl + 26].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                a.retain(|e| e["i"].as_u64()
+                    .map(|id| river_courses.contains_key(&(id as u32))).unwrap_or(false));
+                for e in a.iter_mut() {
+                    let id = e["i"].as_u64().unwrap_or(0) as u32;
+                    let course = &river_courses[&id];
+                    e["cells"] = serde_json::json!(course);
+                    e["source"] = Value::from(course[0]);
+                    e["mouth"] = Value::from(*course.last().unwrap());
+                    let len: f64 = course.windows(2).map(|w| {
+                        let (a, b) = (pack_pts[w[0]], pack_pts[w[1]]);
+                        (a.0 - b.0).hypot(a.1 - b.1)
+                    }).sum();
+                    e["length"] = Value::from(round2(len));
+                    if let Some(o) = e.as_object_mut() { o.remove("points"); }
+                }
+            }
+            lines[gl + 26] = v.to_string();
+        }
+        // Markers (+29): inside only, shifted, cell remapped.
+        if gl + 29 < lines.len() {
+            if let Some(mut v) = parse_rec(&lines[gl + 29].clone()) {
+                if let Some(a) = v.as_array_mut() {
+                    a.retain(|e| {
+                        let (x, y) = (e["x"].as_f64().unwrap_or(-1.0),
+                                      e["y"].as_f64().unwrap_or(-1.0));
+                        inside(x, y)
+                    });
+                    for e in a.iter_mut() {
+                        if let (Some(x), Some(y)) = (e["x"].as_f64(), e["y"].as_f64()) {
+                            e["cell"] = Value::from(nearest_new(x, y));
+                        }
+                        shift_xy(e);
+                    }
+                }
+                lines[gl + 29] = v.to_string();
+            }
+        }
+        // Routes (+31) + rebuilt cell links (+30).
+        if let Some(mut v) = parse_rec(&lines[gl + 31].clone()) {
+            if let Some(a) = v.as_array_mut() {
+                a.retain(|e| e["i"].as_u64()
+                    .map(|id| route_points.contains_key(&(id as u32))).unwrap_or(false));
+                for e in a.iter_mut() {
+                    let id = e["i"].as_u64().unwrap_or(0) as u32;
+                    let pts = &route_points[&id];
+                    e["points"] = Value::Array(pts.iter()
+                        .map(|(p, c)| serde_json::json!([p.0, p.1, c])).collect());
+                    e["feature"] = Value::from(feature_of[pack_grid[pts[0].1]]);
+                    let len: f64 = pts.windows(2).map(|w| {
+                        (w[0].0.0 - w[1].0.0).hypot(w[0].0.1 - w[1].0.1)
+                    }).sum();
+                    e["length"] = Value::from(round2(len));
+                }
+            }
+            lines[gl + 31] = v.to_string();
+        }
+        {
+            let mut links: serde_json::Map<String, Value> = Default::default();
+            for (&rid, pts) in &route_points {
+                for pair in pts.windows(2) {
+                    let (a, b) = (pair[0].1, pair[1].1);
+                    if a == b { continue; }
+                    for (from, to) in [(a, b), (b, a)] {
+                        links.entry(from.to_string())
+                            .or_insert_with(|| Value::Object(Default::default()))
+                            .as_object_mut().unwrap()
+                            .insert(to.to_string(), Value::from(rid));
+                    }
+                }
+            }
+            at(&mut lines, 30, Value::Object(links).to_string());
+        }
+        // Records whose aggregates/paths cannot be clipped honestly:
+        // zones, markets, deals, journeys, wars cleared; rulers
+        // kept only when fully inside; relief regenerated on save.
+        at(&mut lines, 32, "[]".into());
+        at(&mut lines, 36, "[]".into());
+        at(&mut lines, 37, "[]".into());
+        at(&mut lines, 43, "[]".into());
+        at(&mut lines, 46, "[]".into());
+        at(&mut lines, 50, "[]".into());
+        if gl + 40 < lines.len() {
+            if let Some(mut v) = parse_rec(&lines[gl + 40].clone()) {
+                if let Some(a) = v.as_array_mut() {
+                    a.retain(|e| e["points"].as_array().map(|pts| {
+                        pts.iter().all(|p| {
+                            let (x, y) = (p[0].as_f64().unwrap_or(-1.0),
+                                          p[1].as_f64().unwrap_or(-1.0));
+                            inside(x, y)
+                        })
+                    }).unwrap_or(false));
+                    for e in a.iter_mut() {
+                        if let Some(pts) = e["points"].as_array_mut() {
+                            for p in pts.iter_mut() {
+                                if let Some(pa) = p.as_array_mut() {
+                                    if pa.len() >= 2 {
+                                        if let (Some(x), Some(y)) =
+                                            (pa[0].as_f64(), pa[1].as_f64()) {
+                                            let (nx, ny) = proj(x, y);
+                                            pa[0] = Value::from(nx);
+                                            pa[1] = Value::from(ny);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                lines[gl + 40] = v.to_string();
+            }
+        }
+        let text = lines.join("\r\n") + "\r\n";
+        let mut map = MapData::parse(&text)?;
+        map.name = new_name;
+        map.distance_scale = self.distance_scale / scale;
+        map.world.lat_n = lat_n;
+        map.world.lat_s = lat_s;
+        map.world.lon_w = lon_w;
+        map.world.lon_e = lon_e;
+        map.world.map_size = ((lat_n - lat_s).abs() / 1.8).clamp(0.1, 100.0);
+        map.world_dirty = true;
+        map.geometry_dirty = true;
+        map.relief_regenerate = true;
+        map.relief_stored_count = 0;
+        // Tombstone non-intersecting entities (ids preserved).
+        for s in &mut map.states {
+            if s.id != 0 && !kept_states.contains(&s.id) { s.removed = true; }
+        }
+        for c in &mut map.cultures {
+            if c.id != 0 && !kept_cultures.contains(&c.id) { c.removed = true; }
+        }
+        for p in &mut map.provinces {
+            if p.id != 0 && !kept_provinces.contains(&p.id) { p.removed = true; }
+        }
+        for b in &mut map.burgs {
+            if b.id != 0 && !kept_burgs.contains(&b.id) {
+                b.removed = true;
+                b.capital = false;
+            }
+        }
+        for r in &mut map.rivers {
+            if !river_courses.contains_key(&r.id) { r.removed = true; }
+        }
+        for r in &mut map.routes {
+            if !route_points.contains_key(&r.id) { r.removed = true; }
+        }
+        // River parent/basin: re-root clipped tributaries whose
+        // parent left the region (Azgaar restore semantics).
+        let alive_rivers: HashSet<u32> = river_courses.keys().copied().collect();
+        for r in &mut map.rivers {
+            if r.removed { continue; }
+            if r.parent == 0 || !alive_rivers.contains(&r.parent) { r.parent = r.id; }
+            if r.basin == 0 || !alive_rivers.contains(&r.basin) { r.basin = r.parent; }
+            if let Some(course) = river_courses.get(&r.id) {
+                r.cells = course.clone();
+                r.source = course[0];
+                r.mouth = *course.last().unwrap();
+            }
+        }
+        // Cell river ownership/flux/confluence rebuilt from the
+        // clipped courses: flux resets to precipitation, then
+        // accumulates downstream; confluence stores discharge.
+        for cell in &mut map.cells {
+            cell.river_owner = 0;
+            cell.confluence = 0.0;
+            cell.flux = cell.precip;
+        }
+        let mut courses: Vec<(u32, Vec<usize>, f64)> = map.active_rivers()
+            .map(|r| (r.id, r.cells.clone(), r.discharge)).collect();
+        courses.sort_by_key(|(id, _, _)| *id);
+        for (rid, course, discharge) in &courses {
+            let mut upstream = 0.0f64;
+            for &c in course {
+                if !map.cells[c].is_land() { continue; }
+                if map.cells[c].river_owner == 0 {
+                    map.cells[c].river_owner = *rid;
+                    map.cells[c].flux = map.cells[c].flux.max(upstream);
+                } else if map.cells[c].river_owner != *rid {
+                    map.cells[c].confluence =
+                        map.cells[c].confluence.max(*discharge);
+                }
+                if map.cells[c].river_owner == *rid {
+                    upstream = map.cells[c].flux;
+                }
+            }
+        }
+        // Founded capitals: a kingdom left with land but no burg
+        // gets one at its most populous cell (Azgaar submap rule);
+        // reconcile_capitals then promotes/fixes the rest.
+        let mut founded = 0usize;
+        let state_ids: Vec<u32> = map.active_states().map(|s| s.id).collect();
+        for sid in state_ids {
+            let has_burg = map.active_burgs().any(|b| b.state == sid);
+            let has_land = map.cells.iter().any(|c| c.is_land() && c.state == sid);
+            if has_land && !has_burg {
+                let cell = map.cells.iter().enumerate()
+                    .filter(|(_, c)| c.is_land() && c.state == sid)
+                    .max_by(|(_, a), (_, b)| a.population.partial_cmp(&b.population).unwrap())
+                    .map(|(i, _)| i).unwrap();
+                let (cx, cy, culture, pop) = {
+                    let c = &map.cells[cell];
+                    (c.x, c.y, c.culture, c.population)
+                };
+                let state_name = map.states.iter().find(|s| s.id == sid)
+                    .map(|s| s.name.clone()).unwrap_or_default();
+                let nid = map.burgs.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+                map.burgs.push(Burg {
+                    id: nid,
+                    name: format!("{state_name} (new capital)"),
+                    cell, x: cx, y: cy, state: sid, culture,
+                    capital: true,
+                    population: (pop * 10.0).max(0.1),
+                    group: "capital".into(),
+                    removed: false, note: String::new(),
+                });
+                map.cells[cell].burg = nid;
+                founded += 1;
+            }
+        }
+        map.reconcile_provinces();
+        map.reconcile_capitals();
+        if let Some(e) = map.integrity_error() {
+            return Err(bad(format!("submap aborted: integrity check failed ({e})")));
+        }
+        // Outline spike gate, same as transform.
+        {
+            let pack_pts2: Vec<(f64, f64)> = map.cells.iter().map(|c| (c.x, c.y)).collect();
+            let pack_feature: Vec<u32> = map.cells.iter().map(|c| c.feature).collect();
+            let tri = pack_triangulation(&pack_pts2, &map.grid_boundary);
+            let mut fids: Vec<u32> = pack_feature.iter().copied().collect();
+            fids.sort_unstable(); fids.dedup();
+            for fid in fids {
+                if fid == 0 { continue; }
+                if map.feature_types.get(fid as usize).map(|t| t.as_str()) == Some("ocean") {
+                    continue;
+                }
+                match feature_outline_tri(&tri, &pack_pts2, &pack_feature, fid) {
+                    None => return Err(bad(format!(
+                        "submap aborted: feature {fid} outline missing"))),
+                    Some((_, raw)) => {
+                    let chain = clean_outline(&raw, &tri, &pack_pts2, &pack_feature, fid, spacing);
+                    let (seg, exc) = outline_spike_metric(&chain, &tri, &pack_pts2, &pack_feature, fid);
+                    if exc > spacing * 3.0 || seg > spacing * 6.0 {
+                        return Err(bad(format!(
+                            "submap aborted: feature {fid} outline seg {seg:.0}px excursion {exc:.0}px")));
+                    }
+                    }
+                }
+            }
+        }
+        // Preflight: the result must actually save + reload with
+        // the same counts before the caller swaps it in.
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "fantasy-generator-submap-preflight-{}.map", std::process::id()));
+            let check = map.save(&tmp).and_then(|_| MapData::load(&tmp));
+            let _ = std::fs::remove_file(&tmp);
+            let re = check.map_err(|e| bad(format!(
+                "submap aborted: save preflight failed ({e})")))?;
+            if re.cells.len() != map.cells.len()
+                || re.active_states().count() != map.active_states().count()
+                || re.active_burgs().count() != map.active_burgs().count()
+                || re.active_rivers().count() != map.active_rivers().count()
+                || re.active_routes().count() != map.active_routes().count()
+                || re.integrity_error().is_some() {
+                return Err(bad("submap aborted: save preflight count drift".into()));
+            }
+        }
+        let report = SubmapReport {
+            width: out_w, height: out_h,
+            cells: map.cells.len(), land: map.land_cells(),
+            states: map.active_states().count(),
+            burgs: map.active_burgs().count(),
+            cultures: map.active_cultures().count(),
+            provinces: map.provinces.iter().filter(|p| p.id != 0 && !p.removed).count(),
+            rivers: map.active_rivers().count(),
+            routes: map.active_routes().count(),
+            founded_capitals: founded,
+        };
+        Ok((map, report))
     }
 
     /// Grid temperature at a pack cell (relief snow rules).
@@ -6023,6 +6994,92 @@ mod tests {
         flipped.restore(&snap);
         assert_eq!(flipped.width, are.width);
         assert_eq!(flipped.cells.len(), are.cells.len());
+    }
+
+
+    #[test]
+    fn pass19_submap_crop_resample_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let are = MapData::load(&path).unwrap();
+        // Northern crop x2 (Azgaar submap style): several kingdoms.
+        let (crop, report) = are.cropped(240.0, 60.0, 720.0, 540.0, 2.0).unwrap();
+        assert_eq!((crop.width, crop.height), (960.0, 960.0));
+        assert!(report.land > 500 && report.states >= 3 && report.burgs >= 10,
+            "crop keeps intersecting entities: {}", report.summary());
+        assert!(report.rivers > 0 && report.routes > 0);
+        assert!(crop.name.ends_with("(submap)"));
+        assert!((crop.distance_scale - are.distance_scale / 2.0).abs() < 1e-9);
+        assert!(crop.world.lat_n < are.world.lat_n && crop.world.lat_s > are.world.lat_s,
+            "lat frame narrowed");
+        assert!(crop.integrity_error().is_none());
+        for b in crop.capitals() {
+            assert_eq!(crop.cells[b.cell].state, b.state, "capital {} in own kingdom", b.name);
+            assert!(crop.cells[b.cell].is_land());
+        }
+        // No two burgs share a cell; every burg on land.
+        let mut seen = std::collections::HashSet::new();
+        for b in crop.active_burgs() {
+            assert!(seen.insert(b.cell), "burg cell collision {}", b.name);
+            assert!(crop.cells[b.cell].is_land(), "burg {} on water", b.name);
+        }
+        // Rivers neighbour-contiguous, parents alive.
+        for r in crop.active_rivers() {
+            assert!(r.cells.windows(2).all(|w| crop.cells[w[0]].neighbors.contains(&w[1])),
+                "river {} course contiguous", r.name);
+            assert!(crop.rivers.iter().any(|p| p.id == r.parent && !p.removed));
+            assert!(crop.rivers.iter().any(|p| p.id == r.basin && !p.removed));
+        }
+        // Save/reload + record-length scan (no stale full-size arrays).
+        let out = std::env::temp_dir().join("fantasy-generator-pass19.map");
+        crop.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let gl = text.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        for off in [10usize, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 34, 38, 48, 49] {
+            let line = text.lines().nth(gl + off).unwrap_or("");
+            if line.trim().is_empty() { continue; }
+            assert_eq!(line.split(',').count(), crop.cells.len(),
+                "pack record +{off} length");
+        }
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.active_states().count(), crop.active_states().count());
+        assert_eq!(re.active_burgs().count(), crop.active_burgs().count());
+        assert_eq!(re.active_rivers().count(), crop.active_rivers().count());
+        assert_eq!(re.active_routes().count(), crop.active_routes().count());
+        assert!(re.integrity_error().is_none());
+        for (_, _, _, seg, exc) in re.spike_report() {
+            assert!(exc < 35.0 && seg < 60.0, "crop outline seg {seg} exc {exc}");
+        }
+        // Determinism.
+        let (crop2, report2) = are.cropped(240.0, 60.0, 720.0, 540.0, 2.0).unwrap();
+        assert_eq!(report, report2);
+        assert_eq!(crop2.cells.len(), crop.cells.len());
+        // Resample whole canvas 0.5 and 2: extent/km preserved.
+        for scale in [0.5, 2.0] {
+            let (rs, rep) = are.resampled(scale).unwrap();
+            assert_eq!((rs.width, rs.height), (960.0 * scale, 1440.0 * scale));
+            assert_eq!(rep.states, are.active_states().count(), "resample {scale} kingdoms");
+            assert!(rep.burgs >= are.active_burgs().count() - 2,
+                "resample {scale} towns {} vs {}", rep.burgs, are.active_burgs().count());
+            assert!((rs.distance_scale * scale - are.distance_scale).abs() < 1e-9);
+            assert_eq!(rs.name, are.name);
+            assert!(rs.integrity_error().is_none());
+            rs.save(&out).unwrap();
+            let re = MapData::load(&out).unwrap();
+            assert_eq!(re.active_burgs().count(), rs.active_burgs().count());
+        }
+        // Invalid inputs refused, original untouched.
+        assert!(are.cropped(0.0, 0.0, 20.0, 20.0, 1.0).is_err(), "tiny crop");
+        assert!(are.cropped(0.0, 0.0, 960.0, 1440.0, 9.0).is_err(), "bad scale");
+        assert!(are.resampled(f64::NAN).is_err());
+        assert_eq!(are.active_burgs().count(), 98);
+        // Undo via full snapshot restores original dims/counts.
+        let snap = are.snapshot_full();
+        let (mut crop, _) = are.cropped(240.0, 60.0, 720.0, 540.0, 1.0).unwrap();
+        assert_eq!((crop.width, crop.height), (480.0, 480.0));
+        crop.restore(&snap);
+        assert_eq!((crop.width, crop.height), (are.width, are.height));
+        assert_eq!(crop.cells.len(), are.cells.len());
+        assert_eq!(crop.active_burgs().count(), 98);
     }
 
     #[test]

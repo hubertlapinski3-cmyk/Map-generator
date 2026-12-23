@@ -43,6 +43,9 @@ fn print_usage() {
     eprintln!("  fantasy-generator --palette-sheet <file.map> <out.png>  ARE in every topography palette");
     eprintln!("  fantasy-generator --make-pass17-test <in.map> <out.map>  Wellington palette scheme (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass18-test <in.map> <out.map>  Wellington exact palette, no Ancient sepia/blur (Azgaar reload test)");
+    eprintln!("  fantasy-generator --crop <in.map> <out.map> <x0> <y0> <x1> <y1> [scale]  submap: crop region, keep intersecting entities");
+    eprintln!("  fantasy-generator --resample <in.map> <out.map> <scale>  resample whole canvas density (0.5/2)");
+    eprintln!("  fantasy-generator --make-pass19-test <in.map> <out.map>  x2 northern submap crop (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
@@ -476,6 +479,47 @@ fn main() -> ExitCode {
                     t.label(), m.width, m.height, re.width, re.height, re.cells.len(),
                     re.active_states().count(), re.active_burgs().count(),
                     re.active_rivers().count(), re.active_routes().count(), spikes.join(", ")))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+
+        Some("--crop") | Some("--resample") | Some("--make-pass19-test") => {
+            let mode = args[0].clone();
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let num = |i: usize| args.get(i).and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let run = || -> Result<String, String> {
+                let m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let (cm, report) = match mode.as_str() {
+                    "--resample" => {
+                        let scale = num(3).ok_or("resample needs a numeric scale")?;
+                        m.resampled(scale).map_err(|e| e.to_string())?
+                    }
+                    "--make-pass19-test" => m.cropped(
+                        m.width * 0.25, m.height / 24.0,
+                        m.width * 0.75, m.height * 0.375, 2.0)
+                        .map_err(|e| e.to_string())?,
+                    _ => {
+                        let (x0, y0, x1, y1) = (num(3), num(4), num(5), num(6));
+                        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (x0, y0, x1, y1) else {
+                            return Err("crop needs numeric x0 y0 x1 y1".into());
+                        };
+                        m.cropped(x0, y0, x1, y1, num(7).unwrap_or(1.0))
+                            .map_err(|e| e.to_string())?
+                    }
+                };
+                cm.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let spikes: Vec<String> = re.spike_report().iter()
+                    .map(|(fid, ty, n, seg, exc)| format!("{fid}:{ty} {n}v seg{seg:.0} exc{exc:.0}")).collect();
+                Ok(format!("{} {}x{} -> {}; kingdoms [{}]; capitals [{}]; outlines [{}]; saved {out} (reload-verified)",
+                    mode, m.width, m.height, report.summary(),
+                    re.active_states().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "),
+                    re.capitals().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", "),
+                    spikes.join(", ")))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

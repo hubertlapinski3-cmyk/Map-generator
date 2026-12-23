@@ -180,6 +180,9 @@ struct WorldDraft {
     settings: WorldSettings,
     recompute_climate: bool,
     recompute_biomes: bool,
+    /// Submap rectangle as % of canvas + output density scale.
+    crop: [f64; 4],
+    crop_scale: f64,
 }
 
 fn recent_file() -> PathBuf {
@@ -655,6 +658,8 @@ impl App {
                 settings: map.world.clone(),
                 recompute_climate: false,
                 recompute_biomes: false,
+                crop: [25.0, 25.0, 75.0, 75.0],
+                crop_scale: 2.0,
             });
         }
     }
@@ -775,6 +780,50 @@ impl App {
                 self.status = format!("{} done — cells/towns/kingdoms remapped exactly (undo available). Climate arrays moved with the land; recompute if the frame should drive them.", t.label());
             }
             Err(e) => self.status = format!("Transform refused: {e}"),
+        }
+    }
+
+    /// Submap crop / canvas resample (pass 19). Destructive
+    /// resampling like Azgaar's: new grid sampled from the old,
+    /// entities outside clipped/tombstoned. Full-snapshot undo;
+    /// path reset so Ctrl+S prompts Save As instead of
+    /// overwriting the original file with the submap.
+    fn apply_submap(&mut self, crop: Option<[f64; 4]>, scale: f64) {
+        let Some(map) = &self.map else { return };
+        let result = match crop {
+            Some([x0, y0, x1, y1]) => map.cropped(
+                map.width * x0 / 100.0, map.height * y0 / 100.0,
+                map.width * x1 / 100.0, map.height * y1 / 100.0, scale),
+            None => map.resampled(scale),
+        };
+        match result {
+            Ok((new_map, report)) => {
+                let snap = map.snapshot_full();
+                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                self.map = Some(new_map);
+                self.path = None;
+                self.world_draft = None;
+                self.dirty = true;
+                self.terrain_cache = None;
+                self.label_grid_cache = None;
+                self.fit_pending = true;
+                self.draft_river = None;
+                self.draft_route = None;
+                self.draft_edit_river = None;
+                self.draft_edit_route = None;
+                self.selected_burg = None;
+                self.selected_river = None;
+                self.selected_route = None;
+                self.label_edit = None;
+                self.placing_culture = false;
+                self.measure.clear();
+                self.revalidate_targets();
+                self.status = format!(
+                    "{} done — {} (undo available). Save prompts for a new file; the original is untouched.",
+                    if crop.is_some() { "Submap crop" } else { "Resample" },
+                    report.summary());
+            }
+            Err(e) => self.status = format!("Submap refused: {e}"),
         }
     }
 
@@ -1620,12 +1669,16 @@ impl eframe::App for App {
             let mut apply = false;
             let mut cancel = false;
             let mut transform: Option<Transform> = None;
+            let mut submap: Option<(Option<[f64; 4]>, f64)> = None;
             let screen = ctx.content_rect();
             egui::Window::new("World climate & coordinates").order(egui::Order::Foreground)
                 .collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(&ctx, |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(300.0, 460.0));
+                    egui::ScrollArea::vertical()
+                        .max_height(screen.height() - 80.0)
+                        .show(ui, |ui| {
                     if let Some(d) = &mut self.world_draft {
                         let w = &mut d.settings;
                         ui.label(egui::RichText::new("COORDINATES").color(MUTED).size(12.0).strong());
@@ -1680,15 +1733,46 @@ impl eframe::App for App {
                             "Unlike Azgaar's destructive resample, flip/rotate remap every cell/town/kingdom exactly. Climate arrays move with the land and winds rotate; recompute climate afterwards if the lat/lon frame should drive temperature.")
                             .color(MUTED).small());
                         ui.add_space(12.0);
+                        ui.label(egui::RichText::new("SUBMAP / RESAMPLE (destructive)").color(MUTED).size(12.0).strong());
+                        egui::Grid::new("world-crop").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("Left %"); ui.add(egui::DragValue::new(&mut d.crop[0]).range(0.0..=95.0).speed(0.5).suffix("%"));
+                            ui.label("Top %"); ui.add(egui::DragValue::new(&mut d.crop[1]).range(0.0..=95.0).speed(0.5).suffix("%")); ui.end_row();
+                            ui.label("Right %"); ui.add(egui::DragValue::new(&mut d.crop[2]).range(5.0..=100.0).speed(0.5).suffix("%"));
+                            ui.label("Bottom %"); ui.add(egui::DragValue::new(&mut d.crop[3]).range(5.0..=100.0).speed(0.5).suffix("%")); ui.end_row();
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Density");
+                            for scale in [1.0, 2.0] {
+                                if ui.selectable_label(d.crop_scale == scale,
+                                    format!("×{scale:.0}")).clicked() {
+                                    d.crop_scale = scale;
+                                }
+                            }
+                            if ui.button("Crop to region").clicked() {
+                                submap = Some((Some(d.crop), d.crop_scale));
+                            }
+                            if ui.button("Resample ×0.5").clicked() {
+                                submap = Some((None, 0.5));
+                            }
+                            if ui.button("Resample ×2").clicked() {
+                                submap = Some((None, 2.0));
+                            }
+                        });
+                        ui.label(egui::RichText::new(
+                            "Like Azgaar's submap: a new grid is sampled from this map, so coasts/borders shift by about a cell. Kingdoms/towns/cultures/rivers/routes intersecting the region keep their ids; capitals that leave are replaced by the largest remaining town (or founded). Religions/zones/markets/journeys/wars are cleared. Undo restores the full map; Save then prompts for a new file.")
+                            .color(MUTED).small());
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if primary(ui, "Apply world settings").clicked() { apply = true; }
                             if ui.button("Cancel").clicked() { cancel = true; }
                         });
                     }
+                        });
                 });
             if cancel { self.world_draft = None; }
             if apply { self.apply_world(); }
             if let Some(t) = transform { self.apply_transform(t); }
+            if let Some((crop, scale)) = submap { self.apply_submap(crop, scale); }
         }
 
         if self.label_draft.is_some() {
