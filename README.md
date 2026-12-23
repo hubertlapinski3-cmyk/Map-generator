@@ -8,8 +8,11 @@ cultures → settlements → states → routes → styling. It reads and writes
 Azgaar `.map` files so existing worlds keep working.
 
 > Format inspiration: [Azgaar/Fantasy-Map-Generator](https://github.com/Azgaar/Fantasy-Map-Generator)
-> (MIT, © 2017–2024 Max Haniyeu). No Azgaar code is used in this project;
-> the `.map` parser and geometry reconstruction here are original.
+> (MIT, © 2017–2024 Max Haniyeu). The `.map` parser and geometry
+> reconstruction here are original; the Delaunay triangulation is a
+> Rust port of Mapbox's Delaunator (ISC), matching Azgaar's triangle
+> numbering exactly. Fonts: Cinzel + EB Garamond (SIL OFL 1.1,
+> licences in `assets/fonts/`).
 
 ## Status
 
@@ -20,7 +23,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now:
+Working now (v0.14, pass 14):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -66,7 +69,18 @@ Working now:
   scale bar in map units, compass; shared-edge borders/coastlines
 - Azgaar compat: unknown/newer-version warning; save strips stale
   label pins, extends diplomacy, tombstones removed kingdoms,
-  recomputes aggregates/poles (Azgaar redraws from data on load)
+  recomputes aggregates/poles (Azgaar redraws from data on load).
+  Edited files reload-verified in Azgaar v1.163.2: paint/rename/
+  delete, provinces+notes, biome paint, blank scaffold, state
+  forms/groups (pass-13/14 reload verification pending)
+- World editor: climate (equator/pole temperatures, precipitation,
+  winds) + coordinates (lat/lon frame, map size/shifts), optional
+  temperature/precipitation recompute and opt-in biome re-derivation
+  (overwrites painted biomes — warned in-app)
+- Transform: flip/rotate (90°/180°/270°) with pack-cell permutation
+  + reference remapping, integrity + outline-spike checked, with
+  undo — unlike Azgaar's destructive resample transform
+  (Azgaar reload of pass-14 files pending)
 
 ## Usage
 
@@ -75,6 +89,8 @@ cargo run -- path/to/map.map   # or no arg: bundled ARE sample          # open t
 cargo run -- --check path/to/map.map  # parse + summary
 cargo run -- --render path/to/map.map out.png
 cargo run -- --bench path/to/map.map
+cargo run -- --transform in.map out.map flip-h   # flip-v|rot90|rot180|rot270
+cargo run -- --export-svg in.map out.svg         # also --export-geojson / --export-json
 cargo test
 # test against a real map without committing it:
 MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
@@ -82,15 +98,13 @@ MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
 
 ## Roadmap
 
-1. **Load / render** — `.map` in, atlas-quality canvas out (groundwork done)
-2. **Paint / rename / save** — state brush, town/kingdom editing, `.map` out
-3. **Heightmap import** — doodle tracing, ≤15-colour converter, basin design
-4. **Rivers** — drainage simulation, trunk rivers with tributaries
-5. **Cultures / settlements / states / routes** — 1300s placement rules,
-   placeholder naming schemes, main-routes pruning
-6. **Styling** — exact-hex palettes, label rules, atlas export
+Editor passes 1–14 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
+for the honest Azgaar-tool audit). Next: generator phase (rivers
+from drainage → cultures/settlements/states by 1300s rules →
+routes), then signed Mac/Windows installers once CI runs.
 
-Deliberately out of scope: religions, markers, military, emblems.
+Deliberately out of scope: religions, markers, military, emblems,
+events/wars.
 
 ## License
 
