@@ -102,7 +102,10 @@ Working now (v0.15, pass 15):
   applies to GUI terrain, atlas PNG, SVG and 3D, and saves as the
   Azgaar heightmap custom scheme (land high→low, ocean
   shallow→deep) when changed — untouched maps keep their style
-  bytes. Contact sheet: `docs/palettes.png`
+  bytes. Picking one also clears the Ancient preset's sepia/blur
+  filters, 0.7 heightmap opacity and parchment underlays, so
+  Azgaar renders the palette close to exact (pass 18).
+  Contact sheet: `docs/palettes.png`
 - 3D visualisation (top-bar **3D** toggle, software painter, no
   GPU dependency): **Atlas 3D** exaggerated relief with slider,
   **True scale** (honest km/metres — ARE is 1066×1598 km, highest
@@ -112,6 +115,9 @@ Working now (v0.15, pass 15):
   to 60 km below sea level). Orbit drag, scroll zoom, right-drag
   pan, light azimuth/elevation, terrain/kingdom/biome colours,
   rivers/routes/towns/labels toggles, compass, snapshot PNG.
+  Globe orbits the Earth centre with backface/depth culling
+  (far side hides), mesh is coast-smoothed and scene-cached;
+  palette + 3D controls sit in a dedicated inspector panel.
   CLI: `--render3d in.map out.png atlas|true|globe|section`
 
 ## Usage

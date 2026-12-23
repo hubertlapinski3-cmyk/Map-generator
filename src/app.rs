@@ -5,7 +5,7 @@
 use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, GUI_HALO, PALETTES};
-use crate::view3d::{build_scene, render_scene_png, ColourMode, Mode3d, View3d};
+use crate::view3d::{build_scene, render_scene_png, ColourMode, Mode3d, Scene, View3d};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -161,6 +161,9 @@ pub struct App {
     names_draft: Option<NamesDraft>,
     view3d_on: bool,
     view3d: View3d,
+    /// Cached 3D scene keyed by view/layers/map checksum, so idle
+    /// frames don't rebuild the mesh + sampler (pass 18).
+    scene3d_cache: Option<(u64, std::rc::Rc<Scene>)>,
 }
 
 struct NamesDraft {
@@ -293,6 +296,7 @@ impl App {
             view3d: View3d { mode: std::env::var("FG_3D").ok()
                 .and_then(|v| Mode3d::from_str(&v)).unwrap_or(Mode3d::Atlas),
                 ..Default::default() },
+            scene3d_cache: None,
         };
         match initial {
             Some(path) => app.open(path),
@@ -345,6 +349,7 @@ impl App {
         self.terrain_cache = None;
         self.relief_cache = None;
         self.label_grid_cache = None;
+        self.scene3d_cache = None;
         self.pending_stroke_snapshot = None;
         self.stroke_snapshot_taken = false;
         self.last_paint_pos = None;
@@ -2036,14 +2041,21 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = (avail * 0.38).clamp(90.0, 240.0);
+        // Dedicated palette/3D panel above the fold in 3D mode
+        // (pass 18); layers shrink to make room.
+        let panel3d_h = if self.view3d_on {
+            let before = ui.available_height();
+            self.palette_3d_panel(ui);
+            (before - ui.available_height()).max(0.0)
+        } else { 0.0 };
+        let layers_h = ((avail - panel3d_h) * 0.38).clamp(80.0, 240.0);
         let mut open_world_pending = false;
         let mut open_labels_pending = false;
         let mut open_names_pending = false;
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .max_height((avail - layers_h).max(120.0))
+            .max_height((avail - panel3d_h - layers_h).max(100.0))
             .show(ui, |ui| {
             // Search results
             if !self.search.trim().is_empty() {
@@ -3064,6 +3076,42 @@ impl App {
             // fold even at 900x650: tight rows, wash slider first.
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add_space(8.0);
+            if !self.view3d_on {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("TOPOGRAPHY PALETTE").color(MUTED).size(12.0).strong());
+                for (i, pal) in PALETTES.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let active = self.layers.palette == i;
+                        let needs_write = self.map.as_ref()
+                            .map(|m| !m.palette_is_saved()).unwrap_or(false);
+                        if ui.selectable_label(active, pal.name).clicked()
+                            && (!active || needs_write) {
+                            let changed = self.map.as_mut()
+                                .map(|m| {
+                                    let snap = m.snapshot();
+                                    if m.set_palette(i) { Some(snap) } else { None }
+                                }).unwrap_or(None);
+                            if let Some(snap) = changed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.dirty = true;
+                            }
+                            self.layers.palette = i;
+                            self.terrain_cache = None;
+                            self.status = format!("Palette {} — saved as Azgaar heightmap scheme on save", pal.name);
+                        }
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(110.0, 10.0), Sense::hover());
+                        let stops: Vec<[u8; 3]> = pal.land_high_low.iter()
+                            .chain(pal.water_shallow_deep.iter()).copied().collect();
+                        let sw = rect.width() / stops.len() as f32;
+                        for (j, c) in stops.iter().enumerate() {
+                            ui.painter().rect_filled(egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x + j as f32 * sw, rect.min.y),
+                                egui::vec2(sw, rect.height())), 0.0, c32(*c));
+                        }
+                    });
+                }
+            }
             ui.label(egui::RichText::new("LAYERS").color(MUTED).size(12.0).strong());
             if self.layers.kingdoms {
                 let mut alpha = self.layers.kingdom_alpha as f32;
@@ -3140,11 +3188,30 @@ impl App {
                     ui.label(egui::RichText::new(msg).color(MUTED).small());
                 }
             }
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("TOPOGRAPHY PALETTE").color(MUTED).size(12.0).strong());
+            // Wash priority is exclusive; say so instead of surprising.
+            let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
+                else if self.layers.cultures { Some("Cultures wash overrides provinces/kingdoms") }
+                else if self.layers.provinces { Some("Provinces wash overrides kingdoms") }
+                else { None };
+            if let Some(w) = wash {
+                ui.label(egui::RichText::new(w).color(MUTED).small());
+            }
+            if changed {
+                self.preset = Preset::Custom;
+            }
+        });
+    }
+
+    /// Dedicated topography-palette + 3D controls, fixed at the
+    /// inspector top in 3D mode so nothing hides below the fold.
+    fn palette_3d_panel(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(egui::RichText::new("TOPOGRAPHY PALETTE").color(MUTED).size(12.0).strong());
+        ui.columns(2, |cols| {
             for (i, pal) in PALETTES.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let active = self.layers.palette == i;
+                let col = &mut cols[i % 2];
+                let active = self.layers.palette == i;
+                col.horizontal(|ui| {
                     let needs_write = self.map.as_ref()
                         .map(|m| !m.palette_is_saved()).unwrap_or(false);
                     if ui.selectable_label(active, pal.name).clicked()
@@ -3160,10 +3227,12 @@ impl App {
                         }
                         self.layers.palette = i;
                         self.terrain_cache = None;
-                        self.status = format!("Palette {} — saved as Azgaar heightmap scheme on save", pal.name);
+                        self.scene3d_cache = None;
+                        self.status = format!(
+                            "Palette {} — exact in Azgaar on save (no sepia/blur)", pal.name);
                     }
                     let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(110.0, 10.0), Sense::hover());
+                        egui::vec2(30.0, 9.0), Sense::hover());
                     let stops: Vec<[u8; 3]> = pal.land_high_low.iter()
                         .chain(pal.water_shallow_deep.iter()).copied().collect();
                     let sw = rect.width() / stops.len() as f32;
@@ -3174,77 +3243,71 @@ impl App {
                     }
                 });
             }
-            if self.view3d_on {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("3D VIEW").color(MUTED).size(12.0).strong());
-                for mode in [Mode3d::Atlas, Mode3d::TrueScale, Mode3d::Globe, Mode3d::CrossSection] {
-                    if ui.selectable_label(self.view3d.mode == mode, mode.label()).clicked() {
-                        self.view3d.mode = mode;
-                    }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("3D VIEW").color(MUTED).size(12.0).strong());
+        ui.horizontal(|ui| {
+            for (mode, short) in [(Mode3d::Atlas, "Atlas"), (Mode3d::TrueScale, "True"),
+                                  (Mode3d::Globe, "Globe"), (Mode3d::CrossSection, "Section")] {
+                if ui.selectable_label(self.view3d.mode == mode, short)
+                    .on_hover_text(mode.label()).clicked() {
+                    self.view3d.mode = mode;
                 }
-                let mut ex = self.view3d.exaggeration as f32;
-                if ui.add(egui::Slider::new(&mut ex, 1.0..=60.0).text("Relief exaggeration")).changed() {
-                    self.view3d.exaggeration = ex as f64;
-                }
-                let mut az = self.view3d.light_azimuth as f32;
-                if ui.add(egui::Slider::new(&mut az, 0.0..=360.0).text("Light azimuth")).changed() {
-                    self.view3d.light_azimuth = az as f64;
-                }
-                let mut el = self.view3d.light_elevation as f32;
-                if ui.add(egui::Slider::new(&mut el, 5.0..=85.0).text("Light elevation")).changed() {
-                    self.view3d.light_elevation = el as f64;
-                }
-                if self.view3d.mode == Mode3d::CrossSection {
-                    let mut sy = self.view3d.section_y as f32;
-                    if ui.add(egui::Slider::new(&mut sy, 0.02..=0.98).text("Section latitude (N→S)")).changed() {
-                        self.view3d.section_y = sy as f64;
-                    }
-                }
-                ui.horizontal(|ui| {
-                    for (cm, label) in [(ColourMode::Terrain, "Terrain"),
-                                        (ColourMode::Kingdom, "Kingdoms"),
-                                        (ColourMode::Biome, "Biomes")] {
-                        if ui.selectable_label(self.view3d.colour == cm, label).clicked() {
-                            self.view3d.colour = cm;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.view3d.rivers, "Rivers");
-                    ui.checkbox(&mut self.view3d.routes, "Routes");
-                    ui.checkbox(&mut self.view3d.towns, "Towns");
-                    ui.checkbox(&mut self.view3d.labels, "Labels");
-                });
-                if ui.button("Snapshot 3D PNG…").clicked() {
-                    if let Some(map) = &self.map {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("PNG image", &["png"])
-                            .set_file_name(format!("{}-3d.png", map.name))
-                            .save_file()
-                        {
-                            let img = render_scene_png(map, self.layers, &self.view3d, 1400, 1050);
-                            self.status = match img.save(&p) {
-                                Ok(()) => format!("Exported 3D snapshot {}", p.display()),
-                                Err(e) => format!("export error: {e}"),
-                            };
-                        }
-                    }
-                }
-                ui.label(egui::RichText::new("Drag orbit · scroll zoom · right-drag pan")
-                    .color(MUTED).small());
-            }
-            // Wash priority is exclusive; say so instead of surprising.
-            let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
-                else if self.layers.cultures { Some("Cultures wash overrides provinces/kingdoms") }
-                else if self.layers.provinces { Some("Provinces wash overrides kingdoms") }
-                else { None };
-            if let Some(w) = wash {
-                ui.label(egui::RichText::new(w).color(MUTED).small());
-            }
-            if changed {
-                self.preset = Preset::Custom;
             }
         });
+        let mut ex = self.view3d.exaggeration as f32;
+        if ui.add(egui::Slider::new(&mut ex, 1.0..=60.0).text("Relief exaggeration")).changed() {
+            self.view3d.exaggeration = ex as f64;
+        }
+        let mut az = self.view3d.light_azimuth as f32;
+        if ui.add(egui::Slider::new(&mut az, 0.0..=360.0).text("Light azimuth")).changed() {
+            self.view3d.light_azimuth = az as f64;
+        }
+        let mut el = self.view3d.light_elevation as f32;
+        if ui.add(egui::Slider::new(&mut el, 5.0..=85.0).text("Light elevation")).changed() {
+            self.view3d.light_elevation = el as f64;
+        }
+        if self.view3d.mode == Mode3d::CrossSection {
+            let mut sy = self.view3d.section_y as f32;
+            if ui.add(egui::Slider::new(&mut sy, 0.02..=0.98).text("Section latitude (N→S)")).changed() {
+                self.view3d.section_y = sy as f64;
+            }
+        }
+        ui.horizontal(|ui| {
+            for (cm, label) in [(ColourMode::Terrain, "Terrain"),
+                                (ColourMode::Kingdom, "Kingdoms"),
+                                (ColourMode::Biome, "Biomes")] {
+                if ui.selectable_label(self.view3d.colour == cm, label).clicked() {
+                    self.view3d.colour = cm;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.view3d.rivers, "Rivers");
+            ui.checkbox(&mut self.view3d.routes, "Routes");
+            ui.checkbox(&mut self.view3d.towns, "Towns");
+            ui.checkbox(&mut self.view3d.labels, "Labels");
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Snapshot 3D PNG…").clicked() {
+                if let Some(map) = &self.map {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("PNG image", &["png"])
+                        .set_file_name(format!("{}-3d.png", map.name))
+                        .save_file()
+                    {
+                        let img = render_scene_png(map, self.layers, &self.view3d, 1400, 1050);
+                        self.status = match img.save(&p) {
+                            Ok(()) => format!("Exported 3D snapshot {}", p.display()),
+                            Err(e) => format!("export error: {e}"),
+                        };
+                    }
+                }
+            }
+        });
+        ui.label(egui::RichText::new("Drag orbit · scroll zoom · right-drag pan")
+            .color(MUTED).small());
+        ui.separator();
     }
 
     fn canvas3d(&mut self, ui: &mut egui::Ui) {
@@ -3275,8 +3338,75 @@ impl App {
                 egui::FontId::proportional(20.0), Color32::DARK_GRAY);
             return;
         };
-        let scene = build_scene(map, self.layers, &self.view3d,
-            rect.width() as f64, rect.height() as f64);
+        // Cached scene: build_scene only on view/layers/map
+        // change (egui mesh still rebuilt per frame).
+        let scene = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            let v = &self.view3d;
+            (v.mode as u8).hash(&mut hasher);
+            for f in [v.yaw, v.pitch, v.zoom, v.pan.0, v.pan.1,
+                      v.exaggeration, v.light_azimuth, v.light_elevation,
+                      v.section_y, rect.width() as f64, rect.height() as f64] {
+                f.to_bits().hash(&mut hasher);
+            }
+            (v.colour as u8, v.rivers, v.routes, v.towns, v.labels,
+             self.layers.palette, self.layers.terrain,
+             self.layers.hillshade, self.layers.kingdom_alpha.to_bits())
+                .hash(&mut hasher);
+            map.name.hash(&mut hasher);
+            // Cheap map checksum: edits that change the 3D picture.
+            let mut checksum: u64 = 0;
+            for c in &map.cells {
+                checksum = checksum.wrapping_mul(1099511628211)
+                    ^ (c.height.to_bits() ^ (c.state as u64) << 8
+                       ^ (c.biome as u64) << 24 ^ (c.culture as u64) << 40);
+            }
+            // Colours + overlay geometry/names also change the
+            // picture (recolour, rename, waypoint edits).
+            for st in map.active_states() {
+                checksum = checksum.wrapping_mul(1099511628211)
+                    ^ u64::from_le_bytes([st.color[0], st.color[1], st.color[2], 0, 0, 0, 0, 0])
+                    ^ (st.id as u64) << 32;
+            }
+            for b in &map.biomes {
+                checksum = checksum.wrapping_mul(1099511628211)
+                    ^ u64::from_le_bytes([b.color[0], b.color[1], b.color[2], 0, 0, 0, 0, 0])
+                    ^ (b.id as u64) << 32;
+            }
+            for burg in map.active_burgs() {
+                checksum = checksum.wrapping_mul(1099511628211)
+                    ^ burg.x.to_bits() ^ burg.y.to_bits().rotate_left(17)
+                    ^ (burg.capital as u64) << 60;
+                for byte in burg.name.bytes() {
+                    checksum = checksum.wrapping_mul(1099511628211) ^ byte as u64;
+                }
+            }
+            for river in map.active_rivers() {
+                for &c in &river.cells {
+                    checksum = checksum.wrapping_mul(1099511628211) ^ c as u64;
+                }
+            }
+            for route in map.active_routes() {
+                for &(x, y) in &route.points {
+                    checksum = checksum.wrapping_mul(1099511628211)
+                        ^ x.to_bits() ^ y.to_bits().rotate_left(23);
+                }
+            }
+            checksum.hash(&mut hasher);
+            let key = hasher.finish();
+            match &self.scene3d_cache {
+                Some((k, scene)) if *k == key => scene.clone(),
+                _ => {
+                    let scene = std::rc::Rc::new(build_scene(
+                        map, self.layers, &self.view3d,
+                        rect.width() as f64, rect.height() as f64));
+                    self.scene3d_cache = Some((key, scene.clone()));
+                    scene
+                }
+            }
+        };
         let mut mesh = egui::Mesh::default();
         for tri in &scene.tris {
             let base = mesh.vertices.len() as u32;

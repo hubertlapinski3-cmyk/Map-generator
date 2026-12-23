@@ -1131,20 +1131,129 @@ impl MapData {
         }
         // Topography palette -> Azgaar heightmap custom scheme
         // (land stops high->low, ocean shallow->deep), only when
-        // changed so untouched maps keep their exact style bytes.
+        // explicitly picked so untouched maps keep their exact
+        // style bytes. A picked palette must render close to exact
+        // in Azgaar, so also clear what tinted it before (pass 18:
+        // Wellington ocean came out taupe): the Ancient preset's
+        // sepia filter on oceanHeights, blur + 0.7 opacity + skip 2
+        // on landHeights, parchment ocean base / coastal bands /
+        // pattern / antique texture underneath, and inactive
+        // ocean/landmass/coastline layers.
         if self.palette_dirty {
             let idx = self.grid_line + 42;
-            if lines.len() <= idx { lines.resize(idx + 1, String::new()); }
+            if lines.len() <= idx + 2 { lines.resize(idx + 3, String::new()); }
             let mut style: Value = serde_json::from_str(&lines[idx])
                 .unwrap_or_else(|_| Value::Object(Default::default()));
             if !style.is_object() { style = Value::Object(Default::default()); }
             let pal = crate::render::palette(self.palette);
-            style["heightmap"]["groups"]["landHeights"]["options"]["scheme"] =
-                Value::String(crate::render::palette_scheme_land(pal));
-            style["heightmap"]["groups"]["oceanHeights"]["options"]["scheme"] =
-                Value::String(crate::render::palette_scheme_water(pal));
+            let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+            let deep = pal.water_shallow_deep.last().copied().unwrap_or([90, 140, 190]);
+            let shallow = pal.water_shallow_deep.first().copied().unwrap_or(deep);
+            let lowland = pal.land_high_low.last().copied().unwrap_or([170, 195, 120]);
+            for (group, scheme) in [
+                ("landHeights", crate::render::palette_scheme_land(pal)),
+                ("oceanHeights", crate::render::palette_scheme_water(pal)),
+            ] {
+                let g = &mut style["heightmap"]["groups"][group];
+                g["options"]["scheme"] = Value::String(scheme);
+                g["options"]["skip"] = 0.into();
+                g["options"]["terracing"] = 0.into();
+                g["attrs"]["opacity"] = 1.into();
+                g["attrs"]["filter"] = Value::Null;
+            }
+            style["heightmap"]["groups"]["landHeights"]["attrs"]["mask"] =
+                "url(#land)".into();
             style["heightmap"]["groups"]["oceanHeights"]["options"]["render"] = true.into();
+            // Underlays in palette colours, decorations off, so
+            // nothing sepia/parchment shows through at the coast.
+            style["ocean"]["groups"]["base"]["attrs"]["fill"] = hex(deep).into();
+            style["ocean"]["groups"]["pattern"]["attrs"]["opacity"] = 0.into();
+            style["ocean"]["groups"]["oceanLayers"]["attrs"]["filter"] = Value::Null;
+            style["ocean"]["groups"]["oceanWaves"]["attrs"]["opacity"] = 0.into();
+            style["ocean"]["options"]["bands"]["render"] = false.into();
+            style["ocean"]["options"]["bands"]["color"] = hex(shallow).into();
+            style["ocean"]["options"]["bands"]["shore"] = hex(deep).into();
+            style["landmass"]["attrs"]["fill"] = hex(lowland).into();
+            style["landmass"]["attrs"]["opacity"] = 1.into();
+            style["landmass"]["attrs"]["filter"] = Value::Null;
+            style["landmass"]["attrs"]["mask"] = "url(#land)".into();
+            style["texture"]["attrs"]["opacity"] = 0.into();
+            style["texture"]["attrs"]["filter"] = Value::Null;
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"] = "#1f3846".into();
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"] = 0.6.into();
+            style["coastline"]["groups"]["sea_island"]["attrs"]["filter"] = Value::Null;
             lines[idx] = style.to_string();
+            // Terrain layers must be active or Azgaar shows the
+            // parchment base instead of the palette.
+            if let Ok(mut layers) = serde_json::from_str::<Value>(&lines[idx + 2]) {
+                if let Some(active) = layers["active"].as_array_mut() {
+                    for name in ["ocean", "landmass", "heightmap", "coastline"] {
+                        if !active.iter().any(|v| v.as_str() == Some(name)) {
+                            active.push(Value::String(name.into()));
+                        }
+                    }
+                    lines[idx + 2] = layers.to_string();
+                }
+            }
+            // Stored SVG group attrs mirror the style record; patch
+            // only the specific group tags (scoped by id — the SVG
+            // lines are ~400 KB with dozens of groups; a whole-line
+            // replace would strip the compass sepia and reset
+            // religions/provinces opacity too, pass 18 critic).
+            fn patch_tag(line: &mut String, id: &str, f: impl Fn(&str) -> String) {
+                let needle = format!("id=\"{id}\"");
+                if let Some(pos) = line.find(&needle) {
+                    if let Some(start) = line[..pos].rfind('<') {
+                        if let Some(rel_end) = line[pos..].find('>') {
+                            let end = pos + rel_end + 1;
+                            let tag = f(&line[start..end]);
+                            line.replace_range(start..end, &tag);
+                        }
+                    }
+                }
+            }
+            for line in lines.iter_mut() {
+                patch_tag(line, "oceanBase", |t| t.replace(
+                    "fill=\"#e1d0bc\"", &format!("fill=\"{}\"", hex(deep))));
+                patch_tag(line, "landmass", |t| t.replace(
+                    "fill=\"#e3dfce\"", &format!("fill=\"{}\"", hex(lowland))));
+                patch_tag(line, "oceanHeights", |t| t.replace(
+                    " filter=\"url(#filter-sepia)\"", ""));
+                patch_tag(line, "landHeights", |t| t.replace(
+                    "opacity=\"0.7\"", "opacity=\"1\"")
+                    .replace(" filter=\"url(#blur1)\"", ""));
+                patch_tag(line, "oceanWaves", |t| t.replace(
+                    "opacity=\"0.5\"", "opacity=\"0\""));
+                patch_tag(line, "texture", |t| t.replace(
+                    "opacity=\"0.6\"", "opacity=\"0\""));
+                // Coastal-bands rects (shade + lines) by mask name.
+                for (mask, fill) in [("coastal-bands-shade", hex(shallow)),
+                                     ("coastal-bands-lines", hex(shallow))] {
+                    if let Some(pos) = line.find(mask) {
+                        if let Some(start) = line[..pos].rfind("<rect") {
+                            if let Some(rel_end) = line[pos..].find('>') {
+                                let end = pos + rel_end + 1;
+                                let tag = line[start..end]
+                                    .replace("fill=\"#b9b6a1\"", &format!("fill=\"{fill}\""))
+                                    .replace("fill=\"#b4b4af\"", &format!("fill=\"{fill}\""))
+                                    .replace("fill-opacity=\"0.4\"", "fill-opacity=\"0\"");
+                                line.replace_range(start..end, &tag);
+                            }
+                        }
+                    }
+                }
+            }
+            // Settings preset: "ancient" would re-apply sepia/blur
+            // on any Azgaar style touch; scaffold precedent is
+            // "default" when the style record is rewritten.
+            if lines.len() > 1 {
+                if let Ok(mut settings) = serde_json::from_str::<Value>(&lines[1]) {
+                    if settings["style"]["preset"].as_str() == Some("ancient") {
+                        settings["style"]["preset"] = "default".into();
+                        lines[1] = settings.to_string();
+                    }
+                }
+            }
         }
         // Relief: style options always follow the FG multipliers
         // when edited; the stored icon record (grid+43) is only

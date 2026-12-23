@@ -42,6 +42,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --render3d <file.map> <out.png> <atlas|true|globe|section> [palette-index]  3D snapshot PNG");
     eprintln!("  fantasy-generator --palette-sheet <file.map> <out.png>  ARE in every topography palette");
     eprintln!("  fantasy-generator --make-pass17-test <in.map> <out.map>  Wellington palette scheme (Azgaar reload test)");
+    eprintln!("  fantasy-generator --make-pass18-test <in.map> <out.map>  Wellington exact palette, no Ancient sepia/blur (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
@@ -612,7 +613,7 @@ fn main() -> ExitCode {
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
         }
-        Some("--make-pass17-test") => {
+        Some("--make-pass17-test") | Some("--make-pass18-test") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };

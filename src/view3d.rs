@@ -72,7 +72,9 @@ pub fn height_metres(h: f64) -> f64 {
 }
 
 pub struct Tri { pub pts: [(f64, f64); 3], pub depth: f64, pub color: [u8; 3] }
-pub struct Line3 { pub pts: Vec<(f64, f64)>, pub color: [u8; 3], pub width: f64 }
+/// One visible overlay segment (lines are split per segment so
+/// far-side globe segments can be culled and depth-sorted).
+pub struct Line3 { pub pts: Vec<(f64, f64)>, pub depth: f64, pub color: [u8; 3], pub width: f64 }
 pub struct Dot { pub pos: (f64, f64), pub depth: f64, pub capital: bool, pub label: Option<String> }
 pub struct Scene {
     pub tris: Vec<Tri>,
@@ -102,6 +104,42 @@ impl<'a> Sampler<'a> {
         }
         Sampler { map, buckets, bw, cell }
     }
+    /// Inverse-distance weighted sample of the 4 nearest cells:
+    /// height + colour blend smoothly across cell borders, so
+    /// coasts slope instead of stepping cell to cell (pass 18).
+    fn smooth(&self, x: f64, y: f64) -> (f64, Vec<(usize, f64)>) {
+        let bx = ((x / self.cell) as i32).max(0) as usize;
+        let by = ((y / self.cell) as i32).max(0) as usize;
+        let mut near: Vec<(f64, usize)> = Vec::with_capacity(5);
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let (nx, ny) = (bx as i32 + dx, by as i32 + dy);
+                if nx < 0 || ny < 0 || nx as usize >= self.bw { continue; }
+                let idx = ny as usize * self.bw + nx as usize;
+                if idx >= self.buckets.len() { continue; }
+                for &i in &self.buckets[idx] {
+                    let c = &self.map.cells[i];
+                    let d2 = (c.x - x).powi(2) + (c.y - y).powi(2);
+                    let pos = near.iter().position(|&(d, _)| d2 < d).unwrap_or(near.len());
+                    if pos < 4 { near.insert(pos, (d2, i)); near.truncate(4); }
+                }
+            }
+        }
+        if near.is_empty() { return (0.0, vec![(0, 1.0)]); }
+        // Sharp enough to keep kingdom/biome borders readable,
+        // soft enough to smooth the coastline height step.
+        let mut total = 0.0;
+        let mut height = 0.0;
+        let mut weights = Vec::with_capacity(near.len());
+        for (d2, i) in near {
+            let w = 1.0 / (d2 + 9.0);
+            total += w;
+            height += w * self.map.cells[i].height;
+            weights.push((i, w));
+        }
+        for w in &mut weights { w.1 /= total; }
+        (height / total, weights)
+    }
     fn at(&self, x: f64, y: f64) -> usize {
         let bx = ((x / self.cell) as i32).max(0) as usize;
         let by = ((y / self.cell) as i32).max(0) as usize;
@@ -128,10 +166,17 @@ fn shade(color: [u8; 3], n: [f64; 3], view: &View3d) -> [u8; 3] {
     let el = view.light_elevation.to_radians();
     let l = [az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()];
     let d = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).clamp(-1.0, 1.0);
-    let f = 0.72 + 0.38 * d;
+    let f = 0.84 + 0.26 * d;
     [0, 1, 2].map(|i| (color[i] as f64 * f).clamp(0.0, 255.0) as u8)
 }
 
+fn raw_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let len = (n[0].powi(2) + n[1].powi(2) + n[2].powi(2)).sqrt().max(1e-9);
+    [n[0] / len, n[1] / len, n[2] / len]
+}
 fn normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -162,6 +207,34 @@ fn globe_point(map: &MapData, mx: f64, my: f64, z_km: f64) -> [f64; 3] {
     [dot(east), -dot(north), dot(up)]
 }
 
+fn rot_x(p: [f64; 3], a: f64) -> [f64; 3] {
+    let (s, c) = a.sin_cos();
+    [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]
+}
+fn rot_y(p: [f64; 3], a: f64) -> [f64; 3] {
+    let (s, c) = a.sin_cos();
+    [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c]
+}
+/// Globe camera transform (pass 18): tilt the patch for a 3D
+/// read, then orbit around the Earth centre (0,0,-6371) — yaw
+/// orbits longitude, pitch orbits latitude, so dragging can put
+/// ARE on the far side where backface culling hides it. Default
+/// yaw/pitch (-0.5/0.95) is the identity orbit.
+fn globe_view(p: [f64; 3], view: &View3d) -> [f64; 3] {
+    // One composed rotation about the true Earth centre:
+    // translate, tilt+orbit, translate back (pass 18 critic —
+    // tilting about the origin first moved the centre).
+    let centre = [0.0, 0.0, -6371.0];
+    let q = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+    let q = globe_view_dir(q, view);
+    [q[0] + centre[0], q[1] + centre[1], q[2] + centre[2]]
+}
+fn globe_view_dir(v: [f64; 3], view: &View3d) -> [f64; 3] {
+    // Default yaw/pitch: tilt -0.55 only (patch read). Yaw orbits
+    // longitude, pitch orbits latitude around the centre.
+    rot_x(rot_y(rot_x(v, -0.55), view.yaw + 0.5), view.pitch - 0.95)
+}
+
 /// Build the projected scene for a viewport of w x h pixels.
 pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64) -> Scene {
     let sampler = Sampler::new(map);
@@ -184,30 +257,40 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     };
     let z_km = |height: f64| height_metres(height) / 1000.0 * exagg;
 
-    let nx = 110usize;
-    let ny = ((110.0 * map.height / map.width) as usize).clamp(40, 180);
+    let nx = 140usize;
+    let ny = ((140.0 * map.height / map.width) as usize).clamp(50, 220);
+    let mut l = layers;
+    match view.colour {
+        ColourMode::Terrain => { l.kingdoms = false; l.biomes = false; l.cultures = false; l.provinces = false; }
+        ColourMode::Kingdom => { l.kingdoms = true; l.biomes = false; l.cultures = false; l.provinces = false; l.kingdom_alpha = 0.55; }
+        ColourMode::Biome => { l.biomes = true; l.kingdoms = false; l.cultures = false; l.provinces = false; }
+    }
+    // Palette ramp direct (depth gradation preserved); only a
+    // slight temper so shallow stops don't glow on dark chrome.
+    let water_of = |height: f64| blend(
+        terrain_color_palette(palette(layers.palette), height),
+        [62, 102, 142], 0.18);
     let mut grid: Vec<Vec<([f64; 3], [u8; 3], bool)>> = Vec::with_capacity(ny + 1);
     for j in 0..=ny {
         let mut row = Vec::with_capacity(nx + 1);
         for i in 0..=nx {
             let mx = map.width * i as f64 / nx as f64;
             let my = map.height * j as f64 / ny as f64;
-            let ci = sampler.at(mx, my);
-            let cell = &map.cells[ci];
-            let land = cell.is_land();
-            let z = if land { z_km(cell.height) } else { z_km(cell.height).clamp(-3.0, 0.0) };
-            let mut l = layers;
-            match view.colour {
-                ColourMode::Terrain => { l.kingdoms = false; l.biomes = false; l.cultures = false; l.provinces = false; }
-                ColourMode::Kingdom => { l.kingdoms = true; l.biomes = false; l.cultures = false; l.provinces = false; l.kingdom_alpha = 0.55; }
-                ColourMode::Biome => { l.biomes = true; l.kingdoms = false; l.cultures = false; l.provinces = false; }
+            // Weighted sample: height/colour blend across the
+            // nearest cells, so coasts slope smoothly (pass 18).
+            let (height, weights) = sampler.smooth(mx, my);
+            let land = height >= crate::map::SEA_LEVEL;
+            let z = z_km(height).clamp(-3.0 * exagg.max(1.0), f64::MAX);
+            let mut acc = [0.0f64; 3];
+            for (ci, w) in &weights {
+                let cell = &map.cells[*ci];
+                let c = if cell.is_land() { cell_color(map, *ci, l) }
+                    else { water_of(cell.height) };
+                for k in 0..3 { acc[k] += w * c[k] as f64; }
             }
-            let color = if land { cell_color(map, ci, l) }
-                else { blend(blend(terrain_color_palette(palette(layers.palette), cell.height),
-                    palette(layers.palette).water_shallow_deep.last().copied().unwrap_or([90, 140, 190]), 0.55),
-                    [62, 102, 142], 0.38) };
+            let color = [0, 1, 2].map(|k| acc[k].clamp(0.0, 255.0) as u8);
             let p = match view.mode {
-                Mode3d::Globe => globe_point(map, mx, my, z),
+                Mode3d::Globe => globe_view(globe_point(map, mx, my, z), view),
                 _ => [(mx - map.width / 2.0) * km_per_px,
                       (my - map.height / 2.0) * km_per_px, z],
             };
@@ -225,6 +308,11 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     };
     let scale = (w.min(h) * 0.92 / extent.max(1.0)) * view.zoom;
     let project = |p: [f64; 3]| -> ((f64, f64), f64) {
+        if view.mode == Mode3d::Globe {
+            // Already orbited around the Earth centre; orthographic.
+            return ((w / 2.0 + view.pan.0 + p[0] * scale,
+                     h / 2.0 + view.pan.1 + p[1] * scale), p[2]);
+        }
         let x1 = p[0] * cy - p[1] * sy;
         let y1 = p[0] * sy + p[1] * cy;
         let y2 = y1 * cp - p[2] * sp;
@@ -255,12 +343,36 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
         }
         let _ = (centre_lat, centre_lon);
     }
+    // Camera sits along +view_dir (depth axis); a triangle is
+    // front-facing when its raw normal points toward the camera.
+    // Culling backfaces stops the globe patch showing through the
+    // Earth disc when orbited to the far side (pass 18).
+    let view_dir = if view.mode == Mode3d::Globe { [0.0, 0.0, 1.0] }
+        else { [sy * sp, cy * sp, cp] };
     for j in 0..ny {
         for i in 0..nx {
             let a = grid[j][i]; let b = grid[j][i + 1];
             let c = grid[j + 1][i]; let d = grid[j + 1][i + 1];
             for (p0, p1, p2) in [(a, b, d), (a, d, c)] {
-                let n = normal(p0.0, p1.0, p2.0);
+                let rn = raw_normal(p0.0, p1.0, p2.0);
+                if rn[0] * view_dir[0] + rn[1] * view_dir[1] + rn[2] * view_dir[2] <= 0.0 {
+                    continue;
+                }
+                if view.mode == Mode3d::Globe {
+                    // Steep far-side slopes can face the camera
+                    // while the patch is behind the Earth; cull by
+                    // radial facing of the triangle centre too.
+                    let c = [(p0.0[0] + p1.0[0] + p2.0[0]) / 3.0,
+                             (p0.0[1] + p1.0[1] + p2.0[1]) / 3.0,
+                             (p0.0[2] + p1.0[2] + p2.0[2]) / 3.0 + 6371.0];
+                    if c[2] <= 0.0 { continue; }
+                }
+                // Shading normal: orient toward camera (the z-flip
+                // in normal() is wrong past the globe limb).
+                let n = if rn[0] * view_dir[0] + rn[1] * view_dir[1]
+                    + rn[2] * view_dir[2] < 0.0 {
+                    [-rn[0], -rn[1], -rn[2]]
+                } else { rn };
                 let base = blend(blend(p0.1, p1.1, 0.5), p2.1, 0.33);
                 let (s0, d0) = project(p0.0);
                 let (s1, d1) = project(p1.0);
@@ -273,49 +385,90 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     }
     tris.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Overlays projected on the surface.
-    let surface = |mx: f64, my: f64| -> ((f64, f64), f64) {
-        let ci = sampler.at(mx, my);
-        let cell = &map.cells[ci];
-        let z = z_km(cell.height).max(0.0) + if view.mode == Mode3d::TrueScale { 0.05 } else { 1.0 };
+    // Overlays projected on the surface. Each point carries
+    // depth + facing: on the globe, far-side points (surface
+    // normal away from camera) are culled instead of drawing
+    // through the Earth; segments/dots depth-sort (pass 18).
+    let surface = |mx: f64, my: f64| -> ((f64, f64), f64, bool) {
+        let (height, _) = sampler.smooth(mx, my);
+        let z = z_km(height).max(0.0) + if view.mode == Mode3d::TrueScale { 0.05 } else { 1.0 };
         let p = match view.mode {
-            Mode3d::Globe => globe_point(map, mx, my, z),
+            Mode3d::Globe => globe_view(globe_point(map, mx, my, z), view),
             _ => [(mx - map.width / 2.0) * km_per_px,
                   (my - map.height / 2.0) * km_per_px, z],
         };
-        project(p)
+        let up = match view.mode {
+            // Radial direction from sphere centre (0,0,-6371).
+            Mode3d::Globe => {
+                // Radial up, carried through the camera orbit.
+                let raw = globe_point(map, mx, my, z);
+                let r = [raw[0], raw[1], raw[2] + 6371.0];
+                let len = (r[0].powi(2) + r[1].powi(2) + r[2].powi(2)).sqrt().max(1e-9);
+                globe_view_dir([r[0] / len, r[1] / len, r[2] / len], view)
+            }
+            _ => [0.0, 0.0, 1.0],
+        };
+        let facing = up[0] * view_dir[0] + up[1] * view_dir[1] + up[2] * view_dir[2];
+        let (pos, depth) = project(p);
+        (pos, depth, facing > 0.02)
     };
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line3> = Vec::new();
+    let push_line = |pts: Vec<((f64, f64), f64, bool)>, color: [u8; 3], width: f64,
+                         lines: &mut Vec<Line3>| {
+        for pair in pts.windows(2) {
+            if !pair[0].2 || !pair[1].2 { continue; }
+            lines.push(Line3 { pts: vec![pair[0].0, pair[1].0],
+                depth: (pair[0].1 + pair[1].1) / 2.0, color, width });
+        }
+    };
     if view.rivers {
         for river in map.active_rivers() {
-            let pts: Vec<(f64, f64)> = river.cells.iter()
+            let pts: Vec<_> = river.cells.iter()
                 .filter_map(|&c| map.cells.get(c))
-                .map(|c| surface(c.x, c.y).0).collect();
-            if pts.len() > 1 { lines.push(Line3 { pts, color: [52, 102, 186], width: 1.4 }); }
+                .map(|c| surface(c.x, c.y)).collect();
+            push_line(pts, [52, 102, 186], 1.4, &mut lines);
         }
     }
     if view.routes {
         for route in map.active_routes() {
-            let pts: Vec<(f64, f64)> = route.points.iter()
-                .map(|&(x, y)| surface(x, y).0).collect();
-            if pts.len() > 1 {
-                lines.push(Line3 { pts,
-                    color: if route.group == "searoutes" { [120, 160, 220] } else { [150, 105, 60] },
-                    width: 1.1 });
+            // Subdivide long route legs so limb culling follows
+            // the surface instead of dropping whole chords.
+            let mut map_pts: Vec<(f64, f64)> = Vec::new();
+            for pair in route.points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / 18.0)
+                    .ceil().max(1.0) as usize;
+                for i in 0..steps {
+                    let t = i as f64 / steps as f64;
+                    map_pts.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                }
             }
+            if let Some(&last) = route.points.last() { map_pts.push(last); }
+            let pts: Vec<_> = map_pts.iter()
+                .map(|&(x, y)| surface(x, y)).collect();
+            let color = if route.group == "searoutes" { [120, 160, 220] } else { [150, 105, 60] };
+            push_line(pts, color, 1.1, &mut lines);
         }
     }
+    lines.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
     let mut dots = Vec::new();
     if view.towns {
         for burg in map.active_burgs() {
             if !burg.capital && view.mode == Mode3d::Globe { continue; }
-            let (pos, depth) = surface(burg.x, burg.y);
+            let (pos, depth, visible) = surface(burg.x, burg.y);
+            if !visible { continue; }
             dots.push(Dot { pos, depth, capital: burg.capital,
                 label: if view.labels && burg.capital { Some(burg.name.clone()) } else { None } });
         }
     }
-    let north = (project([0.0, 0.0, 0.0]).0,
-                 project([0.0, -height_km * 0.08, 0.0]).0);
+    dots.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+    let north = if view.mode == Mode3d::Globe {
+        (project(globe_view([0.0, 0.0, 0.0], view)).0,
+         project(globe_view([0.0, -height_km * 0.08, 0.0], view)).0)
+    } else {
+        (project([0.0, 0.0, 0.0]).0,
+         project([0.0, -height_km * 0.08, 0.0]).0)
+    };
     let readout = match view.mode {
         Mode3d::Atlas => format!(
             "{} · {:.0}×{:.0} km · relief ×{:.0} (highest {:.0} m shown as {:.0} km)",
@@ -399,9 +552,9 @@ fn cross_section(map: &MapData, layers: Layers, view: &View3d,
     }
     // Sea level line + profile outline.
     lines.push(Line3 { pts: vec![(margin, y_of(0.0)), (margin + plot_w, y_of(0.0))],
-        color: [90, 140, 200], width: 1.2 });
+        depth: 2.5, color: [90, 140, 200], width: 1.2 });
     lines.push(Line3 { pts: profile.iter().map(|&(mx, z, _, _)| (x_of(mx), y_of(z))).collect(),
-        color: [40, 32, 24], width: 1.6 });
+        depth: 2.6, color: [40, 32, 24], width: 1.6 });
     // Towns near the section line.
     let mut dots = Vec::new();
     if view.towns {
@@ -519,6 +672,53 @@ mod tests {
         let re = MapData::load(&out).unwrap();
         assert_eq!(re.palette, 5);
         assert_eq!(re.active_states().count(), 10);
+        // Pass 18: picked palette must not be tinted by the Ancient
+        // preset in Azgaar (Wellington ocean was taupe): no sepia/
+        // blur filters, full opacity, skip 0, palette ocean base,
+        // terrain layers active.
+        let text = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let grid = lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let style: serde_json::Value =
+            serde_json::from_str(lines[grid + 42]).unwrap();
+        for group in ["landHeights", "oceanHeights"] {
+            let g = &style["heightmap"]["groups"][group];
+            assert_eq!(g["attrs"]["opacity"], 1, "{group} opacity");
+            assert!(g["attrs"]["filter"].is_null(), "{group} filter");
+            assert_eq!(g["options"]["skip"], 0, "{group} skip");
+        }
+        assert_eq!(style["heightmap"]["groups"]["oceanHeights"]["options"]["scheme"],
+            "#c8e6eb,#82d2f5,#0a91eb");
+        assert_eq!(style["ocean"]["groups"]["base"]["attrs"]["fill"], "#0a91eb");
+        assert_eq!(style["ocean"]["options"]["bands"]["render"], false);
+        assert_eq!(style["texture"]["attrs"]["opacity"], 0);
+        let layers: serde_json::Value =
+            serde_json::from_str(lines[grid + 44]).unwrap();
+        let active: Vec<&str> = layers["active"].as_array().unwrap()
+            .iter().filter_map(|v| v.as_str()).collect();
+        for name in ["ocean", "landmass", "heightmap", "coastline"] {
+            assert!(active.contains(&name), "layer {name} active");
+        }
+        assert!(text.contains("id=\"compass\" data-layer=\"compass\" style=\"display: none;\" opacity=\"0.5\" filter=\"url(#filter-sepia)\""),
+            "compass sepia untouched by scoped patch");
+        assert!(text.contains("id=\"religions\" data-layer=\"religions\" style=\"display: none;\" opacity=\"0.7\""),
+            "religions opacity untouched");
+        let settings: serde_json::Value =
+            serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(settings["style"]["preset"], "default",
+            "ancient preset cleared so Azgaar cannot re-apply sepia");
+        // Untouched map: style/layers/settings bytes preserved.
+        let plain = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
+        let out2 = std::env::temp_dir().join("fantasy-generator-untouched-test.map");
+        plain.save(&out2).unwrap();
+        let orig = std::fs::read_to_string("assets/ARE.map").unwrap();
+        let saved = std::fs::read_to_string(&out2).unwrap();
+        let (ol, sl): (Vec<&str>, Vec<&str>) =
+            (orig.lines().collect(), saved.lines().collect());
+        let g = ol.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        assert!(sl[1].contains("\"preset\":\"ancient\""), "preset untouched");
+        assert_eq!(ol[g + 42], sl[g + 42], "style untouched");
+        assert_eq!(ol[g + 44], sl[g + 44], "layers untouched");
         // Undo snapshot carries palette.
         let snap = map.snapshot();
         assert!(map.set_palette(2));
@@ -536,6 +736,27 @@ mod tests {
             let img = render_scene_png(&map, Layers::default(), &view, 450, 350);
             assert_eq!(img.width(), 450);
         }
+        // Globe orbited to the far side: patch triangles, lines
+        // and dots are culled, only the Earth disc remains.
+        let far = View3d { mode: Mode3d::Globe,
+            yaw: std::f64::consts::PI - 0.5, ..Default::default() };
+        let s = build_scene(&map, Layers::default(), &far, 900.0, 700.0);
+        assert!(s.tris.len() <= 80, "far globe tris {}", s.tris.len());
+        assert!(s.lines.is_empty(), "far globe lines {}", s.lines.len());
+        assert!(s.dots.is_empty(), "far globe dots {}", s.dots.len());
+        let near = View3d { mode: Mode3d::Globe, ..Default::default() };
+        let s = build_scene(&map, Layers::default(), &near, 900.0, 700.0);
+        assert!(s.tris.len() > 5000 && !s.lines.is_empty() && !s.dots.is_empty());
+        assert!(s.lines.windows(2).all(|w| w[0].depth <= w[1].depth + 1e-9));
+        assert!(s.dots.windows(2).all(|w| w[0].depth <= w[1].depth + 1e-9));
+        // Limb orbit (yaw ~90 deg): partial patch, finite scene.
+        let limb = View3d { mode: Mode3d::Globe,
+            yaw: std::f64::consts::FRAC_PI_2 - 0.5, ..Default::default() };
+        let s = build_scene(&map, Layers::default(), &limb, 900.0, 700.0);
+        assert!(s.tris.len() > 80 && s.tris.len() < 40000,
+            "limb tris {}", s.tris.len());
+        assert!(s.tris.iter().all(|t| t.pts.iter()
+            .all(|p| p.0.is_finite() && p.1.is_finite())));
         // True scale relief must be tiny vs atlas.
         let true_view = View3d { mode: Mode3d::TrueScale, ..Default::default() };
         let s = build_scene(&map, Layers::default(), &true_view, 900.0, 700.0);

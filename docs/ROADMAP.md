@@ -49,6 +49,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Relief icons + label style editor + culture-flavoured name generator (pass 15)
 - [x] Relief record write-back (preserve/regenerate), density/size, PNG river/route + SVG town labels, curated name stems, kingdom label mode (pass 16)
 - [x] 3D visualisation (atlas/true-scale/globe/cross-section) + topography palettes (pass 17)
+- [x] Exact palette rendering in Azgaar (no Ancient sepia/blur/opacity), globe backface culling + depth overlays, cached/smoother 3D mesh, dedicated palette/3D panel (pass 18)
 - [x] Azgaar reload verification for edit classes through pass 15 (pass 16/17 pending)
 
 ## Next candidates (in value order)

@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "fantasy-generator"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ab_glyph",
  "eframe",
