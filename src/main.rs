@@ -25,7 +25,9 @@ fn window_size() -> [f32; 2] {
     if let Ok(v) = std::env::var("FG_WINDOW") {
         let mut it = v.split('x');
         if let (Some(w), Some(h)) = (it.next(), it.next()) {
-            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) { return [w, h]; }
+            if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                if w.is_finite() && h.is_finite() && w >= 320.0 && h >= 240.0 { return [w, h]; }
+            }
         }
     }
     [1100.0, 800.0]

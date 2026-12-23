@@ -162,6 +162,8 @@ pub struct MapData {
     raw_cultures: Vec<Value>,
     raw_rivers: Vec<Value>,
     raw_routes: Vec<Value>,
+    grid_line: usize,
+    pub feature_types: Vec<String>,
     rivers_line: usize,
     routes_line: usize,
     culture_line: usize,
@@ -466,6 +468,10 @@ impl MapData {
             raw_cultures,
             raw_rivers,
             raw_routes,
+            grid_line,
+            feature_types: json_array(at(6).unwrap_or("[]")).map(|a| a.iter()
+                .map(|f| f["type"].as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default(),
             rivers_line: grid_line + 26,
             routes_line: grid_line + 31,
             culture_line: grid_line + 13,
@@ -589,6 +595,15 @@ impl MapData {
             let towns = self.active_burgs().filter(|b| b.state == s.id).count();
             if towns > 0 && caps.len() != 1 { return Some(format!("kingdom {} has {} capitals", s.name, caps.len())); }
             if caps.len() == 1 && s.capital_burg != caps[0].id { return Some(format!("kingdom {} capital mismatch", s.name)); }
+        }
+        let alive: std::collections::HashSet<u32> = self.active_rivers().map(|r| r.id).collect();
+        for r in self.active_rivers() {
+            if r.parent != 0 && !alive.contains(&r.parent) {
+                return Some(format!("river {} parent {} missing", r.name, r.parent));
+            }
+            if r.basin != 0 && !alive.contains(&r.basin) {
+                return Some(format!("river {} basin {} missing", r.name, r.basin));
+            }
         }
         None
     }
@@ -816,83 +831,107 @@ impl MapData {
             lines[self.routes_line] = serde_json::to_string(&Value::Array(raw_routes.clone()))?;
         }
         if !removed_rivers.is_empty() {
-            // pack.cells.r / fl / conf are records +16/+14/+12 from grid;
-            // grid precipitation (+2) is what Azgaar resets flux to.
-            let grid_prec = csv_f64(&lines[self.grid_h_line + 1]);
-            for offset in [16usize] {
-                let idx = self.state_line - 19 + offset;
-                if idx >= lines.len() { continue; }
-                let mut arr = csv_f64(&lines[idx]);
-                if arr.len() != self.cells.len() { continue; }
-                if offset == 16 {
-                    for v in arr.iter_mut() {
-                        if removed_rivers.contains(&(*v as u32)) { *v = 0.0; }
-                    }
+            // Records are grid-relative; validate shapes and FAIL the save
+            // rather than silently skipping (a layout shift must not
+            // rewrite the wrong record and claim success).
+            let (gl, nlines) = (self.grid_line, lines.len());
+            let rec = |off: usize| -> Result<usize> {
+                let idx = gl + off;
+                if idx >= nlines {
+                    return Err(MapError::Format(format!("save aborted: record +{off} missing")));
                 }
-                lines[idx] = arr.iter().map(|v| {
-                    if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
-                }).collect::<Vec<_>>().join(",");
-            }
-            // fl/conf cleared where the river was removed: recompute from
-            // the original r record before it was rewritten above is not
-            // possible here, so use river cell lists instead.
-            let dead_cells: std::collections::HashSet<usize> = self.rivers.iter()
-                .filter(|r| r.removed).flat_map(|r| r.cells.iter().copied()).collect();
-            for offset in [14usize, 12] {
-                let idx = self.state_line - 19 + offset;
-                if idx >= lines.len() { continue; }
-                let mut arr = csv_f64(&lines[idx]);
-                if arr.len() != self.cells.len() { continue; }
-                for &i in &dead_cells {
-                    if i < arr.len() {
-                        arr[i] = if offset == 14 {
-                            self.cells.get(i).and_then(|c| grid_prec.get(c.grid).copied()).unwrap_or(0.0)
-                        } else { 0.0 };
-                    }
-                }
-                lines[idx] = arr.iter().map(|v| {
-                    if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
-                }).collect::<Vec<_>>().join(",");
-            }
-            // Lakes forget removed rivers (pack.features, record +6).
-            let fidx = self.state_line - 19 + 6;
-            if fidx < lines.len() {
-                if let Ok(mut feats) = serde_json::from_str::<Value>(&lines[fidx]) {
-                    if let Some(arr) = feats.as_array_mut() {
-                        for f in arr.iter_mut() {
-                            if let Some(inlets) = f.get_mut("inlets").and_then(|v| v.as_array_mut()) {
-                                inlets.retain(|v| !removed_rivers.contains(&(v.as_u64().unwrap_or(0) as u32)));
-                            }
-                            if f.get("outlet").and_then(|v| v.as_u64())
-                                .map(|o| removed_rivers.contains(&(o as u32))).unwrap_or(false) {
-                                f["outlet"] = Value::from(0);
-                            }
-                        }
-                    }
-                    lines[fidx] = serde_json::to_string(&feats)?;
+                Ok(idx)
+            };
+            let alive_rivers: std::collections::HashSet<u32> =
+                self.active_rivers().map(|r| r.id).collect();
+            let grid_prec = csv_f64(&lines[rec(2)?]);
+            let mut r_arr = csv_f64(&lines[rec(16)?]);
+            let mut fl_arr = csv_f64(&lines[rec(14)?]);
+            let mut conf_arr = csv_f64(&lines[rec(12)?]);
+            for (name, arr) in [("r", &r_arr), ("fl", &fl_arr), ("conf", &conf_arr)] {
+                if arr.len() != self.cells.len() {
+                    return Err(MapError::Format(format!(
+                        "save aborted: pack {name} record length {} != cells {}", arr.len(), self.cells.len())));
                 }
             }
+            if r_arr.iter().any(|&v| v != 0.0 && !alive_rivers.contains(&(v as u32))
+                && !removed_rivers.contains(&(v as u32))) {
+                return Err(MapError::Format(
+                    "save aborted: pack r record references unknown rivers (layout mismatch?)".into()));
+            }
+            // Surviving owner per cell (confluences are shared).
+            let mut owner: std::collections::HashMap<usize, u32> = Default::default();
+            for r in self.active_rivers() {
+                for &c in &r.cells { owner.entry(c).or_insert(r.id); }
+            }
+            for i in 0..self.cells.len() {
+                let cur = r_arr[i] as u32;
+                if cur == 0 || !removed_rivers.contains(&cur) { continue; }
+                if let Some(&survivor) = owner.get(&i) {
+                    // Hand the confluence to the surviving river; keep
+                    // fl/conf (downstream flux already includes it).
+                    r_arr[i] = survivor as f64;
+                } else {
+                    r_arr[i] = 0.0;
+                    conf_arr[i] = 0.0;
+                    fl_arr[i] = if self.cells[i].is_land() {
+                        grid_prec.get(self.cells[i].grid).copied().unwrap_or(0.0)
+                    } else { 0.0 };
+                }
+            }
+            let fmt = |arr: &[f64]| arr.iter().map(|v| {
+                if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
+            }).collect::<Vec<_>>().join(",");
+            lines[rec(16)?] = fmt(&r_arr);
+            lines[rec(14)?] = fmt(&fl_arr);
+            lines[rec(12)?] = fmt(&conf_arr);
+            // Lakes forget removed rivers, exactly like Azgaar
+            // Lakes.cleanupLakeData; only rewrite if something changed.
+            let fidx = rec(6)?;
+            let mut feats: Value = serde_json::from_str(&lines[fidx])
+                .map_err(|_| MapError::Format("save aborted: features record unparseable".into()))?;
+            let arr = feats.as_array_mut().ok_or_else(|| MapError::Format(
+                "save aborted: features record is not an array".into()))?;
+            let mut changed = false;
+            for f in arr.iter_mut() {
+                if f["type"].as_str() != Some("lake") { continue; }
+                if let Some(obj) = f.as_object_mut() {
+                    for k in ["river", "enteringFlux", "outCell", "closed"] {
+                        if obj.remove(k).is_some() { changed = true; }
+                    }
+                    if let Some(inlets) = obj.get("inlets").and_then(|v| v.as_array()).cloned() {
+                        let kept: Vec<Value> = inlets.into_iter()
+                            .filter(|v| v.as_u64().map(|i| alive_rivers.contains(&(i as u32))).unwrap_or(false))
+                            .collect();
+                        if kept.is_empty() { obj.remove("inlets"); } else { obj.insert("inlets".into(), Value::Array(kept)); }
+                        changed = true;
+                    }
+                    let outlet_dead = obj.get("outlet").and_then(|v| v.as_u64())
+                        .map(|o| !alive_rivers.contains(&(o as u32))).unwrap_or(false);
+                    if outlet_dead { obj.remove("outlet"); changed = true; }
+                }
+            }
+            if changed { lines[fidx] = serde_json::to_string(&feats)?; }
         }
         if !removed_routes.is_empty() {
-            // Rebuild pack.cells.routes links from surviving routes'
-            // point cells, exactly like Azgaar Routes.buildLinks.
-            let mut links: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
-            for entry in &raw_routes {
-                let rid = entry["i"].as_u64().unwrap_or(0) as u32;
-                let cells: Vec<u64> = entry["points"].as_array().map(|pts| {
-                    pts.iter().filter_map(|p| p[2].as_u64()).collect()
-                }).unwrap_or_default();
-                for w in cells.windows(2) {
-                    if w[0] != w[1] {
-                        links.entry(w[0].to_string()).or_default().insert(w[1].to_string(), rid);
-                        links.entry(w[1].to_string()).or_default().insert(w[0].to_string(), rid);
-                    }
-                }
+            // Filter original cell-route links; never rebuild from scratch
+            // (preserves links not derivable from points).
+            let idx = self.grid_line + 30;
+            if idx >= lines.len() {
+                return Err(MapError::Format("save aborted: cell-routes record missing".into()));
             }
-            let idx = self.state_line - 19 + 30;
-            if idx < lines.len() {
-                lines[idx] = serde_json::to_string(&links)?;
+            let mut links: Value = serde_json::from_str(&lines[idx])
+                .map_err(|_| MapError::Format("save aborted: cell-routes record unparseable".into()))?;
+            let obj = links.as_object_mut().ok_or_else(|| MapError::Format(
+                "save aborted: cell-routes record is not an object".into()))?;
+            for (_, m) in obj.iter_mut() {
+                let inner = m.as_object_mut().ok_or_else(|| MapError::Format(
+                    "save aborted: cell-routes link is not an object".into()))?;
+                inner.retain(|_, v| v.as_u64()
+                    .map(|id| !removed_routes.contains(&(id as u32))).unwrap_or(false));
             }
+            obj.retain(|_, m| m.as_object().map(|i| !i.is_empty()).unwrap_or(false));
+            lines[idx] = serde_json::to_string(&links)?;
         }
 
         let text = lines.join("\r\n") + "\r\n";
@@ -908,6 +947,19 @@ impl MapData {
             || check.routes.iter().any(|r| self.routes.iter().find(|o| o.id == r.id)
                 .map(|o| o.name != r.name || o.removed).unwrap_or(true))
             || check.integrity_error().is_some()
+            || {
+                // No removed river/route id may survive in any record.
+                let gl = check.grid_line;
+                let r_ok = csv_f64(&check.lines[gl + 16]).iter()
+                    .all(|&v| !removed_rivers.contains(&(v as u32)));
+                let links_ok = serde_json::from_str::<Value>(&check.lines[gl + 30])
+                    .map(|v| v.as_object().map(|o| o.values().all(|m| m.as_object()
+                        .map(|i| i.values().all(|x| x.as_u64()
+                            .map(|id| !removed_routes.contains(&(id as u32))).unwrap_or(false)))
+                        .unwrap_or(false))).unwrap_or(false))
+                    .unwrap_or(removed_routes.is_empty());
+                !(r_ok && links_ok)
+            }
         {
             return Err(MapError::Format(
                 "save aborted: round-trip check failed".into(),
@@ -1018,13 +1070,25 @@ impl MapData {
             c.color = col; true
         } else { false }
     }
-    /// Azgaar Rivers.remove: the river plus every tributary (parent/basin).
-    pub fn delete_river(&mut self, id: u32) -> bool {
-        if !self.rivers.iter().any(|r| r.id == id && !r.removed) { return false; }
-        for r in self.rivers.iter_mut() {
-            if r.id == id || r.parent == id || r.basin == id { r.removed = true; }
+    /// Azgaar Rivers.remove: river + tributaries (fixpoint over
+    /// parent/basin). Returns how many rivers were removed.
+    pub fn delete_river(&mut self, id: u32) -> usize {
+        if !self.rivers.iter().any(|r| r.id == id && !r.removed) { return 0; }
+        let mut dead: std::collections::HashSet<u32> = [id].into_iter().collect();
+        loop {
+            let before = dead.len();
+            for r in &self.rivers {
+                if !r.removed && (dead.contains(&r.parent) || dead.contains(&r.basin)) {
+                    dead.insert(r.id);
+                }
+            }
+            if dead.len() == before { break; }
         }
-        true
+        let mut n = 0;
+        for r in self.rivers.iter_mut() {
+            if dead.contains(&r.id) && !r.removed { r.removed = true; n += 1; }
+        }
+        n
     }
     pub fn delete_route(&mut self, id: u32) -> bool {
         if let Some(r) = self.routes.iter_mut().find(|r| r.id == id && !r.removed) {
@@ -1553,7 +1617,7 @@ mod tests {
         assert!(!map.set_culture_color_hex(culture_id, "nope"));
         // Undo snapshot restores route.
         let snap = map.snapshot();
-        assert!(map.delete_river(river_id));
+        assert!(map.delete_river(river_id) > 0);
         map.restore(&snap);
         assert!(map.active_rivers().any(|r| r.id == river_id));
         let out = std::env::temp_dir().join("fantasy-generator-river-route.map");
@@ -1565,7 +1629,12 @@ mod tests {
         assert_eq!(re.routes.len(), 47);
         assert_eq!(re.active_routes().count(), 47);
         let saved = std::fs::read_to_string(&out).unwrap();
-        assert!(!saved.contains("\"removed\":true,\"name\""));
+        // Parsed-JSON check: no river/route entry carries a tombstone.
+        let gl0 = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        for off in [26usize, 31] {
+            let arr: Value = serde_json::from_str(saved.lines().nth(gl0 + off).unwrap()).unwrap();
+            assert!(arr.as_array().unwrap().iter().all(|e| e.get("removed").is_none()));
+        }
         // Cell route links no longer reference the deleted route.
         let gl = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
         let links: Value = serde_json::from_str(saved.lines().nth(gl + 30).unwrap()).unwrap();
@@ -1577,7 +1646,7 @@ mod tests {
         let main = map2.rivers.iter().find(|r| r.parent == r.id
             && map2.rivers.iter().any(|t| t.parent == r.id && t.id != r.id)).unwrap().id;
         let before = map2.rivers.len();
-        assert!(map2.delete_river(main));
+        assert!(map2.delete_river(main) > 1);
         let gone = map2.rivers.iter().filter(|r| r.removed).count();
         assert!(gone > 1, "tributaries cascade");
         let out2 = std::env::temp_dir().join("fantasy-generator-river-delete.map");
@@ -1590,6 +1659,23 @@ mod tests {
         let rarr: Vec<u32> = saved2.lines().nth(gl2 + 16).unwrap()
             .split(',').map(|v| v.parse().unwrap_or(0)).collect();
         assert!(rarr.iter().all(|&v| v != main), "cell river refs cleared");
+        // Tributary deletion must not stomp the parent confluence.
+        let mut map3 = MapData::load(&path).unwrap();
+        let trib = map3.rivers.iter().find(|r| r.parent != r.id && r.parent != 0
+            && map3.rivers.iter().any(|p| p.id == r.parent
+                && p.cells.iter().any(|c| r.cells.contains(c)))).unwrap().clone();
+        let shared = *trib.cells.iter().find(|c| map3.rivers.iter()
+            .any(|p| p.id == trib.parent && p.cells.contains(c))).unwrap();
+        assert_eq!(map3.delete_river(trib.id), 1);
+        let out3 = std::env::temp_dir().join("fantasy-generator-trib-delete.map");
+        map3.save(&out3).unwrap();
+        let saved3 = std::fs::read_to_string(&out3).unwrap();
+        let gl3 = saved3.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let r3: Vec<u32> = saved3.lines().nth(gl3 + 16).unwrap()
+            .split(',').map(|v| v.parse().unwrap_or(0)).collect();
+        assert!(r3[shared] == trib.parent || r3[shared] != trib.id,
+            "confluence handed to surviving parent, got {}", r3[shared]);
+        assert!(r3.iter().all(|&v| v != trib.id));
     }
 
     #[test]

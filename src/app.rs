@@ -47,8 +47,9 @@ enum Preset {
     Custom,
 }
 
+enum LabelTarget { Burg(u32), State(u32) }
 struct LabelEdit {
-    burg: Option<u32>, // None = kingdom (paint_state)
+    target: LabelTarget, // captured at click time, never re-resolved
     text: String,
     pos: egui::Pos2,
     focus: bool,
@@ -177,6 +178,7 @@ impl App {
     }
 
     fn after_load(&mut self) {
+        self.label_edit = None;
         if let Some(map) = &self.map {
             self.paint_state = map.active_states().min_by(|a, b| a.name.cmp(&b.name)).map(|s| s.id).unwrap_or(0);
             self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
@@ -637,7 +639,10 @@ impl eframe::App for App {
                         }
                     });
                     let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "FantasyGenerator".into());
-                    ui.label(egui::RichText::new(name).strong().size(16.0));
+                    let shown = if name.chars().count() > 18 {
+                        format!("{}…", name.chars().take(17).collect::<String>())
+                    } else { name };
+                    ui.label(egui::RichText::new(shown).strong().size(16.0));
                     if self.dirty {
                         ui.label(egui::RichText::new("● unsaved").color(ACCENT).small());
                     } else if let Some(t) = &self.saved_at {
@@ -1134,11 +1139,13 @@ impl App {
                     }
                     if delete {
                         let snap = map.snapshot();
-                        if map.delete_river(id) {
+                        let n = map.delete_river(id);
+                        if n > 0 {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.selected_river = None;
                             self.dirty = true;
-                            self.status = "River deleted (undo available)".into();
+                            self.status = if n == 1 { "River deleted (undo available)".into() }
+                                else { format!("River + {} tributaries deleted (undo available)", n - 1) };
                         }
                     }
                 }
@@ -1481,7 +1488,7 @@ impl App {
                                 self.selected_burg = Some(id);
                                 if let Some(b) = map.burgs.iter().find(|b| b.id == id) {
                                     self.label_edit = Some(LabelEdit {
-                                        burg: Some(id), text: b.name.clone(),
+                                        target: LabelTarget::Burg(id), text: b.name.clone(),
                                         pos: to_screen(b.x, b.y), focus: true,
                                     });
                                 }
@@ -1497,7 +1504,7 @@ impl App {
                                         }
                                         if let Some(st) = map.states.iter().find(|st| st.id == state) {
                                             self.label_edit = Some(LabelEdit {
-                                                burg: None, text: st.name.clone(),
+                                                target: LabelTarget::State(state), text: st.name.clone(),
                                                 pos: to_screen(mx, my), focus: true,
                                             });
                                         }
@@ -1629,9 +1636,9 @@ impl App {
                 if self.layers.terrain {
                     for cell in &map.cells {
                         if cell.polygon.len() < 3 || cell.is_land() { continue; }
-                        let land_nb = cell.neighbors.iter().filter(|&&n| map.cells[n].is_land()).count();
-                        let lake = !cell.neighbors.is_empty() && land_nb * 2 >= cell.neighbors.len();
-                        let col = if lake || land_nb > 0 { crate::render::sea_color(cell.height, lake) } else { WATER[0] };
+                        let lake = map.feature_types.get(cell.feature as usize)
+                            .map(|t| t == "lake").unwrap_or(false);
+                        let col = crate::render::sea_color(cell.height, lake);
                         push_tri(&mut mesh, &cell.polygon, c32(col));
                     }
                 }
@@ -1822,6 +1829,11 @@ impl App {
                         let w = river.name.len() as f32 * 6.5;
                         let r = egui::Rect::from_center_size(pos, Vec2::new(w, 14.0));
                         if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
+                            let pos = pos + Vec2::new(0.0, -9.0);
+                            for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
+                                painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &river.name,
+                                    garamond(14.0), Color32::from_rgb(246, 241, 226));
+                            }
                             painter.text(pos, egui::Align2::CENTER_CENTER, &river.name,
                                 garamond(14.0), Color32::from_rgb(38, 74, 130));
                             placed.push(r);
@@ -1837,6 +1849,11 @@ impl App {
                     let w = route.name.len() as f32 * 6.0;
                     let r = egui::Rect::from_center_size(pos, Vec2::new(w, 13.0));
                     if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
+                        let pos = pos + Vec2::new(0.0, -8.0);
+                        for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
+                            painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &route.name,
+                                garamond(13.0), Color32::from_rgb(246, 241, 226));
+                        }
                         painter.text(pos, egui::Align2::CENTER_CENTER, &route.name,
                             garamond(13.0), Color32::from_rgb(96, 66, 38));
                         placed.push(r);
@@ -1856,9 +1873,10 @@ impl App {
                 let resp = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(170.0));
                 if edit.focus { resp.request_focus(); edit.focus = false; }
                 if resp.lost_focus() {
+                    // Enter commits; Esc or click-away cancels, so chrome
+                    // actions (Save/Undo) never race a pending rename.
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) { commit = true; }
-                    else if ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancel = true; }
-                    else { commit = true; }
+                    else { cancel = true; }
                 }
             });
             if cancel {
@@ -1869,11 +1887,17 @@ impl App {
                 let name = edit.text.trim().to_string();
                 if !name.is_empty() {
                     let snap = map.snapshot();
-                    let changed = match edit.burg {
-                        Some(id) => map.burgs.iter_mut().find(|b| b.id == id && !b.removed)
+                    let changed = match edit.target {
+                        LabelTarget::Burg(id) => map.burgs.iter_mut().find(|b| b.id == id && !b.removed)
                             .map(|b| { let c = b.name != name; b.name = name.clone(); c }).unwrap_or(false),
-                        None => map.states.iter_mut().find(|st| st.id == self.paint_state && !st.removed)
-                            .map(|st| { let c = st.name != name; st.name = name.clone(); c }).unwrap_or(false),
+                        LabelTarget::State(id) => map.states.iter_mut().find(|st| st.id == id && !st.removed)
+                            .map(|st| {
+                                let c = st.name != name;
+                                if st.full_name == st.name || st.full_name.ends_with(&st.name) {
+                                    st.full_name = st.full_name.replace(&st.name.clone(), &name);
+                                }
+                                st.name = name.clone(); c
+                            }).unwrap_or(false),
                     };
                     if changed {
                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);

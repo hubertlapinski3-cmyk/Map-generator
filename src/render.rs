@@ -246,9 +246,9 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     if layers.terrain {
         for cell in &map.cells {
             if cell.polygon.len() < 3 || cell.is_land() { continue; }
-            let land_nb = cell.neighbors.iter().filter(|&&n| map.cells[n].is_land()).count();
-            let lake = !cell.neighbors.is_empty() && land_nb * 2 >= cell.neighbors.len();
-            let color = if lake || land_nb > 0 { sea_color(cell.height, lake) } else { WATER[0] };
+            let lake = map.feature_types.get(cell.feature as usize)
+                .map(|t| t == "lake").unwrap_or(false);
+            let color = sea_color(cell.height, lake);
             let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
             fill_polygon(&mut img, &poly, color);
         }
