@@ -169,7 +169,7 @@ impl App {
 
     fn after_load(&mut self) {
         if let Some(map) = &self.map {
-            self.paint_state = map.active_states().next().map(|s| s.id).unwrap_or(0);
+            self.paint_state = map.active_states().min_by(|a, b| a.name.cmp(&b.name)).map(|s| s.id).unwrap_or(0);
             self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
             if let Some(w) = map.version_warning() {
                 self.status = w;
@@ -595,7 +595,7 @@ impl eframe::App for App {
             // ---- Top bar ----
             egui::Panel::top("top").exact_size(46.0).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.menu_button("☰", |ui| {
+                    ui.menu_button("Menu", |ui| {
                         if ui.button("Open .map…  (Ctrl+O)").clicked() { self.open_dialog(); ui.close(); }
                         if ui.button("Open ARE sample").clicked() { self.request_open(None); ui.close(); }
                         if ui.button("Save  (Ctrl+S)").clicked() { self.save(); ui.close(); }
@@ -644,8 +644,8 @@ impl eframe::App for App {
                         search_resp.request_focus();
                         self.search_focus = false;
                     }
-                    if ui.button("↩").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
-                    if ui.button("↪").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
+                    if ui.button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
+                    if ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
                     if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
                     if pill(ui, "Export", false).clicked() { self.export_png(); }
                     if pill(ui, "Save", true).clicked() { self.save(); }
@@ -665,31 +665,31 @@ impl eframe::App for App {
             });
 
             // ---- Left tool rail ----
-            egui::Panel::left("rail").exact_size(58.0).show(ui, |ui| {
+            egui::Panel::left("rail").exact_size(78.0).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     for (tool, icon, label, hint) in [
-                        (Tool::Select, "◐", "Select", "Select / inspect (V) — drag pans"),
-                        (Tool::Kingdom, "⚑", "Kingdom", "Paint kingdom (B)"),
-                        (Tool::Culture, "❋", "Culture", "Paint culture (C)"),
-                        (Tool::Height, "⛰", "Height", "Raise / lower terrain (H)"),
-                        (Tool::Towns, "⌂", "Towns", "Add / move towns (T)"),
-                        (Tool::Fill, "▣", "Fill", "Flood-fill kingdom (F)"),
-                        (Tool::Eyedropper, "◎", "Pick", "Eyedropper (I)"),
-                        (Tool::Measure, "↔", "Measure", "Measure distance (M)"),
-                        (Tool::Label, "Aa", "Label", "Labels: click town/kingdom to rename (L)"),
-                        (Tool::River, "≈", "River", "Rivers: click to select, rename/delete in inspector (R)"),
-                        (Tool::Route, "┄", "Route", "Routes: click to select, rename/delete in inspector (U)"),
+                        (Tool::Select, "", "Select", "Select / inspect (V) — drag pans"),
+                        (Tool::Kingdom, "", "Kingdom", "Paint kingdom (B)"),
+                        (Tool::Culture, "", "Culture", "Paint culture (C)"),
+                        (Tool::Height, "", "Height", "Raise / lower terrain (H)"),
+                        (Tool::Towns, "", "Towns", "Add / move towns (T)"),
+                        (Tool::Fill, "", "Fill", "Flood-fill kingdom (F)"),
+                        (Tool::Eyedropper, "", "Pick", "Eyedropper (I)"),
+                        (Tool::Measure, "", "Measure", "Measure distance (M)"),
+                        (Tool::Label, "", "Label", "Labels: click town/kingdom to rename (L)"),
+                        (Tool::River, "", "River", "Rivers: click to select, rename/delete in inspector (R)"),
+                        (Tool::Route, "", "Route", "Routes: click to select, rename/delete in inspector (U)"),
                     ] {
                         let active = self.tool == tool;
                         let btn = egui::Button::new(
-                            egui::RichText::new(format!("{icon}\n{label}"))
-                                .size(10.0)
+                            egui::RichText::new(if icon.is_empty() { label.to_string() } else { format!("{icon}\n{label}") })
+                                .size(11.0)
                                 .color(if active { Color32::BLACK } else { TEXT }),
                         )
                         .corner_radius(CornerRadius::same(10))
                         .fill(if active { ACCENT } else { PANEL })
                         .stroke(Stroke::new(1.0, BORDER))
-                        .min_size(Vec2::new(50.0, 44.0));
+                        .min_size(Vec2::new(70.0, 36.0));
                         if ui.add(btn).on_hover_text(hint).clicked() {
                             self.tool = tool;
                         }
@@ -845,7 +845,7 @@ impl eframe::App for App {
 impl App {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         // Tool/selection cards scroll; Layers stays fixed at the bottom.
-        let layers_h = 300.0;
+        let layers_h = 252.0;
         egui::ScrollArea::vertical()
             .max_height((ui.available_height() - layers_h).max(160.0))
             .show(ui, |ui| {
@@ -1203,27 +1203,29 @@ impl App {
         {
             section(ui, "LAYERS");
             let mut changed = false;
-            changed |= ui.checkbox(&mut self.layers.terrain, "Terrain (Islamabad)").changed();
-            changed |= ui.checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
+            ui.columns(2, |cols| {
+                changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
+                changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
+                changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
+                changed |= cols[0].checkbox(&mut self.layers.cultures, "Cultures").changed();
+                changed |= cols[0].checkbox(&mut self.layers.biomes, "Biomes").changed();
+                changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
+                changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
+                changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
+                changed |= cols[1].checkbox(&mut self.layers.towns, "Towns").changed();
+                changed |= cols[1].checkbox(&mut self.layers.labels, "Labels").changed();
+                cols[1].checkbox(&mut self.layers.hillshade, "Hillshade");
+                cols[1].checkbox(&mut self.layers.contours, "Contours");
+            });
             if self.layers.kingdoms {
                 let mut alpha = self.layers.kingdom_alpha as f32;
                 if ui.add(egui::Slider::new(&mut alpha, 0.0..=0.85).text("Kingdom wash")).changed() {
                     self.layers.kingdom_alpha = alpha as f64;
                 }
             }
-            changed |= ui.checkbox(&mut self.layers.borders, "Borders").changed();
-            changed |= ui.checkbox(&mut self.layers.cultures, "Cultures").changed();
-            changed |= ui.checkbox(&mut self.layers.biomes, "Biomes").changed();
-            changed |= ui.checkbox(&mut self.layers.provinces, "Provinces").changed();
-            changed |= ui.checkbox(&mut self.layers.rivers, "Rivers").changed();
-            changed |= ui.checkbox(&mut self.layers.routes, "Routes").changed();
-            changed |= ui.checkbox(&mut self.layers.towns, "Towns").changed();
-            changed |= ui.checkbox(&mut self.layers.labels, "Labels").changed();
             if changed {
                 self.preset = Preset::Custom;
             }
-            ui.checkbox(&mut self.layers.hillshade, "Hillshade");
-            ui.checkbox(&mut self.layers.contours, "Contours");
         }
     }
 
@@ -1701,7 +1703,15 @@ impl App {
                     ];
                     let chosen = cands.iter().find(|(_, _, r)| {
                         rect.contains_rect(*r) && !placed.iter().any(|p| p.intersects(*r))
-                    }).or(if burg.capital { cands.first() } else { None });
+                    }).or_else(|| if burg.capital {
+                        cands.iter().min_by(|a, b| {
+                            let over = |r: &egui::Rect| (rect.min.x - r.min.x).max(0.0)
+                                + (r.max.x - rect.max.x).max(0.0)
+                                + (rect.min.y - r.min.y).max(0.0)
+                                + (r.max.y - rect.max.y).max(0.0);
+                            over(&a.2).partial_cmp(&over(&b.2)).unwrap()
+                        })
+                    } else { None });
                     if let Some((off, align, label_rect)) = chosen {
                         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
                             painter.text(pos + *off + Vec2::new(dx, dy), *align, &burg.name, garamond(size), Color32::from_rgb(246, 241, 226));

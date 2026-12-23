@@ -16,6 +16,10 @@ Azgaar `.map` files so existing worlds keep working.
 Editor-first app. Dark modern chrome (tool rail, inspector, presets, search, status bar), atlas/Islamabad canvas, map is the hero.
 Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 
+![FantasyGenerator editing ARE](docs/gui.png)
+
+![ARE atlas export](docs/are-atlas.png)
+
 Working now:
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
