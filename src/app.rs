@@ -2,7 +2,7 @@
 //! dark modern chrome, atlas canvas, left tool rail, right inspector,
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
-use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
+use crate::map::{CreatorMode, HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, PALETTES};
 use crate::view3d::{build_scene_with_grid, render_scene_png, sample_grid, ColourMode, Grid3d, Mode3d, Scene, View3d};
@@ -70,6 +70,7 @@ enum Tool {
     Province,
     Biome,
     Decor,
+    Coastline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +113,16 @@ pub struct App {
     show_welcome: bool,
     brush: f32,
     height_delta: f32,
+    creator_mode: CreatorMode,
+    creator_level: usize,
+    creator_amount: f32,
+    coast_stroke: Vec<(f64, f64)>,
+    show_new_blank: bool,
+    pending_blank: bool,
+    blank_name: String,
+    blank_w: f32,
+    blank_h: f32,
+    blank_km: f32,
     hex_text: String,
     culture_hex_text: String,
     selected_river: Option<u32>,
@@ -392,6 +403,16 @@ impl App {
             show_welcome: std::env::var_os("FG_NO_WELCOME").is_none() && !welcome_dismissed(),
             brush: 28.0,
             height_delta: 4.0,
+            creator_mode: CreatorMode::SetLevel,
+            creator_level: 4, // Plains
+            creator_amount: 6.0,
+            coast_stroke: Vec::new(),
+            show_new_blank: std::env::var_os("FG_NEW_BLANK").is_some(),
+            pending_blank: false,
+            blank_name: "New World".into(),
+            blank_w: 960.0,
+            blank_h: 1200.0,
+            blank_km: 1.11,
             hex_text: String::new(),
             culture_hex_text: String::new(),
             selected_river: None,
@@ -500,6 +521,10 @@ impl App {
             app.view3d.mode = Mode3d::Globe;
             app.view3d.climate_zones = true;
             app.climate_lat = 0.0;
+        }
+        if std::env::var("FG_COAST").is_ok() {
+            app.tool = Tool::Coastline;
+            app.show_welcome = false;
         }
         if std::env::var("FG_MEASURE").is_ok() {
             app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
@@ -984,6 +1009,44 @@ impl App {
         }
     }
 
+    fn create_blank(&mut self) {
+        if self.dirty && self.map.is_some() {
+            self.pending_blank = true;
+            self.pending_scaffold = true;
+            self.show_new_blank = false;
+            return;
+        }
+        match MapData::blank_ocean(self.blank_w as f64, self.blank_h as f64,
+                                   &self.blank_name, self.blank_km as f64) {
+            Ok(map) => {
+                self.status = format!(
+                    "Blank ocean '{}' {:.0}x{:.0} at {:.2} km/px — Paint Coast (K): pick a land level and draw your continent.",
+                    map.name, map.width, map.height, map.distance_scale);
+                self.map = Some(map);
+                self.path = None;
+                self.show_welcome = false;
+                self.show_new_blank = false;
+                self.after_load();
+                mark_dirty!(self);
+                self.tool = Tool::Coastline;
+                self.creator_mode = CreatorMode::SetLevel;
+                self.creator_level = 4;
+                let auto = untitled_autosave_path();
+                if auto.exists() && self.autosave_path.as_ref() != Some(&auto) {
+                    let _ = std::fs::rename(&auto, auto.with_extension("bak.map"));
+                    self.pending_untitled_recovery = None;
+                }
+                if let Some(map) = &self.map {
+                    if map.save(&auto).is_ok() {
+                        self.autosave_path = Some(auto);
+                        self.last_autosave = Instant::now() - Duration::from_secs(50);
+                    }
+                }
+            }
+            Err(e) => self.status = format!("blank map error: {e}"),
+        }
+    }
+
     fn sync_hex(&mut self) {
         if let Some(map) = &self.map {
             if let Some(s) = map.states.iter().find(|s| s.id == self.paint_state) {
@@ -1293,7 +1356,7 @@ fn push_snapshot_raw(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, snap: S
     if undo.len() > 80 { undo.remove(0); }
     // Full-map (transform) snapshots clone every record; cap them
     // by count so repeated flips can't hold hundreds of MB.
-    while undo.iter().filter(|s| MapData::snapshot_is_full(s)).count() > 4 {
+    while undo.iter().filter(|s| MapData::snapshot_is_full(s)).count() > 12 {
         if let Some(i) = undo.iter().position(|s| MapData::snapshot_is_full(s)) {
             undo.remove(i);
         } else { break; }
@@ -1375,8 +1438,8 @@ fn pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).size(13.0)
             .color(TEXT))
         .corner_radius(CornerRadius::same(6))
-        .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
-        .stroke(Stroke::NONE);
+        .fill(if active { ACTIVE_BG } else { CARD2 })
+        .stroke(Stroke::new(1.0, BORDER));
     ui.add(btn)
 }
 /// THE primary action (Save / modal CTA): the only gold fill.
@@ -1559,7 +1622,7 @@ impl App {
             // Screenshot hook: open once at startup.
             if self.undo.is_empty() && !self.dirty { self.show_welcome = false; self.open_world(); }
         }
-        let modal_open = self.show_welcome || self.heightmap.is_some()
+        let modal_open = self.show_welcome || self.show_new_blank || self.heightmap.is_some()
             || self.confirm_close || self.pending_open.is_some()
             || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
             || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
@@ -1681,6 +1744,11 @@ impl App {
             } else if self.world_draft.is_some() {
                 self.world_draft = None;
                 self.status = "World settings cancelled".into();
+            } else if !self.coast_stroke.is_empty() {
+                self.coast_stroke.clear();
+                self.status = "Coastline stroke cancelled".into();
+            } else if self.show_new_blank {
+                self.show_new_blank = false;
             } else if self.show_help {
                 self.show_help = false;
             } else if self.heightmap.is_some() && !self.pending_scaffold {
@@ -1762,6 +1830,7 @@ impl App {
                     (egui::Key::P, Tool::Province),
                     (egui::Key::E, Tool::Biome),
                     (egui::Key::G, Tool::Decor),
+                    (egui::Key::K, Tool::Coastline),
                 ]
                 .into_iter()
                 .find(|(k, _)| i.key_pressed(*k))
@@ -1864,6 +1933,7 @@ impl App {
                         if ui.button("Export atlas SVG…").clicked() { self.export_text(&ctx, "svg"); ui.close(); }
                         if ui.button("Export GeoJSON…").clicked() { self.export_text(&ctx, "geojson"); ui.close(); }
                         if ui.button("Export JSON summary…").clicked() { self.export_text(&ctx, "json"); ui.close(); }
+                        if ui.button("New blank ocean map…").clicked() { self.show_new_blank = true; ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("World climate & coordinates…").clicked() { self.open_world(); ui.close(); }
@@ -1951,7 +2021,7 @@ impl App {
                                 ] {
                                     let active = self.preset == preset;
                                     let btn = egui::Button::new(egui::RichText::new(label).size(12.0)
-                                            .color(Color32::from_rgb(0x3A,0x30,0x26)))
+                                            .color(if active { TEXT } else { MUTED }))
                                         .corner_radius(CornerRadius::same(4))
                                         .fill(if active { ACTIVE_BG } else { Color32::TRANSPARENT })
                                         .stroke(Stroke::NONE);
@@ -2016,7 +2086,8 @@ impl App {
                             (Tool::Label, "Rename", "L", "Click town/kingdom to rename"),
                         ]),
                         ("TERRAIN & REGIONS", &[
-                            (Tool::Height, "Sculpt\nHeight", "H", "Raise / lower terrain"),
+                            (Tool::Coastline, "Paint\nCoast", "K", "Create land/sea: height levels, raise/lower/smooth/flatten"),
+                            (Tool::Height, "Sculpt\nHeight", "H", "Raise / lower terrain (coastline locked)"),
                             (Tool::Kingdom, "Paint\nKingdom", "B", "Paint kingdom territory"),
                             (Tool::Province, "Paint\nProvince", "P", "Paint province inside its kingdom"),
                             (Tool::Culture, "Paint\nCulture", "C", "Paint culture"),
@@ -2041,10 +2112,10 @@ impl App {
                                     let btn = egui::Button::new(
                                         egui::RichText::new(format!("{label}
 {key}")).size(12.0)
-                                            .color(Color32::from_rgb(0x3A,0x30,0x26)))
+                                            .color(if active { TEXT } else { MUTED }))
                                         .corner_radius(CornerRadius::same(6))
-                                        .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
-                                        .stroke(if active { Stroke::new(1.5, Color32::from_rgb(0x8A, 0x91, 0x9C)) } else { Stroke::NONE })
+                                        .fill(if active { ACTIVE_BG } else { CARD2 })
+                                        .stroke(if active { Stroke::new(1.5, ACCENT) } else { Stroke::new(1.0, BORDER) })
                                         .min_size(Vec2::new(84.0, 44.0));
                                     if ui.add(btn).on_hover_text(*hint).clicked() {
                                         self.tool = *tool;
@@ -2079,6 +2150,7 @@ impl App {
             if self.pending_untitled_recovery.is_some() { Some("untitled-recovery") }
             else if self.pending_recovery.is_some() { Some("recovery") }
             else if self.heightmap.is_some() && !self.pending_scaffold { Some("heightmap") }
+            else if self.show_new_blank { Some("new-blank") }
             else if self.show_welcome && self.map.is_some() { Some("welcome") }
             else if self.names_draft.is_some() { Some("names") }
             else if self.label_draft.is_some() { Some("labels") }
@@ -2113,7 +2185,7 @@ impl App {
         if self.show_help {
             modal(&ctx, "modal-help", "Shortcuts", |ui| {
                 for (k, v) in [
-                    ("V B C H T F I M L R U P E G".to_string(), "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome, Decor icons"),
+                    ("V B C H K T F I M L R U P E G".to_string(), "Tools: Select, Kingdom, Culture, Height, Coast (create land/sea), Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome, Decor icons"),
                     ("Delete (Decor tool)".into(), "Delete selected decorative icon; right-click icon also deletes"),
                     ("D".into(), "Toggle 3D visualisation"),
                     ("Arrows / Shift+Arrows".into(), "Pan map (orbit in 3D); Shift = faster"),
@@ -2228,11 +2300,13 @@ impl App {
         }
         if self.pending_scaffold {
             modal(&ctx, "modal-unsaved-scaffold", "Unsaved changes", |ui| {
-                ui.label("Save current map before creating a new one from the heightmap?");
+                ui.label(if self.pending_blank { "Save current map before starting a blank ocean?" } else { "Save current map before creating a new one from the heightmap?" });
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
                         self.save();
-                        if !self.dirty { self.pending_scaffold = false; self.create_scaffold(); }
+                        if !self.dirty { self.pending_scaffold = false;
+                            if self.pending_blank { self.pending_blank = false; self.create_blank(); }
+                            else { self.create_scaffold(); } }
                     }
                     if ui.button("Discard").clicked() {
                         self.dirty = false;
@@ -2240,9 +2314,12 @@ impl App {
                         if let Some(auto) = self.autosave_path.take() {
                             let _ = std::fs::remove_file(auto);
                         }
-                        self.create_scaffold();
+                        if self.pending_blank { self.pending_blank = false; self.create_blank(); }
+                        else { self.create_scaffold(); }
                     }
-                    if button_focus(ui, "Cancel", f_scaffold).clicked() { self.pending_scaffold = false; }
+                    if button_focus(ui, "Cancel", f_scaffold).clicked() {
+                        self.pending_scaffold = false; self.pending_blank = false;
+                    }
                 });
             });
         }
@@ -2480,38 +2557,94 @@ impl App {
         }
         if self.show_welcome && self.map.is_some() {
             let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_default();
-            let is_sample = self.path.is_none();
-            // Centered modal + scrim, sans, no duplicate metrics.
+            // Guided first run (pass 33): three ways in, no metrics.
             let screen = ctx.content_rect();
             modal(&ctx, "modal-welcome", "", |ui| {
-                    ui.set_width((screen.width() - 64.0).clamp(260.0, 360.0));
-                    ui.label(egui::RichText::new(format!("{name} is loaded")).strong().size(18.0));
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(if is_sample {
-                        "Your sample world, ready to edit. Paint a border, rename a capital, then Save — the file stays Azgaar-compatible."
-                    } else {
-                        "Paint borders, provinces and biomes, add notes, then Save — the file stays Azgaar-compatible."
-                    }).color(MUTED).size(13.0));
+                    ui.set_width((screen.width() - 64.0).clamp(300.0, 430.0));
+                    ui.label(egui::RichText::new("FantasyGenerator").strong().size(18.0));
+                    ui.label(egui::RichText::new(
+                        "Create a world from scratch, or edit an Azgaar map. Everything you save stays Azgaar-compatible.")
+                        .color(MUTED).size(13.0));
                     ui.add_space(16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if primary_focus(ui, "Start painting", f_welcome).clicked() {
-                            self.tool = Tool::Kingdom;
-                            self.show_welcome = false; dismiss_welcome();
-                        }
+                    let choice = |ui: &mut egui::Ui, title: &str, desc: &str| -> bool {
+                        let btn = egui::Button::new(egui::RichText::new(
+                            format!("{title}\n{desc}")).size(13.0).color(TEXT))
+                            .corner_radius(CornerRadius::same(6))
+                            .fill(CARD2).stroke(Stroke::new(1.0, BORDER))
+                            .min_size(Vec2::new(ui.available_width(), 52.0));
+                        ui.add(btn).clicked()
+                    };
+                    if choice(ui, "Import a doodle / heightmap",
+                              "Trace your drawing: 15-colour heightmap becomes land") {
+                        self.show_welcome = false; dismiss_welcome();
+                        self.import_heightmap_dialog();
+                    }
+                    ui.add_space(8.0);
+                    if choice(ui, "Start blank ocean",
+                              "Empty water — paint coastlines, hills and mountains yourself") {
+                        self.show_welcome = false; dismiss_welcome();
+                        self.show_new_blank = true;
+                    }
+                    ui.add_space(8.0);
+                    if choice(ui, &format!("Open {name} (sample)"),
+                              "Edit the built-in world: borders, towns, rivers, labels") {
+                        self.tool = Tool::Kingdom;
+                        self.show_welcome = false; dismiss_welcome();
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
                         if pill(ui, "Open .map…", false).clicked() {
-                            self.show_welcome = false;
+                            self.show_welcome = false; dismiss_welcome();
                             self.open_dialog();
-                        }
-                        if pill(ui, "Heightmap…", false).clicked() {
-                            self.show_welcome = false;
-                            self.import_heightmap_dialog();
                         }
                         if ui.button("Dismiss").clicked() { self.show_welcome = false; dismiss_welcome(); }
                     });
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(&format!("? shortcuts · F11 hides chrome · {MOD}+K searches everything, notes included."))
+                    ui.label(egui::RichText::new(&format!("? shortcuts · F11 hides chrome · {MOD}+K searches everything."))
                         .color(MUTED).size(12.0));
                 });
+        }
+        if self.show_new_blank {
+            let screen = ctx.content_rect();
+            let mut create = false;
+            let mut cancel = false;
+            modal(&ctx, "modal-new-blank", "New blank ocean map", |ui| {
+                ui.set_width((screen.width() - 64.0).clamp(300.0, 400.0));
+                ui.label(egui::RichText::new(
+                    "Empty water, no generator. You paint the coastlines and height levels; kingdoms, towns and rivers come after.")
+                    .color(MUTED).size(13.0));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut self.blank_name).desired_width(220.0));
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, w, h) in [("Portrait 960×1200", 960.0, 1200.0),
+                                          ("Landscape 1200×960", 1200.0, 960.0),
+                                          ("Square 1100×1100", 1100.0, 1100.0),
+                                          ("Large 1600×2000", 1600.0, 2000.0)] {
+                        if ui.selectable_label(self.blank_w == w && self.blank_h == h, label).clicked() {
+                            self.blank_w = w; self.blank_h = h;
+                        }
+                    }
+                });
+                ui.add(egui::Slider::new(&mut self.blank_w, 480.0..=2400.0).text("Width (px)"));
+                ui.add(egui::Slider::new(&mut self.blank_h, 480.0..=2400.0).text("Height (px)"));
+                ui.add(egui::Slider::new(&mut self.blank_km, 0.1..=10.0)
+                    .logarithmic(true).text("Scale (km per px)"));
+                ui.label(egui::RichText::new(format!(
+                    "World size: {:.0} × {:.0} km — ARE is 1066 × 1598 km at 1.11 km/px.",
+                    self.blank_w * self.blank_km, self.blank_h * self.blank_km))
+                    .color(MUTED).size(12.0));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if primary(ui, "Create blank ocean").clicked() { create = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+            if cancel { self.show_new_blank = false; }
+            if create { self.create_blank(); }
         }
         if self.heightmap.is_some() && !self.pending_scaffold {
             let mut apply = false;
@@ -2779,7 +2912,7 @@ impl App {
                 .show(ui, |ui| self.compare_panel(ui));
             panel3d_h += (before - ui.available_height()).max(0.0);
         }
-        let layers_h = ((avail - panel3d_h) * 0.38).clamp(80.0, 240.0);
+        let layers_h = ((avail - panel3d_h) * 0.46).clamp(120.0, 300.0);
         let mut open_world_pending = false;
         let mut open_labels_pending = false;
         let mut open_names_pending = false;
@@ -2895,14 +3028,67 @@ impl App {
                 Tool::Province => "PAINT PROVINCE",
                 Tool::Biome => "PAINT BIOME",
                 Tool::Decor => "DECORATIVE ICONS",
+                Tool::Coastline => "CREATE LAND / SEA",
             };
             section(ui, tool_name);
-            if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome) {
+            if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome | Tool::Coastline) {
                 ui.add(egui::Slider::new(&mut self.brush, 4.0..=140.0).text("Brush (map units)"));
             }
             if self.tool == Tool::Height {
                 ui.add(egui::Slider::new(&mut self.height_delta, -12.0..=12.0).text("Raise / lower"));
-                ui.label(egui::RichText::new("Coastline is locked: height never crosses sea level.").color(MUTED).small());
+                ui.label(egui::RichText::new("Coastline is locked here — use Paint Coast (K) to create or erase land.").color(MUTED).small());
+            }
+            if self.tool == Tool::Coastline {
+                ui.label(egui::RichText::new(
+                    "Draw on the map. Land levels raise continents from the ocean; sea levels erase back to water. Rebuilds on release: new land joins the nearest kingdom/culture, erased towns/rivers may move or drop (status reports counts). Undo restores the stroke (last 12 crossing strokes kept).")
+                    .color(MUTED).small());
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for mode in [CreatorMode::SetLevel, CreatorMode::Raise, CreatorMode::Lower,
+                                 CreatorMode::Flatten, CreatorMode::Smooth] {
+                        if ui.selectable_label(self.creator_mode == mode, mode.label()).clicked() {
+                            self.creator_mode = mode;
+                        }
+                    }
+                });
+                if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten) {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("HEIGHT LEVEL").color(MUTED).size(12.0).strong());
+                    for pair in MapData::HEIGHT_LEVELS.iter().enumerate()
+                        .collect::<Vec<_>>().chunks(2) {
+                        ui.horizontal(|ui| {
+                            for &(i, (name, h)) in pair {
+                                let active = self.creator_level == i;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(126.0, 20.0), Sense::click());
+                                if active || resp.hovered() {
+                                    ui.painter().rect_filled(rect, 4.0,
+                                        if active { ACTIVE_BG } else { CARD2 });
+                                }
+                                let sw = egui::Rect::from_min_size(
+                                    rect.min + Vec2::new(4.0, 3.0), Vec2::new(24.0, 14.0));
+                                ui.painter().rect_filled(sw, 3.0,
+                                    c32(crate::render::terrain_color(*h)));
+                                if active {
+                                    ui.painter().rect_stroke(sw, 3.0,
+                                        Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                                }
+                                ui.painter().text(rect.min + Vec2::new(34.0, 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{name} {h:.0}"),
+                                    egui::FontId::proportional(12.0),
+                                    if active { TEXT } else { MUTED });
+                                if resp.clicked() { self.creator_level = i; }
+                            }
+                        });
+                    }
+                    ui.label(egui::RichText::new("Sea level = 20 · deep ocean 2 → peaks 88")
+                        .color(MUTED).small());
+                }
+                if matches!(self.creator_mode, CreatorMode::Raise | CreatorMode::Lower) {
+                    ui.add(egui::Slider::new(&mut self.creator_amount, 1.0..=30.0)
+                        .text("Amount per stroke"));
+                }
             }
             if self.tool == Tool::Measure {
                 ui.label("Click points on the map. Esc clears.");
@@ -3975,6 +4161,45 @@ impl App {
             // fold even at 900x650: tight rows, wash slider first.
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add_space(8.0);
+            ui.label(egui::RichText::new("LAYERS").color(MUTED).size(12.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Labels").color(MUTED).size(12.0));
+                for (tier, label) in [(0u8, "Minimal"), (1, "Standard"), (2, "Full")] {
+                    if ui.selectable_label(self.layers.label_density == tier, label)
+                        .on_hover_text("Atlas + map label density: minimal = kingdoms/capitals, standard = + larger towns, full = everything")
+                        .clicked() {
+                        self.layers.label_density = tier;
+                    }
+                }
+            });
+            if self.layers.kingdoms {
+                let mut alpha = self.layers.kingdom_alpha as f32;
+                if ui.add(egui::Slider::new(&mut alpha, 0.0..=0.85).text("Kingdom wash")).changed() {
+                    self.layers.kingdom_alpha = alpha as f64;
+                }
+            }
+            let mut changed = false;
+            ui.columns(3, |cols| {
+                for c in cols.iter_mut() { c.spacing_mut().item_spacing.y = 2.0; }
+                changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
+                changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
+                changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
+                changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
+                changed |= cols[0].checkbox(&mut self.layers.grid, "Grid").changed();
+                changed |= cols[1].checkbox(&mut self.layers.cultures, "Cultures").changed();
+                changed |= cols[1].checkbox(&mut self.layers.biomes, "Biomes").changed();
+                changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
+                changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
+                changed |= cols[1].checkbox(&mut self.layers.legend, "Legend").changed();
+                changed |= cols[2].checkbox(&mut self.layers.towns, "Towns").changed();
+                changed |= cols[2].checkbox(&mut self.layers.labels, "Labels").changed();
+                changed |= cols[2].checkbox(&mut self.layers.contours, "Contours").changed();
+                changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
+                changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
+                changed |= cols[2].checkbox(&mut self.layers.decor, "Decor icons").changed();
+            });
+            ui.checkbox(&mut self.layers.hand_icons,
+                "Hand-drawn icons (castle/town/port, inked relief)");
             if !self.view3d_on {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("TOPOGRAPHY PALETTE").color(MUTED).size(12.0).strong());
@@ -4011,35 +4236,7 @@ impl App {
                     });
                 }
             }
-            ui.label(egui::RichText::new("LAYERS").color(MUTED).size(12.0).strong());
-            if self.layers.kingdoms {
-                let mut alpha = self.layers.kingdom_alpha as f32;
-                if ui.add(egui::Slider::new(&mut alpha, 0.0..=0.85).text("Kingdom wash")).changed() {
-                    self.layers.kingdom_alpha = alpha as f64;
-                }
-            }
-            let mut changed = false;
-            ui.columns(3, |cols| {
-                for c in cols.iter_mut() { c.spacing_mut().item_spacing.y = 2.0; }
-                changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
-                changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
-                changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
-                changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
-                changed |= cols[0].checkbox(&mut self.layers.grid, "Grid").changed();
-                changed |= cols[1].checkbox(&mut self.layers.cultures, "Cultures").changed();
-                changed |= cols[1].checkbox(&mut self.layers.biomes, "Biomes").changed();
-                changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
-                changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
-                changed |= cols[1].checkbox(&mut self.layers.legend, "Legend").changed();
-                changed |= cols[2].checkbox(&mut self.layers.towns, "Towns").changed();
-                changed |= cols[2].checkbox(&mut self.layers.labels, "Labels").changed();
-                changed |= cols[2].checkbox(&mut self.layers.contours, "Contours").changed();
-                changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
-                changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
-                changed |= cols[2].checkbox(&mut self.layers.decor, "Decor icons").changed();
-            });
-            ui.checkbox(&mut self.layers.hand_icons,
-                "Hand-drawn icons (castle/town/port, inked relief)");
+
             if self.layers.relief {
                 // Density/size edit the map (saved to Azgaar style
                 // options); regenerate rewrites the stored relief
@@ -4793,6 +4990,63 @@ impl App {
                             }
                             mark_dirty!(self);
                             self.status = format!("Edited {changed} cells — Undo available");
+                        }
+                    }
+                }
+                Tool::Coastline => {
+                    if !space_pan && (response.dragged() || response.clicked()) {
+                        let thin = self.coast_stroke.last()
+                            .map(|&(lx, ly)| (mx - lx).hypot(my - ly) > 4.0)
+                            .unwrap_or(true);
+                        if thin { self.coast_stroke.push((mx, my)); }
+                    }
+                    if !space_pan && (response.drag_stopped() || response.clicked())
+                        && !self.coast_stroke.is_empty() {
+                        let stroke = std::mem::take(&mut self.coast_stroke);
+                        let (mode, level, amount, radius) = (
+                            self.creator_mode,
+                            MapData::HEIGHT_LEVELS[self.creator_level].1,
+                            self.creator_amount as f64,
+                            self.brush as f64);
+                        let snap = map.snapshot_full();
+                        let (old_towns, old_rivers, old_routes) = (
+                            map.active_burgs().count(), map.active_rivers().count(),
+                            map.active_routes().count());
+                        match map.creator_stroke(&stroke, radius, mode, level, amount) {
+                            Ok((new_map, changed, rebuilt)) => {
+                                if changed > 0 {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    let (land, towns, kingdoms) = (new_map.land_cells(),
+                                        new_map.active_burgs().count(),
+                                        new_map.active_states().count());
+                                    *map = new_map;
+                                    mark_dirty!(self);
+                                    self.terrain_cache = None;
+                                    self.relief_cache = None;
+                                    self.label_grid_cache = None;
+                                    self.scene3d_cache = None;
+                                    self.grid3d_cache = None;
+                                    let dropped = (old_towns as i64 - towns as i64).max(0)
+                                        + (old_rivers as i64 - map.active_rivers().count() as i64).max(0)
+                                        + (old_routes as i64 - map.active_routes().count() as i64).max(0);
+                                    self.status = format!(
+                                        "Coastline stroke: {changed} grid points, {land} land cells, {kingdoms} kingdoms, {towns} towns{}{} — Undo restores",
+                                        if rebuilt { " (pack rebuilt)" } else { "" },
+                                        if dropped > 0 { format!(", {dropped} town/river/route dropped") } else { String::new() });
+                                    self.selected_burg = self.selected_burg
+                                        .filter(|id| map.active_burgs().any(|b| b.id == *id));
+                                    self.selected_river = self.selected_river
+                                        .filter(|id| map.active_rivers().any(|r| r.id == *id));
+                                    self.selected_route = self.selected_route
+                                        .filter(|id| map.active_routes().any(|r| r.id == *id));
+                                    if !map.state_is_active(self.paint_state) {
+                                        self.paint_state = map.active_states().next().map(|s| s.id).unwrap_or(0);
+                                    }
+                                } else {
+                                    self.status = "Coastline stroke changed nothing".into();
+                                }
+                            }
+                            Err(e) => self.status = format!("Coastline stroke refused: {e}"),
                         }
                     }
                 }
@@ -5707,7 +5961,9 @@ impl App {
                 if self.selected_burg == Some(burg.id) {
                     painter.circle_stroke(pos, 10.0, Stroke::new(2.0, TEXT));
                 }
-                if self.layers.labels && (burg.capital || zoom > 0.85) {
+                if self.layers.labels && (burg.capital
+                    || (zoom > 0.85 && self.layers.label_density >= 2)
+                    || (zoom > 0.85 && self.layers.label_density == 1 && burg.population >= 4.0)) {
                     // Garamond mixed-case; 16 scored anchors (8 directions
                     // x 2 distances), measured text, overlap-area cost.
                     // Non-capitals drop on any collision; capitals take
@@ -5758,7 +6014,7 @@ impl App {
         }
 
         // River/route names appear as you zoom in (decluttered).
-        if self.layers.labels && zoom > 1.05 {
+        if self.layers.labels && zoom > 1.05 && self.layers.label_density > 0 {
             if self.layers.rivers {
                 let mut rivers: Vec<_> = map.active_rivers().collect();
                 rivers.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
@@ -5899,8 +6155,23 @@ impl App {
             }
         }
 
+        // Coastline stroke ghost: translucent level-coloured band.
+        if self.tool == Tool::Coastline && !self.coast_stroke.is_empty() {
+            let level_h = MapData::HEIGHT_LEVELS[self.creator_level].1;
+            let col = c32(crate::render::terrain_color(level_h));
+            let pts: Vec<Pos2> = self.coast_stroke.iter().map(|&(x, y)| to_screen(x, y)).collect();
+            for pair in pts.windows(2) {
+                painter.line_segment([pair[0], pair[1]],
+                    Stroke::new((self.brush * 2.0 * zoom).max(2.0),
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)));
+            }
+            for p in pts {
+                painter.circle_filled(p, (self.brush * zoom).max(2.0),
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110));
+            }
+        }
         // Brush preview
-        if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome) {
+        if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome | Tool::Coastline) {
             if let Some(pos) = response.hover_pos() {
                 painter.circle_stroke(pos, self.brush * zoom, Stroke::new(1.5, Color32::WHITE));
                 painter.circle_stroke(pos, self.brush * zoom, Stroke::new(0.7, Color32::from_gray(40)));

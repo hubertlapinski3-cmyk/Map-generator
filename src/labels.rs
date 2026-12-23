@@ -325,6 +325,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     burgs.sort_by(|a,b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
     for b in burgs {
         if !b.capital && scale < 0.85 { continue; }
+        // Density tiers: minimal = capitals only; standard adds
+        // towns >= 4k pop (Azgaar pop is in thousands); full = all.
+        if !b.capital && (layers.label_density == 0
+            || (layers.label_density == 1 && b.population < 4.0)) { continue; }
         let (sx,sy) = pt(b.x,b.y);
         // Garamond has a small x-height: size up vs Cinzel.
         let gstyle = if b.capital { layers.label_style.capital } else { layers.label_style.town };
@@ -378,7 +382,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     // collision-filtered against everything already placed.
     // Rivers in blue italic-look (Garamond, river style colour),
     // routes in route style colour. Only at readable scales.
-    if scale >= 0.6 {
+    if scale >= 0.6 && layers.label_density > 0 {
         if layers.rivers {
             let g = layers.label_style.river;
             let px = (19.0 * scale.max(0.6) * g.scale) as f32;
@@ -387,7 +391,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             rivers.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
             let mut drawn = 0;
             for river in rivers {
-                if drawn >= 36 { break; }
+                if drawn >= if layers.label_density >= 2 { 36 } else { 12 } { break; }
                 let mid = river.cells[river.cells.len() / 2];
                 let Some(c) = map.cells.get(mid) else { continue };
                 let (sx, sy) = pt(c.x, c.y - 5.0);
@@ -408,7 +412,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             routes.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
             let mut drawn = 0;
             for route in routes {
-                if drawn >= 24 { break; }
+                if drawn >= if layers.label_density >= 2 { 24 } else { 8 } { break; }
                 let mid = route.points[route.points.len() / 2];
                 let (sx, sy) = pt(mid.0, mid.1 - 5.0);
                 let w = text_width(gf, &route.name, px, 0.3) as f64;

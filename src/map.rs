@@ -269,6 +269,16 @@ impl Transform {
     }
 }
 
+/// Creator brush modes (pass 33).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreatorMode { SetLevel, Raise, Lower, Flatten, Smooth }
+impl CreatorMode {
+    pub fn label(self) -> &'static str {
+        match self { Self::SetLevel => "Set level", Self::Raise => "Raise",
+            Self::Lower => "Lower", Self::Flatten => "Flatten", Self::Smooth => "Smooth" }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MapData {
     pub name: String,
@@ -2587,6 +2597,134 @@ impl MapData {
     }
 
 
+
+    /// Creator height levels (pass 33): named sea/land bands the
+    /// brush palette offers, Azgaar height units (sea level 20).
+    pub const HEIGHT_LEVELS: [(&'static str, f64); 9] = [
+        ("Deep ocean", 2.0), ("Ocean", 8.0), ("Shallow sea", 15.0),
+        ("Lowland", 24.0), ("Plains", 32.0), ("Hills", 44.0),
+        ("Highlands", 56.0), ("Mountains", 72.0), ("Peaks", 88.0),
+    ];
+
+    /// One creator stroke over grid points (pass 33). Modes:
+    /// SetLevel (blend to target), Raise/Lower (delta = amount),
+    /// Flatten (strong blend to target), Smooth (neighbour mean).
+    /// Crossing sea level either way rebuilds pack/features via
+    /// with_coastline, preserving entities where possible; a
+    /// stroke that stays on one side edits heights in place.
+    /// Returns (new map, grid points changed, rebuilt?).
+    pub fn creator_stroke(&self, points: &[(f64, f64)], radius: f64,
+                          mode: CreatorMode, target: f64, amount: f64)
+        -> Result<(MapData, usize, bool)> {
+        if points.is_empty() || !radius.is_finite() || radius <= 0.0 {
+            return Err(MapError::Format("creator stroke: no points or bad radius".into()));
+        }
+        let mut heights = self.grid_heights.clone();
+        // Smooth needs grid neighbours; compute once per stroke.
+        let neigh = if mode == CreatorMode::Smooth {
+            voronoi_neighbors(&self.grid_points, &self.grid_boundary).0
+        } else { Vec::new() };
+        let orig = heights.clone();
+        let mut changed = 0usize;
+        for i in 0..self.grid_points.len() {
+            let (gx, gy) = self.grid_points[i];
+            // Distance to the stroke polyline (segments, not just
+            // vertices, so fast strokes have no gaps).
+            let mut dmin = f64::MAX;
+            if points.len() == 1 {
+                dmin = (gx - points[0].0).hypot(gy - points[0].1);
+            }
+            for w in points.windows(2) {
+                let (ax, ay) = w[0]; let (bx, by) = w[1];
+                let (dx, dy) = (bx - ax, by - ay);
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 0.0 {
+                    (((gx - ax) * dx + (gy - ay) * dy) / len2).clamp(0.0, 1.0)
+                } else { 0.0 };
+                dmin = dmin.min((gx - (ax + dx * t)).hypot(gy - (ay + dy * t)));
+            }
+            if dmin > radius { continue; }
+            // Smooth falloff: full strength inside 55% radius.
+            let f = if dmin <= radius * 0.55 { 1.0 }
+                else { 1.0 - (dmin - radius * 0.55) / (radius * 0.45) };
+            let h = orig[i];
+            let new_h = match mode {
+                CreatorMode::SetLevel => h + (target.clamp(0.0, 100.0) - h) * f,
+                CreatorMode::Flatten => h + (target.clamp(0.0, 100.0) - h) * (0.35 + 0.65 * f),
+                CreatorMode::Raise => h + amount.abs() * f,
+                CreatorMode::Lower => h - amount.abs() * f,
+                CreatorMode::Smooth => {
+                    let ns = &neigh[i];
+                    if ns.is_empty() { h } else {
+                        let mean = (h + ns.iter().map(|&j| orig[j]).sum::<f64>())
+                            / (ns.len() + 1) as f64;
+                        h + (mean - h) * f
+                    }
+                }
+            }.clamp(0.0, 100.0);
+            if (new_h - h).abs() > 0.01 { heights[i] = new_h; changed += 1; }
+        }
+        if changed == 0 {
+            return Ok((self.clone(), 0, false));
+        }
+        let crosses = heights.iter().zip(&orig)
+            .any(|(n, o)| (*n >= SEA_LEVEL) != (*o >= SEA_LEVEL));
+        if crosses {
+            let (map, _) = self.with_coastline(&heights)?;
+            Ok((map, changed, true))
+        } else {
+            let mut map = self.clone();
+            map.grid_heights = heights;
+            for cell in &mut map.cells {
+                if let Some(&h) = map.grid_heights.get(cell.grid) { cell.height = h; }
+            }
+            Ok((map, changed, false))
+        }
+    }
+
+    /// Fill a polygon (map coords) to a height level — the
+    /// scripted-outline creator primitive (Germany test) and a
+    /// future lasso fill. Rebuilds coastline if it crosses sea.
+    pub fn creator_fill_polygon(&self, polygon: &[(f64, f64)], target: f64)
+        -> Result<(MapData, usize, bool)> {
+        if polygon.len() < 3 {
+            return Err(MapError::Format("creator fill: polygon needs 3+ points".into()));
+        }
+        let inside = |x: f64, y: f64| {
+            let mut c = false;
+            let mut j = polygon.len() - 1;
+            for i in 0..polygon.len() {
+                let (xi, yi) = polygon[i]; let (xj, yj) = polygon[j];
+                if (yi > y) != (yj > y)
+                    && x < (xj - xi) * (y - yi) / (yj - yi) + xi { c = !c; }
+                j = i;
+            }
+            c
+        };
+        let mut heights = self.grid_heights.clone();
+        let mut changed = 0usize;
+        for (i, &(gx, gy)) in self.grid_points.iter().enumerate() {
+            if inside(gx, gy) && (heights[i] - target).abs() > 0.01 {
+                heights[i] = target.clamp(0.0, 100.0);
+                changed += 1;
+            }
+        }
+        if changed == 0 { return Ok((self.clone(), 0, false)); }
+        let crosses = heights.iter().zip(&self.grid_heights)
+            .any(|(n, o)| (*n >= SEA_LEVEL) != (*o >= SEA_LEVEL));
+        if crosses {
+            let (map, _) = self.with_coastline(&heights)?;
+            Ok((map, changed, true))
+        } else {
+            let mut map = self.clone();
+            map.grid_heights = heights;
+            for cell in &mut map.cells {
+                if let Some(&h) = map.grid_heights.get(cell.grid) { cell.height = h; }
+            }
+            Ok((map, changed, false))
+        }
+    }
+
     /// Apply world climate/coordinate settings. Optionally recompute
     /// grid temperature/precipitation from latitude+height (precip
     /// pattern rescaled by the precipitation change, preserving the
@@ -3007,17 +3145,42 @@ impl MapData {
     /// Azgaar deletion does. Undo is the caller's full snapshot.
     pub fn cropped(&self, x0: f64, y0: f64, x1: f64, y1: f64, scale: f64)
         -> Result<(MapData, SubmapReport)> {
-        self.resample_region(x0, y0, x1, y1, scale, true)
+        self.resample_region(x0, y0, x1, y1, scale, true, None)
+    }
+
+    /// Coastline rebuild (pass 33): new grid heights (aligned with
+    /// the existing grid points, may cross sea level either way)
+    /// -> types/features/pack rebuilt exactly as a submap, same
+    /// canvas/grid/scale, entities remapped to nearest surviving
+    /// land (burgs snap or drop, rivers/routes clip, kingdoms keep
+    /// sampled territory). Undo is the caller's full snapshot.
+    pub fn with_coastline(&self, heights: &[f64]) -> Result<(MapData, SubmapReport)> {
+        if heights.len() != self.grid_points.len() {
+            return Err(MapError::Format(format!(
+                "coastline aborted: {} heights for {} grid points",
+                heights.len(), self.grid_points.len())));
+        }
+        if heights.iter().any(|h| !h.is_finite()) {
+            return Err(MapError::Format("coastline aborted: non-finite height".into()));
+        }
+        let clamped: Vec<f64> = heights.iter().map(|h| h.clamp(0.0, 100.0)).collect();
+        self.resample_region(0.0, 0.0, self.width, self.height, 1.0, false, Some(&clamped))
+    }
+
+    /// Grid points + heights, for the coastline brush preview.
+    pub fn grid_points_heights(&self) -> (&[(f64, f64)], &[f64]) {
+        (&self.grid_points, &self.grid_heights)
     }
 
     /// Resample the whole canvas at `scale` (0.5 = half density,
     /// 2 = double density, same world extent and km scale).
     pub fn resampled(&self, scale: f64) -> Result<(MapData, SubmapReport)> {
-        self.resample_region(0.0, 0.0, self.width, self.height, scale, false)
+        self.resample_region(0.0, 0.0, self.width, self.height, scale, false, None)
     }
 
     fn resample_region(&self, x0: f64, y0: f64, x1: f64, y1: f64,
-                       scale: f64, submap: bool) -> Result<(MapData, SubmapReport)> {
+                       scale: f64, submap: bool,
+                       coast: Option<&[f64]>) -> Result<(MapData, SubmapReport)> {
         use std::collections::{HashMap, HashSet, VecDeque};
         let bad = |m: String| MapError::Format(m);
         if self.lines.len() <= self.grid_line + 50 {
@@ -3038,8 +3201,15 @@ impl MapData {
             return Err(bad(format!("submap aborted: output {out_w:.0}×{out_h:.0} out of range")));
         }
         let spacing = self.spacing;
-        let cells_x = ((out_w / spacing).round() as usize).max(4);
-        let cells_y = ((out_h / spacing).round() as usize).max(4);
+        let (mut cells_x, mut cells_y) = (((out_w / spacing).round() as usize).max(4),
+                                          ((out_h / spacing).round() as usize).max(4));
+        if coast.is_some() {
+            // Keep the exact grid: cellsX/Y from the saved record.
+            if let Ok(g) = serde_json::from_str::<Value>(&self.lines[self.grid_line]) {
+                cells_x = g["cellsX"].as_u64().unwrap_or(cells_x as u64) as usize;
+                cells_y = g["cellsY"].as_u64().unwrap_or(cells_y as u64) as usize;
+            }
+        }
         if cells_x * cells_y > 60_000 {
             return Err(bad("submap aborted: over 60k grid points (lower the scale)".into()));
         }
@@ -3079,6 +3249,9 @@ impl MapData {
             (rng >> 11) as f64 / (1u64 << 53) as f64
         };
         let mut points: Vec<(f64, f64)> = Vec::with_capacity(cells_x * cells_y);
+        if coast.is_some() {
+            points = self.grid_points.clone();
+        } else {
         for row in 0..cells_y {
             for col in 0..cells_x {
                 let x = ((col as f64 + 0.5) * out_w / cells_x as f64
@@ -3088,23 +3261,33 @@ impl MapData {
                 points.push((round2(x), round2(y)));
             }
         }
+        }
         let mut boundary: Vec<(f64, f64)> = Vec::new();
         let step = spacing * 2.0;
         let mut bx = 0.0;
         while bx <= out_w { boundary.push((bx, -spacing)); boundary.push((bx, out_h + spacing)); bx += step; }
         let mut by = 0.0;
         while by <= out_h { boundary.push((-spacing, by)); boundary.push((out_w + spacing, by)); by += step; }
+        if coast.is_some() && !self.grid_boundary.is_empty() {
+            boundary = self.grid_boundary.clone();
+        }
         let src = |x: f64, y: f64| (x0 + x / scale, y0 + y / scale);
         let n = points.len();
         let mut heights = vec![0.0f64; n];
         let mut temps = vec![10.0f64; n];
         let mut precs = vec![4.0f64; n];
+        if let Some(coast_h) = coast {
+            heights.copy_from_slice(coast_h);
+            temps.copy_from_slice(&self.grid_temp[..n.min(self.grid_temp.len())]);
+            precs.copy_from_slice(&self.grid_prec[..n.min(self.grid_prec.len())]);
+        } else {
         for (i, &(x, y)) in points.iter().enumerate() {
             let (sx, sy) = src(x, y);
             let cell = &self.cells[nearest_pack(sx, sy)];
             heights[i] = self.grid_heights.get(cell.grid).copied().unwrap_or(cell.height);
             temps[i] = self.grid_temp.get(cell.grid).copied().unwrap_or(10.0);
             precs[i] = self.grid_prec.get(cell.grid).copied().unwrap_or(4.0);
+        }
         }
         let (neigh, border, _) = voronoi_neighbors(&points, &boundary);
         if scale >= 2.0 {
@@ -3140,6 +3323,11 @@ impl MapData {
                 }
             }
         }
+        if coast.is_some() && heights.iter().all(|&h| h < SEA_LEVEL) {
+            // Erased to open ocean: shallow types keep a pack
+            // (deep-ocean-only grids reconstruct to zero cells).
+            for t in types.iter_mut() { *t = -2; }
+        }
         let mut feature_of = vec![0u32; n];
         let mut features: Vec<Value> = vec![Value::from(0)];
         for i in 0..n {
@@ -3169,6 +3357,43 @@ impl MapData {
                 "name": format!("{} {}", if land { "Landmass" }
                     else if ftype == "lake" { "Lake" } else { "Ocean" }, id)
             }));
+        }
+        if coast.is_some() {
+            // Preserve Azgaar feature names (critic P0): match each
+            // rebuilt feature to the nearest old feature of the
+            // same type by centroid instead of "Landmass {id}".
+            let old_feats: Vec<Value> = self.lines.get(self.grid_line + 6)
+                .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                .and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            let old_centroid = |fid: u32| -> Option<(f64, f64)> {
+                let cells: Vec<&Cell> = self.cells.iter().filter(|c| c.feature == fid).collect();
+                if cells.is_empty() { return None; }
+                Some((cells.iter().map(|c| c.x).sum::<f64>() / cells.len() as f64,
+                      cells.iter().map(|c| c.y).sum::<f64>() / cells.len() as f64))
+            };
+            for f in features.iter_mut().skip(1) {
+                let fid = f["i"].as_u64().unwrap_or(0) as u32;
+                let ftype = f["type"].as_str().unwrap_or("").to_string();
+                let mine: Vec<usize> = (0..n).filter(|&i| feature_of[i] == fid).collect();
+                if mine.is_empty() { continue; }
+                let (cx, cy) = (mine.iter().map(|&i| points[i].0).sum::<f64>() / mine.len() as f64,
+                                mine.iter().map(|&i| points[i].1).sum::<f64>() / mine.len() as f64);
+                let mut best: Option<(f64, String)> = None;
+                for of in old_feats.iter().skip(1) {
+                    if of["type"].as_str() != Some(ftype.as_str()) { continue; }
+                    let Some(name) = of["name"].as_str() else { continue };
+                    let ofid = of["i"].as_u64().unwrap_or(0) as u32;
+                    if let Some((ox, oy)) = old_centroid(ofid) {
+                        let d = (cx - ox).hypot(cy - oy);
+                        if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                            best = Some((d, name.to_string()));
+                        }
+                    }
+                }
+                if let Some((d, name)) = best {
+                    if d < spacing * 12.0 { f["name"] = Value::String(name); }
+                }
+            }
         }
         // Pack reconstruction (parse rules) + sampled source cell.
         let split2 = spacing * spacing;
@@ -3203,8 +3428,11 @@ impl MapData {
         }).collect();
         let pack_land: Vec<bool> = pack_grid.iter()
             .map(|&gi| heights[gi] >= SEA_LEVEL).collect();
-        if pack_land.iter().filter(|&&l| l).count() < 10 {
+        if coast.is_none() && pack_land.iter().filter(|&&l| l).count() < 10 {
             return Err(bad("submap aborted: region holds under 10 land cells".into()));
+        }
+        if pack_n == 0 {
+            return Err(bad("rebuild aborted: no pack cells".into()));
         }
         for (pi, &gi) in pack_grid.iter().enumerate() {
             let fid = feature_of[gi] as usize;
@@ -3559,9 +3787,21 @@ impl MapData {
                     let id = e["i"].as_u64().unwrap_or(0) as u32;
                     e["area"] = Value::from(0);
                     if id != 0 && kept_cultures.contains(&id) {
-                        let first = (0..pack_n).find(|&i| culture_arr[i] as u32 == id)
-                            .unwrap_or(0);
-                        e["center"] = Value::from(first);
+                        // Centre = pack cell nearest the culture's
+                        // centroid (was: first cell, often coastal).
+                        let mine: Vec<usize> = (0..pack_n)
+                            .filter(|&i| culture_arr[i] as u32 == id).collect();
+                        let centre = if mine.is_empty() { 0 } else {
+                            let (cx, cy) = (
+                                mine.iter().map(|&i| pack_pts[i].0).sum::<f64>() / mine.len() as f64,
+                                mine.iter().map(|&i| pack_pts[i].1).sum::<f64>() / mine.len() as f64);
+                            *mine.iter().min_by(|&&a, &&b| {
+                                (pack_pts[a].0 - cx).hypot(pack_pts[a].1 - cy)
+                                    .partial_cmp(&(pack_pts[b].0 - cx).hypot(pack_pts[b].1 - cy))
+                                    .unwrap()
+                            }).unwrap()
+                        };
+                        e["center"] = Value::from(centre);
                     }
                 }
             }
@@ -5567,7 +5807,37 @@ impl MapData {
         Self::from_heightmap_aspect(img, name, ScaffoldAspect::PreserveImage)
     }
     pub fn from_heightmap_aspect(img: &HeightmapImage, name: &str, aspect: ScaffoldAspect) -> Result<MapData> {
-        if !(0.01..=0.95).contains(&img.land_fraction()) {
+        Self::scaffold(img, name, aspect, None)
+    }
+
+    /// New blank ocean map (pass 33): no generator, no land —
+    /// paint coastlines from scratch with the Coastline tool.
+    /// `km_per_px` is the distance scale (map px -> km).
+    pub fn blank_ocean(width: f64, height: f64, name: &str, km_per_px: f64) -> Result<MapData> {
+        if !(240.0..=4000.0).contains(&width) || !(240.0..=4000.0).contains(&height)
+            || !width.is_finite() || !height.is_finite() {
+            return Err(MapError::Format(format!(
+                "blank map size {width:.0}x{height:.0} out of range (240-4000 px)")));
+        }
+        if !km_per_px.is_finite() || !(0.01..=100.0).contains(&km_per_px) {
+            return Err(MapError::Format(format!(
+                "blank map scale {km_per_px} km/px out of range (0.01-100)")));
+        }
+        let (w, h) = (width.round() as u32, height.round() as u32);
+        let mut band_counts = [0usize; 15];
+        band_counts[2] = (w * h) as usize; // ocean band height 10
+        let img = HeightmapImage { width: w, height: h,
+            heights: vec![10.0; (w * h) as usize], band_counts,
+            source_name: "blank ocean".into() };
+        let mut map = Self::scaffold(&img, name, ScaffoldAspect::PreserveImage,
+                                     Some((width.round(), height.round(), km_per_px)))?;
+        map.distance_scale = km_per_px;
+        Ok(map)
+    }
+
+    fn scaffold(img: &HeightmapImage, name: &str, aspect: ScaffoldAspect,
+                blank: Option<(f64, f64, f64)>) -> Result<MapData> {
+        if blank.is_none() && !(0.01..=0.95).contains(&img.land_fraction()) {
             return Err(MapError::Format(format!(
                 "heightmap land fraction {:.1}% — need 1-95% land for a scaffold",
                 img.land_fraction() * 100.0)));
@@ -5576,7 +5846,8 @@ impl MapData {
         let mut lines: Vec<String> = template.lines().map(|l| l.to_string()).collect();
         let grid_line = lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\""))
             .ok_or_else(|| MapError::Format("template grid record missing".into()))?;
-        let (width, height) = aspect.dimensions(img);
+        let (width, height) = blank.map(|(w, h, _)| (w, h))
+            .unwrap_or_else(|| aspect.dimensions(img));
         let spacing = 11.76f64;
         let cells_x = (width / spacing).round() as usize;
         let cells_y = (height / spacing).round() as usize;
@@ -5628,6 +5899,11 @@ impl MapData {
                     queue.push_back(v);
                 }
             }
+        }
+        if blank.is_some() {
+            // Open ocean: shallow types keep a pack (a deep-only
+            // grid reconstructs to zero pack cells in Azgaar too).
+            for t in types.iter_mut() { *t = -2; }
         }
         // Features: connected land / water components.
         let mut feature_of = vec![0u32; n];
@@ -5748,9 +6024,14 @@ impl MapData {
         settings["graph"]["points"] = Value::from(n);
         settings["geography"]["coordinates"]["latT"] = Value::from(height / 100.0);
         settings["geography"]["coordinates"]["lonT"] = Value::from(width / 100.0);
+        if let Some((_, _, km)) = blank {
+            settings["units"]["distance"]["scale"] = Value::from(km);
+            settings["units"]["distance"]["unit"] = Value::String("km".into());
+        }
         settings["lore"]["name"] = Value::String(world_name.to_string());
         settings["lore"]["description"] = Value::String(
-            "Blank world scaffolded in FantasyGenerator from a heightmap.".into());
+            if blank.is_some() { "Blank ocean started in FantasyGenerator — coastlines painted by hand.".into() }
+            else { "Blank world scaffolded in FantasyGenerator from a heightmap.".into() });
         lines[1] = settings.to_string();
         let at = |lines: &mut Vec<String>, off: usize, val: String| {
             if grid_line + off < lines.len() { lines[grid_line + off] = val; }
@@ -5897,7 +6178,7 @@ impl MapData {
         // Scaffold stored relief is empty: regenerate from the
         // derived scatter on save so Azgaar shows relief too.
         world.relief_regenerate = true;
-        if world.land_cells() < 10 {
+        if blank.is_none() && world.land_cells() < 10 {
             return Err(MapError::Format("heightmap produced under 10 land cells".into()));
         }
         Ok(world)
@@ -6746,6 +7027,70 @@ mod tests {
         map.restore(&snap);
         assert!(map.provinces.iter().any(|p| p.id == pid && !p.removed));
         assert!(map.cells.iter().any(|c| c.province == pid));
+    }
+
+
+    #[test]
+    fn blank_ocean_creator_strokes_round_trip() {
+        // Pass 33: empty water -> paint an island -> hills ->
+        // erase part back to sea -> save/reload counts hold.
+        let m = MapData::blank_ocean(720.0, 900.0, "Scratch", 1.0).unwrap();
+        assert_eq!(m.land_cells(), 0);
+        assert_eq!(m.active_states().count(), 0);
+        assert!(!m.cells.is_empty(), "ocean pack must exist");
+        let (m, changed, rebuilt) = m.creator_stroke(
+            &[(300.0, 450.0), (420.0, 450.0)], 130.0,
+            CreatorMode::SetLevel, 32.0, 0.0).unwrap();
+        assert!(changed > 50 && rebuilt);
+        assert!(m.land_cells() > 100, "island land {}", m.land_cells());
+        let (m, _, rebuilt2) = m.creator_stroke(
+            &[(360.0, 450.0)], 60.0, CreatorMode::SetLevel, 56.0, 0.0).unwrap();
+        assert!(!rebuilt2, "land->land level needs no rebuild");
+        assert!(m.cells.iter().any(|c| c.height > 50.0));
+        // Raise/lower/smooth/flatten all run.
+        let (m, _, _) = m.creator_stroke(&[(360.0,450.0)], 80.0,
+            CreatorMode::Raise, 0.0, 10.0).unwrap();
+        let (m, _, _) = m.creator_stroke(&[(360.0,450.0)], 90.0,
+            CreatorMode::Smooth, 0.0, 0.0).unwrap();
+        let (m, _, _) = m.creator_stroke(&[(300.0,450.0)], 60.0,
+            CreatorMode::Flatten, 30.0, 0.0).unwrap();
+        // Erase the east half back to sea.
+        let land_before = m.land_cells();
+        let (m, _, rebuilt3) = m.creator_stroke(
+            &[(470.0, 450.0)], 110.0, CreatorMode::SetLevel, 8.0, 0.0).unwrap();
+        assert!(rebuilt3 && m.land_cells() < land_before);
+        assert!(m.integrity_error().is_none(), "{:?}", m.integrity_error());
+        let out = std::env::temp_dir().join("fantasy-generator-blank-creator.map");
+        m.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.land_cells(), m.land_cells());
+        assert_eq!(re.cells.len(), m.cells.len());
+        assert_eq!(re.name, "Scratch");
+        // Bad inputs refuse loudly.
+        assert!(MapData::blank_ocean(10.0, 900.0, "x", 1.0).is_err());
+        assert!(MapData::blank_ocean(720.0, 900.0, "x", 0.0).is_err());
+        assert!(m.creator_stroke(&[], 10.0, CreatorMode::Raise, 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn creator_stroke_on_are_preserves_entities() {
+        // Raising a new island in ARE's sea keeps towns/kingdoms.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let map = MapData::load(&path).unwrap();
+        let (towns, kingdoms) = (map.active_burgs().count(), map.active_states().count());
+        // Open sea west of the western landmass.
+        let (m, changed, rebuilt) = map.creator_stroke(
+            &[(90.0, 700.0)], 55.0, CreatorMode::SetLevel, 36.0, 0.0).unwrap();
+        assert!(changed > 0 && rebuilt);
+        assert!(m.land_cells() > map.land_cells());
+        assert_eq!(m.active_burgs().count(), towns);
+        assert_eq!(m.active_states().count(), kingdoms);
+        assert!(m.integrity_error().is_none(), "{:?}", m.integrity_error());
+        let out = std::env::temp_dir().join("fantasy-generator-are-coast.map");
+        m.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.active_burgs().count(), towns);
+        assert_eq!(re.land_cells(), m.land_cells());
     }
 
     #[test]

@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.32, pass 32 — weakest icons redrawn (canyon/cliff/griffin/wyvern/dragon as readable silhouettes), country-scale compare regions Belgium/France/Germany/Spain/Italy/Japan/China/Brazil, compare PNGs captioned; pass 31: save self-check + atomic writes; pass 29: 143 original hand-drawn icons):
+Working now (v0.33, pass 33 — creator: blank-ocean maps + Paint Coast height-level brush (deep ocean→peaks, raise/lower/smooth/flatten, coastline rebuild preserving entities), guided first run (doodle / blank ocean / ARE), label density tiers, dark tool rail; Germany built from scratch as the creator test (`--make-germany-test`, docs/germany-from-scratch.png); pass 32: icons + country compare):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -38,7 +38,7 @@ Working now (v0.32, pass 32 — weakest icons redrawn (canyon/cliff/griffin/wyve
   (water `#B9E1FF #DCF0FF #F5FAFA`, land `#AAC378 #E6CD9B #C89B69
   #C3733C #AA4B00 #A0321E`)
 - egui shell per docs/DESIGN.md §5: left tool rail (Select/Kingdom/
-  Culture/Height/Towns/Fill/Pick/Measure/Label/River/Route/Province/
+  Culture/Coast/Height/Towns/Fill/Pick/Measure/Label/River/Route/Province/
   Biome/Decor), right
   inspector (tool cards scroll, Layers fixed), layer
   presets (Political/Physical/Height/Culture/Land), search, status bar,
@@ -161,7 +161,7 @@ Working now (v0.32, pass 32 — weakest icons redrawn (canyon/cliff/griffin/wyve
 | Kingdoms / provinces / cultures / biomes | ✅ paint, fill, create, delete, forms/types/expansionism, exact-hex colours |
 | Towns | ✅ add/move/delete, population, capital, group, notes |
 | Rivers / routes | ✅ create by waypoints/points, edit course, delete cascade, groups, discharge width |
-| Heightmap | ✅ paint (coastline locked), 15-colour doodle import, blank-world scaffold |
+| Heightmap / creator | ✅ blank ocean (size/name/km-per-px), Paint Coast levels deep-ocean→peaks + raise/lower/smooth/flatten with pack rebuild, sculpt (coastline locked), 15-colour doodle import/scaffold |
 | World climate / coordinates | ✅ temps, precipitation, winds, lat/lon frame, optional recompute |
 | Transform | ✅ flip/rotate exact remap; ✅ submap crop + canvas resample (pass 19) |
 | Labels / names | ✅ declutter, per-group style saved to `.map`, culture-flavoured name generator, undoable title rename |

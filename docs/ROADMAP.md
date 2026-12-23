@@ -15,7 +15,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 
 | Azgaar area | FantasyGenerator | Notes |
 |---|---|---|
-| Heightmap editor (paint, image converter) | 🟡 | Height brush (coastline locked), 15-colour doodle import + apply + blank scaffold. No erase-to-ocean |
+| Heightmap editor / creator | ✅ | Blank ocean, Paint Coast height levels + raise/lower/smooth/flatten (crosses sea level, pack/feature rebuild, entities preserved where land survives), sculpt locked, 15-colour doodle import/scaffold |
 | Biomes editor + paint | ✅ | Paint/erase, Azgaar-verified. Opt-in FG Whittaker re-derive (pass 14, not Azgaar rules) |
 | Lakes / coastline / features overview | 🟡 | Lakes render + river-delete cleanup; no lake editor, no feature rename |
 | World editor (climate, coordinates) | 🟡 | **Equator/pole temps, precipitation, winds, lat/lon frame, map size/shifts editable; optional temp/precip recompute + opt-in biome re-derive** (pass 14). Precip pattern rescaled, not regenerated; no seasonal climate |
@@ -82,3 +82,5 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Pass 31 critic weak-point fixes: save self-check compares cell.state/burg + burg names/state colours with named mismatch reasons (fixed capital-group parse normalisation, delete_state group, cell.burg sync on add/move/delete/restore), Save-As sidecar guard + foreign autosave preserved, unique-temp + fsync atomic writes (map/export/image), undoable title rename (snapshot carries map name), README matrix complete, compare panel capped/scrollable at 800px, v0.31.0
 
 - [x] Pass 32: weakest icons redrawn (canyon mesa/strata/river, cliff plateau/face/talus, dragon side-profile, two-legged wyvern, eagle/lion griffin — simplified after screenshot critic so they read at map size), country compare regions Belgium/France (metropolitan)/Germany/Spain (mainland+Balearics)/Italy/Japan/China (mainland)/Brazil with area/landmark/self-intersection tests, compare PNG caption (region, true scale, transparency, land area), screenshots icons-terrain/creatures + compare-belgium/france/japan/brazil, v0.32.0
+
+- [x] Pass 33: creator inside — blank ocean (name/size/km-per-px), Paint Coast (K) height-level palette deep ocean 2 / ocean 8 / shallow 15 / lowland 24 / plains 32 / hills 44 / highlands 56 / mountains 72 / peaks 88, modes set-level/raise/lower/flatten/smooth, stroke ghost preview, rebuild on release + full-snapshot undo; guided welcome (Import doodle / Start blank ocean / Open ARE); label density Minimal/Standard/Full (atlas+GUI, standard default); outsider UI fixes (dark tool rail, readable top modes, Layers above palette, beige pill removed); Germany-from-scratch test via creator APIs (`--make-germany-test`: outline fill, North/Baltic sea, low north, central uplands, Alps, Rhine/Elbe/Danube/Weser/Oder, 12 towns, Berlin capital — recognisable, blobby, land 113% of real), v0.33.0

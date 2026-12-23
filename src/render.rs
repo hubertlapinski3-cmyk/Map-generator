@@ -275,11 +275,15 @@ pub struct Layers {
     pub hand_icons: bool,
     /// User-placed decorative icons (pass 26, FG-only sidecar).
     pub decor: bool,
+    /// Label density tier (pass 33): 0 minimal (kingdoms +
+    /// capitals), 1 standard (+ larger towns, longest rivers/
+    /// routes), 2 full (everything that fits). Atlas + GUI.
+    pub label_density: u8,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default(), hand_icons: true, decor: true }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default(), hand_icons: true, decor: true, label_density: 1 }
     }
 }
 

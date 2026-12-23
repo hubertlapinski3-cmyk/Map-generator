@@ -54,6 +54,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --resample <in.map> <out.map> <scale>  resample whole canvas density (0.5/2)");
     eprintln!("  fantasy-generator --make-pass19-test <in.map> <out.map>  x2 northern submap crop (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
+    eprintln!("  fantasy-generator --new-blank <out.map> [name] [width] [height] [km-per-px]  blank ocean, paint coastlines in app");
+    eprintln!("  fantasy-generator --make-germany-test <out.map> [out.png]  Germany from blank ocean via creator APIs (Azgaar reload test)");
 }
 
 /// FG_WINDOW=900x650 overrides the startup size (screenshot testing).
@@ -67,6 +69,156 @@ fn window_size() -> [f32; 2] {
         }
     }
     [1100.0, 800.0]
+}
+
+
+/// Germany from scratch (pass 33 test): blank ocean -> creator
+/// fill/strokes (outline, North/Baltic sea, low north, central
+/// hills, Alps) -> kingdom, towns, rivers. Same APIs the app's
+/// Paint Coast tool calls; coordinates are hand-approximated
+/// lon/lat, so resemblance is outline-level, not survey-grade.
+fn make_germany(out: &str, png: Option<&str>) -> Result<String, String> {
+    use map::CreatorMode::*;
+    let (w, h) = (900.0, 1150.0);
+    let proj = |lon: f64, lat: f64| ((lon - 5.5) / 10.0 * w, (55.4 - lat) / 8.5 * h);
+    let outline_ll: [(f64, f64); 48] = [
+        (6.8,53.4),(7.2,53.7),(8.1,53.9),(8.7,53.9),(9.0,54.0),(8.9,54.9),
+        (9.4,54.9),(10.0,54.9),(10.4,54.4),(10.9,54.1),(11.2,54.1),(12.1,54.2),
+        (13.4,54.4),(14.2,53.9),(14.4,53.4),(14.6,52.8),(14.8,52.0),(15.0,51.8),
+        (14.9,51.2),(14.6,50.9),(13.9,50.9),(13.2,50.6),(12.5,50.4),(12.0,50.0),
+        (12.4,49.7),(12.7,49.0),(13.0,48.9),(13.4,48.6),(12.9,48.3),(12.2,47.9),
+        (11.9,47.6),(11.0,47.4),(10.4,47.4),(9.7,47.6),(8.6,47.7),(7.6,47.6),
+        (7.8,48.4),(8.2,48.9),(8.4,49.4),(6.9,49.6),(6.4,49.9),(6.1,50.2),
+        (6.2,50.8),(6.0,51.2),(6.1,51.8),(6.6,52.2),(6.9,52.6),(7.0,53.0)];
+    let outline: Vec<(f64, f64)> = outline_ll.iter().map(|&(lo, la)| proj(lo, la)).collect();
+    let mut m = map::MapData::blank_ocean(w, h, "Germany (from scratch)", 0.82)
+        .map_err(|e| e.to_string())?;
+    let stroke = |m: &map::MapData, pts_ll: &[(f64, f64)], radius: f64,
+                  mode: map::CreatorMode, target: f64, amount: f64|
+        -> Result<map::MapData, String> {
+        let pts: Vec<(f64, f64)> = pts_ll.iter().map(|&(lo, la)| proj(lo, la)).collect();
+        Ok(m.creator_stroke(&pts, radius, mode, target, amount)
+            .map_err(|e| e.to_string())?.0)
+    };
+    // Landmass, then sea depth north (North Sea west, Baltic east).
+    m = m.creator_fill_polygon(&outline, 26.0).map_err(|e| e.to_string())?.0;
+    m = stroke(&m, &[(6.0,55.3),(8.0,55.35),(9.3,55.35)], 70.0, SetLevel, 8.0, 0.0)?;
+    m = stroke(&m, &[(10.8,55.35),(12.5,55.2),(14.5,55.0)], 65.0, SetLevel, 10.0, 0.0)?;
+    m = stroke(&m, &[(7.0,54.3),(8.7,54.45)], 36.0, SetLevel, 15.0, 0.0)?;
+    // North German Plain: flat lowland.
+    m = stroke(&m, &[(6.8,52.6),(9.5,52.8),(12.5,52.9),(14.2,53.2)], 110.0, Flatten, 25.0, 0.0)?;
+    // Central uplands: Eifel, Sauerland, Harz, Thuringian Forest,
+    // Erzgebirge, Black Forest, Bavarian Forest, Swabian Alb.
+    for (pts, r, t) in [
+        (&[(6.6,50.2),(7.0,50.4)][..], 55.0, 42.0),
+        (&[(7.8,51.2),(8.6,51.3)][..], 60.0, 44.0),
+        (&[(10.3,51.8),(10.9,51.8)][..], 48.0, 48.0),
+        (&[(10.5,50.6),(11.3,50.5)][..], 55.0, 46.0),
+        (&[(12.6,50.5),(13.6,50.8)][..], 55.0, 48.0),
+        (&[(8.0,48.3),(8.3,47.9)][..], 52.0, 50.0),
+        (&[(12.6,49.1),(13.4,48.9)][..], 55.0, 46.0),
+        (&[(9.0,48.4),(10.2,48.7)][..], 60.0, 42.0),
+        (&[(9.6,51.0),(10.2,50.9)][..], 70.0, 40.0),
+    ] { m = stroke(&m, pts, r, SetLevel, t, 0.0)?; }
+    // Alps along the southern border + a peaks core.
+    m = stroke(&m, &[(9.9,47.5),(11.0,47.45),(12.0,47.6),(12.8,47.8)], 46.0, SetLevel, 72.0, 0.0)?;
+    m = stroke(&m, &[(10.6,47.45),(11.6,47.55)], 30.0, SetLevel, 84.0, 0.0)?;
+    // Smooth the uplands so they read as ranges, not discs.
+    m = stroke(&m, &[(7.0,50.8),(10.0,51.0),(13.0,50.6)], 150.0, Smooth, 0.0, 0.0)?;
+    m = stroke(&m, &[(10.0,47.6),(12.0,47.8)], 70.0, Smooth, 0.0, 0.0)?;
+    // One kingdom over all land.
+    let gid = m.create_state("Germany".into(), [0xB9, 0xC4, 0x9A], None);
+    if gid == 0 { return Err("Germany kingdom creation refused".into()); }
+    for gx in [150.0, 450.0, 750.0] {
+        for gy in [200.0, 575.0, 950.0] { m.paint(gx, gy, 420.0, gid); }
+    }
+    // Towns (lon, lat, population thousands-ish for label tiers).
+    let towns = [("Berlin",13.40,52.52,3600.0),("Hamburg",10.00,53.55,1900.0),
+        ("Munich",11.58,48.14,1500.0),("Cologne",6.96,50.94,1080.0),
+        ("Frankfurt",8.68,50.11,760.0),("Stuttgart",9.19,48.78,630.0),
+        ("Dresden",13.74,51.05,560.0),("Hanover",9.73,52.37,540.0),
+        ("Leipzig",12.37,51.34,600.0),("Bremen",8.80,53.08,570.0),
+        ("Nuremberg",11.08,49.45,520.0),("Freiburg",7.85,48.00,230.0)];
+    let mut berlin = 0;
+    for (name, lo, la, pop) in towns {
+        let (x, y) = proj(lo, la);
+        let id = m.add_burg(x, y, name.into())
+            .ok_or_else(|| format!("town {name} refused (sea?)"))?;
+        if let Some(b) = m.burgs.iter_mut().find(|b| b.id == id) {
+            b.population = pop; // Azgaar units: thousands
+            b.group = if pop >= 1000.0 { "city".into() } else { "town".into() };
+        }
+        if name == "Berlin" { berlin = id; }
+    }
+    if !m.set_capital(berlin) { return Err("Berlin capital refused".into()); }
+    // Rivers: nearest-land waypoints joined through pack neighbours.
+    let river = |m: &mut map::MapData, name: &str, pts_ll: &[(f64, f64)]|
+        -> Result<(), String> {
+        let mut cells: Vec<usize> = Vec::new();
+        for &(lo, la) in pts_ll {
+            let (x, y) = proj(lo, la);
+            let target = m.nearest_land_cell(x, y)
+                .ok_or_else(|| format!("river {name}: no land at {lo},{la}"))?;
+            if let Some(&last) = cells.last() {
+                if last == target { continue; }
+                // BFS through neighbours.
+                let mut prev = vec![usize::MAX; m.cells.len()];
+                let mut q = std::collections::VecDeque::from([last]);
+                prev[last] = last;
+                while let Some(u) = q.pop_front() {
+                    if u == target { break; }
+                    for &v in &m.cells[u].neighbors {
+                        if prev[v] == usize::MAX { prev[v] = u; q.push_back(v); }
+                    }
+                }
+                if prev[target] == usize::MAX {
+                    return Err(format!("river {name}: no path"));
+                }
+                let mut path = vec![target];
+                let mut cur = target;
+                while cur != last { cur = prev[cur]; path.push(cur); }
+                path.reverse();
+                for c in path.into_iter().skip(1) {
+                    if cells.last() != Some(&c) && !cells.contains(&c) { cells.push(c); }
+                }
+            } else { cells.push(target); }
+        }
+        m.create_river(cells, name.into())
+            .map(|_| ()).ok_or_else(|| format!("river {name} refused"))
+    };
+    river(&mut m, "Rhine", &[(7.6,47.6),(7.85,48.0),(8.4,49.0),(8.27,50.0),
+        (7.6,50.36),(6.96,50.94),(6.77,51.23),(6.1,51.85)])?;
+    river(&mut m, "Elbe", &[(13.9,50.9),(13.74,51.05),(12.6,51.9),
+        (11.63,52.13),(10.9,53.0),(10.0,53.55),(8.9,53.85)])?;
+    river(&mut m, "Danube", &[(8.5,47.95),(10.0,48.4),(11.4,48.8),
+        (12.1,49.02),(13.43,48.57)])?;
+    river(&mut m, "Weser", &[(9.7,51.4),(9.2,52.3),(8.8,53.08),(8.55,53.6)])?;
+    river(&mut m, "Oder", &[(14.9,51.2),(14.6,52.3),(14.4,53.4)])?;
+    // Real coordinates/climate frame for the test world.
+    let mut world = m.world.clone();
+    world.lat_n = 55.4; world.lat_s = 46.9;
+    world.lon_w = 5.5; world.lon_e = 15.5;
+    world.equator = 26.0; world.north_pole = -30.0; world.south_pole = -30.0;
+    world.precipitation = 58.0;
+    m.set_world(world, true, true);
+    m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+    let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+    if let Some(png) = png {
+        let mut layers = render::Layers::default();
+        layers.label_style = re.label_style;
+        render::render_png(&re, layers, 0.9, &PathBuf::from(png))
+            .map_err(|e| e.to_string())?;
+    }
+    let spikes: Vec<String> = re.spike_report().iter()
+        .map(|(fid, ty, n, seg, exc)| format!("{fid}:{ty} {n}v seg{seg:.0} exc{exc:.0}"))
+        .collect();
+    Ok(format!(
+        "Germany from blank ocean: {} cells ({} land), {} kingdoms, {} towns, {} rivers, capital {}; outlines [{}]; saved {out}{} (reload-verified)",
+        re.cells.len(), re.land_cells(), re.active_states().count(),
+        re.active_burgs().count(), re.active_rivers().count(),
+        re.capitals().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", "),
+        spikes.join(", "),
+        png.map(|p| format!(", atlas {p}")).unwrap_or_default()))
 }
 
 fn main() -> ExitCode {
@@ -88,7 +240,7 @@ fn main() -> ExitCode {
             | "--make-pass15-test" | "--generate-names" | "--transform"
             | "--render3d" | "--palette-sheet" | "--icons" | "--compare" | "--make-pass17-test"
             | "--make-pass18-test" | "--crop" | "--resample"
-            | "--make-pass19-test" | "--new-from-heightmap")) {
+            | "--make-pass19-test" | "--new-from-heightmap" | "--new-blank" | "--make-germany-test")) {
         eprintln!("error: unknown option {flag}");
         print_usage();
         return ExitCode::FAILURE;
@@ -608,6 +760,34 @@ fn main() -> ExitCode {
                     hm.summary(), world.name, world.cells.len(), world.land_cells()))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+
+        Some("--new-blank") => {
+            let Some(out) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            let name = args.get(2).map(|s| s.as_str()).unwrap_or("New World");
+            let num = |i: usize, d: f64| -> Result<f64, String> {
+                match args.get(i) { None => Ok(d),
+                    Some(v) => v.parse::<f64>().map_err(|_| format!("not a number: {v}")) }
+            };
+            let run = || -> Result<String, String> {
+                let m = map::MapData::blank_ocean(num(3, 960.0)?, num(4, 1200.0)?, name, num(5, 1.11)?)
+                    .map_err(|e| e.to_string())?;
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("blank ocean '{}' {:.0}x{:.0} at {:.2} km/px, {} cells, {} land; saved {out} (reload-verified)",
+                    re.name, re.width, re.height, re.distance_scale, re.cells.len(), re.land_cells()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--make-germany-test") => {
+            let Some(out) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            if args.get(2).map(|p| same_path(out, p)).unwrap_or(false) {
+                eprintln!("error: out.map == out.png would clobber itself"); return ExitCode::FAILURE;
+            }
+            match make_germany(out, args.get(2).map(|s| s.as_str())) {
+                Ok(m) => { println!("{m}"); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
         }
         Some("--heightmap") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else { print_usage(); return ExitCode::FAILURE; };
