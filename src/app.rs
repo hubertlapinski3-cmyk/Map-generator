@@ -497,7 +497,7 @@ impl App {
                 // Immediate recovery copy: an unsaved scaffold has no
                 // file for the beside-the-file autosave to sit next to.
                 let auto = untitled_autosave_path();
-                if auto.exists() && self.pending_untitled_recovery.is_some() {
+                if auto.exists() && self.autosave_path.as_ref() != Some(&auto) {
                     // Keep the previous session's recovery aside.
                     let _ = std::fs::rename(&auto, auto.with_extension("bak.map"));
                     self.pending_untitled_recovery = None;
@@ -873,7 +873,12 @@ impl eframe::App for App {
             // first — rename session, inline label edit, help,
             // dialogs (innermost first), welcome, then transient
             // measure/search. Was: one Esc cancelled everything.
-            if let Some((kind, id, original, _buffer)) = self.rename_session.take() {
+            if self.rename_session.is_some() && ctx.memory(|m| m.focused().is_none()) {
+                // Stale session (inspector section switched before
+                // blur-commit): drop it, never revert a later rename.
+                self.rename_session = None;
+                self.status = "Rename cancelled".into();
+            } else if let Some((kind, id, original, _buffer)) = self.rename_session.take() {
                 if let Some(map) = &mut self.map {
                     match kind.as_str() {
                         "kingdom" => if let Some(x) = map.states.iter_mut().find(|x| x.id == id) { x.name = original; },
@@ -904,22 +909,28 @@ impl eframe::App for App {
                 self.status = "Heightmap import cancelled".into();
             } else if self.confirm_delete_kingdom.is_some() {
                 self.confirm_delete_kingdom = None;
-            } else if self.confirm_close {
-                self.confirm_close = false;
             } else if self.pending_open.is_some() {
                 self.pending_open = None;
+                self.status = "Open cancelled".into();
             } else if self.pending_scaffold {
                 self.pending_scaffold = false;
             } else if self.pending_recovery.is_some() {
                 self.pending_recovery = None;
+                self.status = "Open cancelled — recovery copy kept".into();
             } else if self.pending_untitled_recovery.is_some() {
                 self.pending_untitled_recovery = None;
+                self.status = "Recovery kept aside — creating a new world will back it up".into();
+            } else if self.confirm_close {
+                self.confirm_close = false;
             } else if self.show_welcome {
                 self.show_welcome = false;
-            } else if !self.measure.is_empty() {
-                self.measure.clear();
             } else if !self.search.is_empty() {
                 self.search.clear();
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            } else if !self.measure.is_empty() {
+                self.measure.clear();
             }
         }
         if keys.9 && !typing && !modal_open {
@@ -2837,6 +2848,7 @@ impl App {
                     ];
                     // (score, pos, rect, label_overlap, escape, size)
                     let mut best: Option<(f32, Pos2, egui::Rect, f32, f32, f32)> = None;
+                    if !rect.expand(90.0).contains(base) { continue; }
                     for shrink in [1.0f32, 0.82, 0.66] {
                         let size = (base_size * shrink).max(10.5);
                         if shrink < 1.0 && size >= base_size { continue; }
@@ -2845,8 +2857,12 @@ impl App {
                             // Clamp inside the canvas: never clip.
                             let half = (tsize + Vec2::new(8.0, 4.0)) / 2.0;
                             let pos = Pos2::new(
-                                (base.x + off.x).clamp(rect.min.x + half.x + 2.0, rect.max.x - half.x - 2.0),
-                                (base.y + off.y).clamp(rect.min.y + half.y + 2.0, rect.max.y - half.y - 2.0),
+                                if half.x * 2.0 + 4.0 < rect.width() {
+                                    (base.x + off.x).clamp(rect.min.x + half.x + 2.0, rect.max.x - half.x - 2.0)
+                                } else { rect.center().x },
+                                if half.y * 2.0 + 4.0 < rect.height() {
+                                    (base.y + off.y).clamp(rect.min.y + half.y + 2.0, rect.max.y - half.y - 2.0)
+                                } else { rect.center().y },
                             );
                             let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
                             let label_overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
@@ -2867,7 +2883,7 @@ impl App {
                     // it returns as soon as you zoom in.
                     let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
                     if zoom < 0.7 && ((cells < 160 && overlap > label_rect.area() * 0.30)
-                        || escape > 0.55) {
+                        || (cells < 260 && escape > 0.55)) {
                         continue;
                     }
                     for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {

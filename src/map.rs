@@ -2138,7 +2138,10 @@ impl MapData {
         // record (grid+44) for clear terrain: blue ocean, green
         // landmass base, full-opacity unblurred heightmap, dark
         // coastline stroke, ocean/landmass/coastline layers active.
+        let mut style_ok = false;
+        if grid_line + 44 < lines.len() {
         if let Ok(mut style) = serde_json::from_str::<Value>(&lines[grid_line + 42]) {
+            if style.get("heightmap").is_some() && style.get("ocean").is_some() {
             style["ocean"]["groups"]["base"]["attrs"]["fill"] = "#9fc3e0".into();
             style["ocean"]["groups"]["pattern"]["attrs"]["opacity"] = 0.into();
             style["ocean"]["options"]["bands"]["color"] = "#7fb0d8".into();
@@ -2156,15 +2159,20 @@ impl MapData {
             style["coastline"]["groups"]["lake_island"]["attrs"]["stroke"] = "#3d5a74".into();
             style["coastline"]["groups"]["lake_island"]["attrs"]["stroke-width"] = 0.8.into();
             lines[grid_line + 42] = style.to_string();
+            style_ok = true;
+            }
         }
         if let Ok(mut layers) = serde_json::from_str::<Value>(&lines[grid_line + 44]) {
             layers["active"] = serde_json::json!(["ocean", "landmass", "heightmap",
                 "lakes", "coastline", "rivers", "states", "borders", "routes",
                 "burgIcons", "labels", "scaleBar"]);
             lines[grid_line + 44] = layers.to_string();
+            if style_ok {
+                settings["style"]["preset"] = "default".into();
+                lines[1] = settings.to_string();
+            }
         }
-        settings["style"]["preset"] = "default".into();
-        lines[1] = settings.to_string();
+        }
         // Stored SVG group attrs mirror the style record; patch the
         // pale fills so even a non-redrawing load shows terrain.
         for line in lines.iter_mut() {
@@ -2173,6 +2181,16 @@ impl MapData {
             }
             if line.contains("fill=\"#e1d0bc\"") {
                 *line = line.replace("fill=\"#e1d0bc\"", "fill=\"#9fc3e0\"");
+            }
+            if line.contains("fill=\"#b4b4af\"") {
+                *line = line.replace("fill=\"#b4b4af\"", "fill=\"#7fb0d8\"");
+            }
+            if line.contains("id=\"landHeights\"") {
+                *line = line.replace("opacity=\"0.7\"", "opacity=\"1\"")
+                    .replace(" filter=\"url(#blur1)\"", "");
+            }
+            if line.contains("id=\"oceanHeights\"") {
+                *line = line.replace(" filter=\"url(#filter-sepia)\"", "");
             }
         }
         // Templated SVG records still declare ARE's 960x1440 canvas;
