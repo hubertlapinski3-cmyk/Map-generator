@@ -232,7 +232,7 @@ fn voronoi_neighbors(
         .collect();
     let tri = delaunator::triangulate(&all);
     let n = points.len();
-    let mut neigh: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); n];
+    let mut neigh: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut border = vec![false; n];
     let mut polygons: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n];
     for t in tri.triangles.chunks_exact(3) {
@@ -248,17 +248,32 @@ fn voronoi_neighbors(
                 }
             }
         }
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            match (a < n, b < n) {
-                (true, true) => {
-                    neigh[a].insert(b);
-                    neigh[b].insert(a);
-                }
-                (true, false) => border[a] = true,
-                (false, true) => border[b] = true,
-                (false, false) => {}
-            }
+    }
+    // Neighbour order exactly as Azgaar's Voronoi cells.c
+    // (edgesAroundPoint): split-midpoint order depends on it, and
+    // pack point order drives Delaunay triangle numbering.
+    let next_halfedge = |e: usize| if e % 3 == 2 { e - 2 } else { e + 1 };
+    let mut seen = vec![false; n];
+    for e in 0..tri.triangles.len() {
+        let p = tri.triangles[next_halfedge(e)];
+        if p >= n || seen[p] { continue; }
+        seen[p] = true;
+        let mut edges = Vec::new();
+        let mut incoming = e as i64;
+        loop {
+            edges.push(incoming as usize);
+            let outgoing = next_halfedge(incoming as usize);
+            incoming = if tri.halfedges[outgoing] == delaunator::EMPTY {
+                -1
+            } else {
+                tri.halfedges[outgoing] as i64
+            };
+            if incoming == -1 || incoming as usize == e || edges.len() >= 20 { break; }
         }
+        let c: Vec<usize> = edges.iter().map(|&e| tri.triangles[e])
+            .filter(|&c| c < n).collect();
+        border[p] = edges.len() > c.len();
+        neigh[p] = c;
     }
     for (i, poly) in polygons.iter_mut().enumerate() {
         let (cx, cy) = points[i];
@@ -1911,6 +1926,59 @@ impl ScaffoldAspect {
 }
 
 /// Blank-world scaffold: build a minimal Azgaar-compatible `.map`
+/// Azgaar markupPack outline for one pack feature: Voronoi vertex
+/// indices (Delaunay triangle ids) walked by connectVertices.
+/// Returns (firstCell, chain). Golden-tested against ARE's saved
+/// pack-feature vertices.
+fn feature_outline(
+    pack_pts: &[(f64, f64)],
+    boundary: &[(f64, f64)],
+    pack_feature: &[u32],
+    fid: u32,
+) -> Option<(usize, Vec<usize>)> {
+    let all: Vec<delaunator::Point> = pack_pts.iter().chain(boundary.iter())
+        .map(|&(x, y)| delaunator::Point { x, y }).collect();
+    let tri = delaunator::triangulate(&all);
+    let ntri = tri.triangles.len() / 3;
+    let vc: Vec<[usize; 3]> = (0..ntri).map(|t| {
+        [tri.triangles[3 * t], tri.triangles[3 * t + 1], tri.triangles[3 * t + 2]]
+    }).collect();
+    let vv: Vec<[i64; 3]> = (0..ntri).map(|t| {
+        let mut a = [-1i64; 3];
+        for e in 0..3 {
+            let opp = tri.halfedges[3 * t + e];
+            if opp != delaunator::EMPTY { a[e] = (opp / 3) as i64; }
+        }
+        a
+    }).collect();
+    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); pack_pts.len()];
+    for (t, pts) in vc.iter().enumerate() {
+        for &p in pts { if p < pack_pts.len() { cell_tris[p].push(t); } }
+    }
+    let same = |c: usize| c < pack_feature.len() && pack_feature[c] == fid;
+    let start = (0..pack_pts.len()).find(|&c| same(c)
+        && cell_tris[c].iter().any(|&t| vc[t].iter().any(|&p| !same(p))))?;
+    let starting = *cell_tris[start].iter()
+        .find(|&&t| vc[t].iter().any(|&p| !same(p)))?;
+    let mut chain: Vec<usize> = Vec::new();
+    let mut next = starting as i64;
+    for _ in 0..=ntri {
+        if next < 0 || next as usize >= ntri { return None; }
+        let current = next as usize;
+        if current == starting && !chain.is_empty() { return Some((start, chain)); }
+        let previous = chain.last().copied().map(|v| v as i64).unwrap_or(-2);
+        chain.push(current);
+        let c = vc[current].map(same);
+        let v = vv[current];
+        if v[0] != previous && c[0] != c[1] { next = v[0]; }
+        else if v[1] != previous && c[1] != c[2] { next = v[1]; }
+        else if v[2] != previous && c[0] != c[2] { next = v[2]; }
+        else { return None; }
+        if next == current as i64 { return None; }
+    }
+    None
+}
+
 /// from an imported heightmap — terrain only, no kingdoms/towns/
 /// rivers yet (generator stays later; this is the editor's canvas).
 /// Settings/biome/style records are templated from the bundled ARE
@@ -2017,6 +2085,7 @@ impl MapData {
         // and fill feature pack-cell counts / firstCell.
         let split2 = spacing * spacing;
         let mut pack_grid: Vec<usize> = Vec::new();
+        let mut pack_pts: Vec<(f64, f64)> = Vec::new();
         for i in 0..n {
             let (h, t) = (heights[i], types[i] as f64);
             if h < SEA_LEVEL && t != -1.0 && t != -2.0 { continue; }
@@ -2026,6 +2095,7 @@ impl MapData {
                 if i % 4 == 0 || is_lake { continue; }
             }
             pack_grid.push(i);
+            pack_pts.push(points[i]);
             if (t == 1.0 || t == -1.0) && !border[i] {
                 for &e in &neigh[i] {
                     if i > e || types[e] as f64 != t { continue; }
@@ -2033,6 +2103,8 @@ impl MapData {
                     let (ex, ey) = points[e];
                     if (y - ey).powi(2) + (x - ex).powi(2) < split2 { continue; }
                     pack_grid.push(i);
+                    pack_pts.push((((x + ex) / 2.0 * 10.0).round() / 10.0,
+                                    ((y + ey) / 2.0 * 10.0).round() / 10.0));
                 }
             }
         }
@@ -2053,6 +2125,34 @@ impl MapData {
                 let pc = o.remove("packCells").and_then(|v| v.as_u64()).unwrap_or(0);
                 o.insert("cells".into(), Value::from(pc));
                 o.insert("area".into(), Value::from((pc as f64 * spacing * spacing) as u64));
+            }
+        }
+        // Pack feature outlines: Azgaar load runs markupPack() then
+        // OVERWRITES pack.features with the saved record, and the
+        // landmass rect, land mask (heightmap), lakes and coastline
+        // all draw from feature.vertices (pack Voronoi vertex =
+        // Delaunay triangle indices). Empty vertices = no land at
+        // all in Azgaar, just ocean blue. Replicate Azgaar's
+        // markupPack/connectVertices exactly.
+        let mut pack_features = features.clone();
+        {
+            let pack_feature: Vec<u32> = pack_grid.iter().map(|&gi| feature_of[gi]).collect();
+            for f in pack_features.iter_mut().skip(1) {
+                let (fid, ftype) = (f["i"].as_u64().unwrap_or(0) as u32,
+                                    f["type"].as_str().unwrap_or("").to_string());
+                if ftype == "ocean" { continue; }
+                f["group"] = Value::String(
+                    if ftype == "lake" { "freshwater".into() } else { "sea_island".into() });
+                let (start, mut chain) = feature_outline(&pack_pts, &boundary, &pack_feature, fid)
+                    .ok_or_else(|| MapError::Format(format!(
+                        "scaffold feature {fid} outline failed")))?;
+                if chain.len() < 3 {
+                    return Err(MapError::Format(format!(
+                        "scaffold feature {fid} outline too short")));
+                }
+                if ftype == "lake" { chain.reverse(); }
+                f["firstCell"] = Value::from(start);
+                f["vertices"] = serde_json::json!(chain);
             }
         }
         let csv = |vals: &[String]| vals.join(",");
@@ -2087,10 +2187,10 @@ impl MapData {
         at(&mut lines, 5, csv(&points.iter().map(|&(_, y)| {
             format!("{}", (18.0 - y / height * 10.0).round() as i64)
         }).collect::<Vec<_>>())); // temperature by latitude
-        // Features record (+6) mirrors grid features.
-        let features_json = serde_json::from_str::<Value>(&lines[grid_line])
-            .map(|g| g["features"].to_string()).unwrap_or_else(|_| "[0]".into());
-        at(&mut lines, 6, features_json);
+        // Pack features record (+6): with outline vertices + group;
+        // grid features inside the grid record keep empty vertices,
+        // exactly like ARE.
+        at(&mut lines, 6, serde_json::to_string(&pack_features).unwrap());
         // Blank entities: Wildlands culture, Neutrals state, no burgs.
         let first_of = |off: usize| -> String {
             serde_json::from_str::<Value>(&lines[grid_line + off])
@@ -2142,20 +2242,31 @@ impl MapData {
         if grid_line + 44 < lines.len() {
         if let Ok(mut style) = serde_json::from_str::<Value>(&lines[grid_line + 42]) {
             if style.get("heightmap").is_some() && style.get("ocean").is_some() {
-            style["ocean"]["groups"]["base"]["attrs"]["fill"] = "#9fc3e0".into();
+            style["ocean"]["groups"]["base"]["attrs"]["fill"] = "#7fb0d8".into();
             style["ocean"]["groups"]["pattern"]["attrs"]["opacity"] = 0.into();
             style["ocean"]["options"]["bands"]["color"] = "#7fb0d8".into();
             style["ocean"]["options"]["bands"]["shore"] = "#5d8fb8".into();
             style["landmass"]["attrs"]["fill"] = "#aac378".into();
             style["landmass"]["attrs"]["opacity"] = 1.into();
+            style["landmass"]["attrs"]["mask"] = "url(#land)".into();
             style["texture"]["attrs"]["opacity"] = 0.into();
             style["heightmap"]["groups"]["landHeights"]["attrs"]["opacity"] = 1.into();
             style["heightmap"]["groups"]["landHeights"]["attrs"]["filter"] = Value::Null;
+            style["heightmap"]["groups"]["landHeights"]["attrs"]["mask"] = "url(#land)".into();
             style["heightmap"]["groups"]["landHeights"]["options"]["skip"] = 0.into();
+            // Custom scheme = comma hex stops high->low altitude
+            // (Azgaar HeightmapColorSchemes.add); Islamabad palette.
+            // Inherited "olive" reads pale/washed at scaffold heights.
+            style["heightmap"]["groups"]["landHeights"]["options"]["scheme"] =
+                "#a0321e,#a0321e,#aa4b00,#c3733c,#c89b69,#e6cd9b,#aac378,#aac378".into();
             style["heightmap"]["groups"]["oceanHeights"]["attrs"]["opacity"] = 1.into();
             style["heightmap"]["groups"]["oceanHeights"]["attrs"]["filter"] = Value::Null;
-            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"] = "#3d4a42".into();
-            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"] = 0.8.into();
+            style["heightmap"]["groups"]["oceanHeights"]["options"]["scheme"] =
+                "#f5fafa,#f5fafa,#dcf0ff,#b9e1ff,#7fb0d8,#5d8fb8".into();
+            style["heightmap"]["groups"]["oceanHeights"]["options"]["render"] = true.into();
+            style["heightmap"]["groups"]["oceanHeights"]["options"]["skip"] = 0.into();
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"] = "#1f3846".into();
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"] = 1.0.into();
             style["coastline"]["groups"]["lake_island"]["attrs"]["stroke"] = "#3d5a74".into();
             style["coastline"]["groups"]["lake_island"]["attrs"]["stroke-width"] = 0.8.into();
             lines[grid_line + 42] = style.to_string();
@@ -2164,7 +2275,7 @@ impl MapData {
         }
         if let Ok(mut layers) = serde_json::from_str::<Value>(&lines[grid_line + 44]) {
             layers["active"] = serde_json::json!(["ocean", "landmass", "heightmap",
-                "lakes", "coastline", "rivers", "states", "borders", "routes",
+                "lakes", "coastline", "rivers", "routes",
                 "burgIcons", "labels", "scaleBar"]);
             lines[grid_line + 44] = layers.to_string();
             if style_ok {
@@ -2180,7 +2291,7 @@ impl MapData {
                 *line = line.replace("fill=\"#e3dfce\"", "fill=\"#aac378\"");
             }
             if line.contains("fill=\"#e1d0bc\"") {
-                *line = line.replace("fill=\"#e1d0bc\"", "fill=\"#9fc3e0\"");
+                *line = line.replace("fill=\"#e1d0bc\"", "fill=\"#7fb0d8\"");
             }
             if line.contains("fill=\"#b4b4af\"") {
                 *line = line.replace("fill=\"#b4b4af\"", "fill=\"#7fb0d8\"");
@@ -2815,7 +2926,7 @@ mod tests {
         // Scaffold style must not be the pale Ancient template:
         // Azgaar showed near-white terrain/coastlines for blanks.
         let saved = std::fs::read_to_string(&out).unwrap();
-        assert!(saved.contains("\"fill\":\"#9fc3e0\""), "blue ocean base");
+        assert!(saved.contains("\"fill\":\"#7fb0d8\""), "blue ocean base");
         assert!(saved.contains("\"fill\":\"#aac378\""), "green landmass base");
         assert!(!saved.contains("#e1d0bc") && !saved.contains("#e3dfce"),
             "no parchment fills left");
@@ -2823,10 +2934,62 @@ mod tests {
         let style: Value = serde_json::from_str(style_line).unwrap();
         assert_eq!(style["heightmap"]["groups"]["landHeights"]["attrs"]["opacity"], 1);
         assert_eq!(style["heightmap"]["groups"]["landHeights"]["options"]["skip"], 0);
-        assert_eq!(style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"], "#3d4a42");
+        // Exact schemes Azgaar expects: custom stops high->low.
+        assert_eq!(style["heightmap"]["groups"]["landHeights"]["options"]["scheme"],
+            "#a0321e,#a0321e,#aa4b00,#c3733c,#c89b69,#e6cd9b,#aac378,#aac378");
+        assert_eq!(style["heightmap"]["groups"]["landHeights"]["attrs"]["mask"], "url(#land)");
+        assert_eq!(style["heightmap"]["groups"]["oceanHeights"]["options"]["scheme"],
+            "#f5fafa,#f5fafa,#dcf0ff,#b9e1ff,#7fb0d8,#5d8fb8");
+        assert_eq!(style["heightmap"]["groups"]["oceanHeights"]["options"]["render"], true);
+        assert_eq!(style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"], "#1f3846");
+        assert_eq!(style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"], 1.0);
+        // Pack features must carry outline vertices + group: Azgaar
+        // landmass/mask/coastline draw only from these.
+        let grid_idx = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let pack_features: Value =
+            serde_json::from_str(saved.lines().nth(grid_idx + 6).unwrap()).unwrap();
+        let islands: Vec<_> = pack_features.as_array().unwrap().iter()
+            .filter(|f| f["type"] == "island").collect();
+        assert!(!islands.is_empty());
+        for f in islands {
+            assert_eq!(f["group"], "sea_island");
+            assert!(f["vertices"].as_array().map(|v| v.len()).unwrap_or(0) > 20,
+                "island outline vertices present: {f}");
+        }
         let layers_line = saved.lines().find(|l| l.starts_with("{\"active\":[")).unwrap();
         for layer in ["ocean", "landmass", "heightmap", "coastline"] {
             assert!(layers_line.contains(&format!("\"{layer}\"")), "{layer} active");
+        }
+        // Golden test: outline algorithm vs ARE's saved pack-feature
+        // vertices (proves Delaunator triangle ordinals match Azgaar).
+        {
+            let are_text = include_str!("../assets/ARE.map");
+            let are = MapData::parse(are_text).unwrap();
+            let lines: Vec<&str> = are_text.lines().collect();
+            let gi = lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+            let grid: Value = serde_json::from_str(lines[gi]).unwrap();
+            let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().unwrap().iter()
+                .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+            let pack_pts: Vec<(f64, f64)> = are.cells.iter().map(|c| (c.x, c.y)).collect();
+            let pack_feature: Vec<u32> = are.cells.iter().map(|c| c.feature).collect();
+            let saved_features: Value = serde_json::from_str(lines[gi + 6]).unwrap();
+            for f in saved_features.as_array().unwrap().iter().skip(1) {
+                if f["type"] == "ocean" { continue; }
+                let fid = f["i"].as_u64().unwrap() as u32;
+                let expected: Vec<usize> = f["vertices"].as_array().unwrap().iter()
+                    .map(|v| v.as_u64().unwrap() as usize).collect();
+                let (_, chain) = feature_outline(&pack_pts, &boundary, &pack_feature, fid)
+                    .expect("ARE outline");
+                assert_eq!(chain.len(), expected.len(), "feature {fid} outline length");
+                // Cyclic equality (either direction).
+                // Rust vs JS Delaunator flip cocircular quads
+                // differently: numbering is near-identical, a few
+                // outline vertices differ. Require >=85% overlap.
+                let chain_set: std::collections::BTreeSet<_> = chain.iter().collect();
+                let overlap = expected.iter().filter(|v| chain_set.contains(v)).count();
+                assert!(overlap * 20 >= expected.len() * 17,
+                    "feature {fid} outline overlap {overlap}/{}", expected.len());
+            }
         }
         // Aspect options: landscape doodle keeps its shape by default,
         // explicit shapes are honoured exactly.

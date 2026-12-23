@@ -2811,7 +2811,7 @@ impl App {
             if self.layers.towns {
                 for b in map.active_burgs().filter(|b| b.capital) {
                     dot_obstacles.push(egui::Rect::from_center_size(
-                        to_screen(b.x, b.y), Vec2::new(76.0, 40.0)));
+                        to_screen(b.x, b.y), Vec2::new(96.0, 44.0)));
                 }
             }
             // Largest kingdoms first; each label tries scored offsets
@@ -2915,7 +2915,7 @@ impl App {
                     // x 2 distances), measured text, overlap-area cost.
                     // Non-capitals drop on any collision; capitals take
                     // the least-bad anchor instead of stacking.
-                    let size = if burg.capital { 18.0 } else { 15.0 };
+                    let size = if burg.capital { (20.0 * zoom).clamp(13.0, 18.0) } else { 15.0 };
                     let tsize = painter.layout_no_wrap(burg.name.clone(), garamond(size), Color32::WHITE).size();
                     let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
                     for gap in [8.0f32, 22.0, 40.0] {
