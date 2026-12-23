@@ -126,6 +126,10 @@ pub struct App {
     pointer_info: String,
     fonts_installed: bool,
     label_edit: Option<LabelEdit>,
+    /// (kind, id, original) for the inspector rename in progress:
+    /// duplicate/empty/Esc restore the original, not a prefix.
+    rename_session: Option<(String, u32, String)>,
+    duplicate_cache: Vec<String>,
 }
 
 fn recent_file() -> PathBuf {
@@ -158,6 +162,7 @@ fn load_recent() -> Vec<PathBuf> {
 
 impl App {
     pub fn new(initial: Option<PathBuf>) -> App {
+        let had_initial = initial.is_some();
         let mut app = App {
             map: None,
             path: None,
@@ -218,21 +223,33 @@ impl App {
             pointer_info: String::new(),
             fonts_installed: false,
             label_edit: None,
+            rename_session: None,
+            duplicate_cache: Vec::new(),
         };
         match initial {
             Some(path) => app.open(path),
             None => app.load_sample(),
         }
-        // Unsaved-scaffold recovery from a previous session?
-        let auto = untitled_autosave_path();
-        if auto.exists() {
-            app.pending_untitled_recovery = Some(auto);
+        // Unsaved-scaffold recovery from a previous session? Only on
+        // a plain launch — never interrupt an explicit file open.
+        if !had_initial {
+            let auto = untitled_autosave_path();
+            if auto.exists() {
+                app.pending_untitled_recovery = Some(auto);
+                app.show_welcome = false;
+            }
         }
         app
     }
 
     fn after_load(&mut self) {
         self.label_edit = None;
+        self.rename_session = None;
+        // A newly loaded map does not own the untitled recovery file;
+        // saving it must not delete another world's autosave.
+        self.autosave_path = None;
+        self.duplicate_cache = self.map.as_ref()
+            .map(|m| m.duplicate_names()).unwrap_or_default();
         if let Some(map) = &self.map {
             self.paint_state = map.active_states().min_by(|a, b| a.name.cmp(&b.name)).map(|s| s.id).unwrap_or(0);
             self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
@@ -241,7 +258,7 @@ impl App {
             if let Some(w) = map.version_warning() {
                 self.status = format!("{} — {w}", self.status);
             }
-            let dups = map.duplicate_names();
+            let dups = &self.duplicate_cache;
             if !dups.is_empty() {
                 self.status = format!(
                     "{} — duplicate names in file: {} (flagged, not changed)",
@@ -435,10 +452,16 @@ impl App {
                 // Immediate recovery copy: an unsaved scaffold has no
                 // file for the beside-the-file autosave to sit next to.
                 let auto = untitled_autosave_path();
+                if auto.exists() && self.pending_untitled_recovery.is_some() {
+                    // Keep the previous session's recovery aside.
+                    let _ = std::fs::rename(&auto, auto.with_extension("bak.map"));
+                    self.pending_untitled_recovery = None;
+                }
                 if let Some(map) = &self.map {
                     if map.save(&auto).is_ok() {
                         self.autosave_path = Some(auto.clone());
-                        self.last_autosave = Instant::now();
+                        // First edits land in recovery within ~10s.
+                        self.last_autosave = Instant::now() - Duration::from_secs(50);
                         self.status = format!("{} Recovery autosave on.", self.status);
                     }
                 }
@@ -681,17 +704,33 @@ enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String) }
 /// and the Label tool: a name that collides within its kind is
 /// refused (field keeps the old name) instead of silently creating
 /// an ambiguous duplicate. Returns (gained_focus, outcome).
-fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str)
+fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str,
+                session: &mut Option<(String, u32, String)>)
     -> (bool, RenameOutcome) {
     let mut name = current.to_string();
     let resp = ui.text_edit_singleline(&mut name);
+    if resp.gained_focus() {
+        *session = Some((kind.to_string(), id, current.to_string()));
+    }
     let outcome = if !resp.changed() {
         RenameOutcome::Unchanged
-    } else if map.name_taken(kind, &name, id) {
-        RenameOutcome::Duplicate(name)
+    } else if name.trim().is_empty() || map.name_taken(kind, &name, id) {
+        // Restore the session original, not the typed prefix: a
+        // refused rename leaves the name exactly as it was.
+        let original = session.as_ref()
+            .filter(|(k, i, _)| k == kind && *i == id)
+            .map(|(_, _, o)| o.clone())
+            .unwrap_or_else(|| current.to_string());
+        RenameOutcome::Duplicate(original)
     } else {
+        if session.as_ref().map(|(k, i, _)| k != kind || *i != id).unwrap_or(true) {
+            *session = Some((kind.to_string(), id, current.to_string()));
+        }
         RenameOutcome::Accepted(name)
     };
+    if resp.lost_focus() && !matches!(outcome, RenameOutcome::Duplicate(_)) {
+        *session = None;
+    }
     (resp.gained_focus(), outcome)
 }
 
@@ -762,6 +801,25 @@ impl eframe::App for App {
         if keys.6 && !typing { self.search_focus = true; }
         if keys.7 && !typing { self.fit_pending = true; }
         if keys.8 {
+            // Esc during an inspector rename restores the original.
+            if let Some((kind, id, original)) = self.rename_session.take() {
+                if let Some(map) = &mut self.map {
+                    match kind.as_str() {
+                        "kingdom" => if let Some(x) = map.states.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        "town" => if let Some(x) = map.burgs.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        "province" => if let Some(x) = map.provinces.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        "culture" => if let Some(x) = map.cultures.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        "river" => if let Some(x) = map.rivers.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        "route" => if let Some(x) = map.routes.iter_mut().find(|x| x.id == id) { x.name = original; },
+                        _ => {}
+                    }
+                    self.duplicate_cache = map.duplicate_names();
+                }
+                self.status = "Rename cancelled".into();
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
             // Esc cancels the topmost dialog first, then transient state.
             if self.heightmap.is_some() && !self.pending_scaffold {
                 self.heightmap = None;
@@ -840,8 +898,7 @@ impl eframe::App for App {
         let modal_open = self.show_welcome || self.heightmap.is_some()
             || self.confirm_close || self.pending_open.is_some()
             || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
-            || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
-            || self.show_help;
+            || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some();
         if self.show_chrome {
             // ---- Top bar ----
             egui::Panel::top("top").exact_size(48.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
@@ -871,7 +928,7 @@ impl eframe::App for App {
                     // mark dirty and show in window title/atlas).
                     if let Some(map) = &mut self.map {
                         let resp = ui.add(egui::TextEdit::singleline(&mut map.name)
-                            .desired_width(96.0).font(egui::FontId::proportional(15.0)));
+                            .desired_width(if ui.ctx().content_rect().width() < 1020.0 { 64.0 } else { 96.0 }).font(egui::FontId::proportional(15.0)));
                         if resp.changed() { self.dirty = true; }
                     }
                     if self.dirty {
@@ -929,8 +986,8 @@ impl eframe::App for App {
                     }
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search map (Ctrl+K)")
-                            .desired_width(if narrow { 156.0 } else { 190.0 }),
+                            .hint_text(if narrow { "Search (Ctrl+K)" } else { "Search map (Ctrl+K)" })
+                            .desired_width(if narrow { 128.0 } else { 190.0 }),
                     );
                     if self.search_focus {
                         search_resp.request_focus();
@@ -1053,7 +1110,8 @@ impl eframe::App for App {
             egui::Window::new("Delete kingdom?").collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Territory becomes Neutrals, towns stay. Undo can bring it back.");
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
+                        .corner_radius(CornerRadius::same(6)).fill(DANGER)).clicked() {
                         self.push_undo();
                         if let Some(map) = &mut self.map {
                             map.delete_state(id);
@@ -1077,7 +1135,7 @@ impl eframe::App for App {
             egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save before closing?");
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if primary(ui, "Save").clicked() {
                         self.save();
                         if !self.dirty {
                             self.allow_close = true;
@@ -1090,6 +1148,9 @@ impl eframe::App for App {
                     if ui.button("Discard").clicked() {
                         if let Some(path) = &self.path {
                             let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                        }
+                        if let Some(auto) = self.autosave_path.take() {
+                            let _ = std::fs::remove_file(auto);
                         }
                         self.allow_close = true;
                         self.confirm_close = false;
@@ -1105,7 +1166,7 @@ impl eframe::App for App {
             egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save current map before opening another?");
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if primary(ui, "Save").clicked() {
                         self.save();
                         if !self.dirty {
                             self.pending_open = None;
@@ -1115,6 +1176,9 @@ impl eframe::App for App {
                     if ui.button("Discard").clicked() {
                         if let Some(path) = &self.path {
                             let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                        }
+                        if let Some(auto) = self.autosave_path.take() {
+                            let _ = std::fs::remove_file(auto);
                         }
                         self.dirty = false;
                         self.pending_open = None;
@@ -1128,13 +1192,16 @@ impl eframe::App for App {
             egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save current map before creating a new one from the heightmap?");
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if primary(ui, "Save").clicked() {
                         self.save();
                         if !self.dirty { self.pending_scaffold = false; self.create_scaffold(); }
                     }
                     if ui.button("Discard").clicked() {
                         self.dirty = false;
                         self.pending_scaffold = false;
+                        if let Some(auto) = self.autosave_path.take() {
+                            let _ = std::fs::remove_file(auto);
+                        }
                         self.create_scaffold();
                     }
                     if ui.button("Cancel").clicked() { self.pending_scaffold = false; }
@@ -1149,7 +1216,8 @@ impl eframe::App for App {
             egui::Area::new(egui::Id::unique("welcome-scrim"))
                 .fixed_pos(screen.min).order(egui::Order::Middle)
                 .show(&ctx, |ui| {
-                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
                 });
             egui::Window::new("Welcome")
                 .collapsible(false).resizable(false).title_bar(false)
@@ -1242,7 +1310,7 @@ impl eframe::App for App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if pill(ui, "Apply to map", true).clicked() { apply = true; }
+                    if primary(ui, "Apply to map").clicked() { apply = true; }
                     if pill(ui, "Create new map", false).clicked() { scaffold = true; }
                     if pill(ui, "Export 15-colour PNG", false).clicked() { export15 = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
@@ -1287,7 +1355,7 @@ impl eframe::App for App {
             egui::Window::new("Recovery autosave found").collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label(format!("An autosave newer than {} exists.", path.display()));
                 ui.horizontal(|ui| {
-                    if ui.button("Restore autosave").clicked() {
+                    if primary(ui, "Restore autosave").clicked() {
                         self.pending_recovery = None;
                         // Load autosave content but keep saving to the real file.
                         match MapData::load(&auto) {
@@ -1319,7 +1387,7 @@ impl App {
             egui::Window::new("Unsaved world found").collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label("A previous session left an unsaved scaffold world. Restore it?");
                 ui.horizontal(|ui| {
-                    if ui.button("Restore").clicked() {
+                    if primary(ui, "Restore").clicked() {
                         self.pending_untitled_recovery = None;
                         match MapData::load(&auto) {
                             Ok(map) => {
@@ -1331,7 +1399,10 @@ impl App {
                                 self.show_welcome = false;
                                 self.status = "Unsaved world restored — Save to keep it".into();
                             }
-                            Err(e) => self.status = format!("recovery error: {e}"),
+                            Err(e) => {
+                                let _ = std::fs::rename(&auto, auto.with_extension("bad.map"));
+                                self.status = format!("recovery error: {e} (moved aside)");
+                            }
                         }
                     }
                     if ui.button("Discard").clicked() {
@@ -1348,9 +1419,10 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = (avail * 0.40).clamp(90.0, 252.0);
+        let layers_h = (avail * 0.36).clamp(90.0, 252.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .max_height((avail - layers_h).max(120.0))
             .show(ui, |ui| {
             // Search results
@@ -1475,11 +1547,11 @@ impl App {
                     map.active_states().count(), map.active_burgs().count(),
                     map.active_rivers().count(), map.active_routes().count()))
                     .color(MUTED).size(12.0));
-                let dups = map.duplicate_names();
+                let dups = &self.duplicate_cache;
                 if !dups.is_empty() {
                     ui.label(egui::RichText::new(format!(
                         "Duplicate names in file: {}", dups.join(", ")))
-                        .color(Color32::from_rgb(0xD6, 0x9A, 0x5C)).size(12.0));
+                        .color(Color32::from_rgb(0xC9, 0x8A, 0x6B)).size(12.0));
                 }
                 // Kingdoms
                 section(ui, &format!("KINGDOMS — {}", map.name.to_uppercase()));
@@ -1488,7 +1560,7 @@ impl App {
                 states.sort_by(|a, b| a.name.cmp(&b.name));
                 egui::ScrollArea::vertical()
                     .id_salt("kingdom-list")
-                    .max_height(280.0)
+                    .max_height(252.0)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -1496,7 +1568,7 @@ impl App {
                     let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
                     let selected = self.paint_state == s.id;
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width() - 12.0, 26.0), Sense::click());
+                        Vec2::new(ui.available_width() - 12.0, 23.0), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, if selected { ACTIVE_BG } else { CARD2 });
                     }
@@ -1504,9 +1576,9 @@ impl App {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, TEXT);
                     }
-                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(14.0));
+                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 4.5), Vec2::splat(14.0));
                     ui.painter().rect_filled(sw, 3.0, c32(s.color));
-                    ui.painter().text(rect.min + Vec2::new(32.0, 13.0), egui::Align2::LEFT_CENTER,
+                    ui.painter().with_clip_rect(rect).text(rect.min + Vec2::new(32.0, 11.5), egui::Align2::LEFT_CENTER,
                         format!("{} — {cells} cells · {towns} towns", s.name),
                         egui::FontId::proportional(13.0), TEXT);
                     if resp.clicked() {
@@ -1549,7 +1621,7 @@ impl App {
                     let cur = map.states.iter().find(|s| s.id == self.paint_state)
                         .map(|s| (s.id, s.name.clone()));
                     if let Some((sid, cur_name)) = cur {
-                        let (gained, outcome) = rename_field(ui, map, "kingdom", sid, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "kingdom", sid, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1567,7 +1639,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("Kingdom '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(s) = map.states.iter_mut().find(|s| s.id == sid) { s.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("Kingdom name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -1693,7 +1768,7 @@ impl App {
                     if let Some(cur_name) = map.provinces.iter()
                         .find(|p| p.id == self.paint_province && !p.removed).map(|p| p.name.clone()) {
                         ui.label("Province name:");
-                        let (gained, outcome) = rename_field(ui, map, "province", self.paint_province, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "province", self.paint_province, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1707,7 +1782,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("Province '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(pr) = map.provinces.iter_mut().find(|p| p.id == self.paint_province) { pr.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("Province name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -1784,7 +1862,7 @@ impl App {
                     if let Some(cur_name) = map.cultures.iter()
                         .find(|c| c.id == self.paint_culture).map(|c| c.name.clone()) {
                         ui.label("Culture name:");
-                        let (gained, outcome) = rename_field(ui, map, "culture", self.paint_culture, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "culture", self.paint_culture, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1798,7 +1876,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("Culture '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) { c.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("Culture name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -1841,7 +1922,7 @@ impl App {
                     if let Some((len, cur_name)) = map.rivers.iter()
                         .find(|r| r.id == id && !r.removed).map(|r| (r.length, r.name.clone())) {
                         ui.label(format!("River · {:.0} {}", len, map.distance_unit));
-                        let (gained, outcome) = rename_field(ui, map, "river", id, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "river", id, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1853,7 +1934,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("River '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id) { r.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("River name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -1877,7 +1961,7 @@ impl App {
                     if let Some((group, cur_name)) = map.routes.iter()
                         .find(|r| r.id == id && !r.removed).map(|r| (r.group.clone(), r.name.clone())) {
                         ui.label(format!("Route · {}", group));
-                        let (gained, outcome) = rename_field(ui, map, "route", id, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "route", id, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1889,7 +1973,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("Route '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(r) = map.routes.iter_mut().find(|r| r.id == id) { r.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("Route name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -1920,7 +2007,7 @@ impl App {
                     if let Some((cur_name, capital)) = map.burgs.iter()
                         .find(|b| b.id == id && !b.removed).map(|b| (b.name.clone(), b.capital)) {
                         ui.label(format!("Selected: {}{}", cur_name, if capital { " (capital)" } else { "" }));
-                        let (gained, outcome) = rename_field(ui, map, "town", id, &cur_name);
+                        let (gained, outcome) = rename_field(ui, map, "town", id, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
                             RenameOutcome::Accepted(name) => {
@@ -1932,7 +2019,10 @@ impl App {
                                 self.dirty = true;
                             }
                             RenameOutcome::Duplicate(name) => {
-                                self.status = format!("Town '{name}' already exists — rename refused");
+                                self.duplicate_cache = map.duplicate_names();
+                                if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id) { b.name = name.clone(); }
+                                self.rename_session = None;
+                                self.status = format!("Town name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged => {}
                         }
@@ -2001,7 +2091,9 @@ impl App {
             }
 
         });
-        egui::ScrollArea::vertical().id_salt("layers-scroll").max_height(layers_h).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("layers-scroll").max_height(layers_h)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
             section(ui, "LAYERS");
             let mut changed = false;
             ui.columns(2, |cols| {
@@ -2628,7 +2720,7 @@ impl App {
                     let size = if burg.capital { 18.0 } else { 15.0 };
                     let tsize = painter.layout_no_wrap(burg.name.clone(), garamond(size), Color32::WHITE).size();
                     let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
-                    for gap in [8.0f32, 22.0] {
+                    for gap in [8.0f32, 22.0, 40.0] {
                         let dirs = [
                             Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0),
                             Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0),
@@ -2763,12 +2855,12 @@ impl App {
             for pair in self.measure.windows(2) {
                 painter.line_segment(
                     [to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1)],
-                    Stroke::new(2.0, ACCENT),
+                    Stroke::new(2.0, Color32::WHITE),
                 );
             }
         }
         for &(x, y) in &self.measure {
-            painter.circle_filled(to_screen(x, y), 4.0, ACCENT);
+            painter.circle_filled(to_screen(x, y), 4.0, Color32::WHITE);
         }
 
         // Brush preview

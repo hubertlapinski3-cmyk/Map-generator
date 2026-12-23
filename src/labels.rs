@@ -153,7 +153,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         let w = text_width(&gf,&b.name,px,0.3) as f64;
         let h = px as f64 * 0.72;
         let mut cands: Vec<(f64,f64)> = Vec::new();
-        for gap in [9.0f64, 24.0] {
+        for gap in [9.0f64, 24.0, 46.0] {
             cands.extend([
                 (sx + w/2.0 + gap, sy), (sx - w/2.0 - gap, sy),
                 (sx, sy - h/2.0 - gap), (sx, sy + h/2.0 + gap),

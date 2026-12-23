@@ -2006,6 +2006,8 @@ impl MapData {
         settings["graph"]["width"] = Value::from(width as i64);
         settings["graph"]["height"] = Value::from(height as i64);
         settings["graph"]["points"] = Value::from(n);
+        settings["geography"]["coordinates"]["latT"] = Value::from(height / 100.0);
+        settings["geography"]["coordinates"]["lonT"] = Value::from(width / 100.0);
         settings["lore"]["name"] = Value::String(world_name.to_string());
         settings["lore"]["description"] = Value::String(
             "Blank world scaffolded in FantasyGenerator from a heightmap.".into());
@@ -2068,6 +2070,14 @@ impl MapData {
         at(&mut lines, 50, "[]".into());  // wars/events
         if pack_n == 0 {
             return Err(MapError::Format("heightmap land missed the grid — no pack cells".into()));
+        }
+        // Templated SVG records still declare ARE's 960x1440 canvas;
+        // rewrite them to the scaffold shape so Azgaar does not clip.
+        for line in lines.iter_mut() {
+            if line.contains("width=\"960\" height=\"1440\"") {
+                *line = line.replace("width=\"960\" height=\"1440\"",
+                    &format!("width=\"{}\" height=\"{}\"", width as i64, height as i64));
+            }
         }
         let world = MapData::parse(&lines.join("\r\n"))?;
         if world.land_cells() < 10 {

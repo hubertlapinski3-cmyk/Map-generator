@@ -47,15 +47,22 @@ Working now:
   towns/kingdoms/cultures/provinces/rivers/routes/notes, global undo
 - Heightmap import: any PNG quantized to the 15 doodle bands
   (4 ocean + 11 land) with preview + band histogram; apply onto the
-  current map with the coastline locked, or export the 15-grey PNG
-  for Azgaar's Image Converter (new-map scaffold). CLI:
-  `--heightmap in.png out.png`, `--apply-heightmap in.map in.png out.map`
-- Welcome card on launch (sample ARE stats, Start painting / Open /
-  Heightmap), RapidGems-dark floating cards throughout
+  current map with the coastline locked, export the 15-grey PNG for
+  Azgaar's Image Converter, or create a blank world scaffold in-app
+  (shape: match image / portrait / landscape / square; unsaved
+  scaffolds get a recovery autosave). CLI: `--heightmap in.png
+  out.png`, `--apply-heightmap in.map in.png out.map`,
+  `--new-from-heightmap in.png out.map [name] [aspect]`
+- Docked dark shell (token spacing/type, one gold primary action,
+  segmented view modes, grouped tool rail, flat kingdom list that
+  fits/scrolls with a scrollable list), welcome modal with scrim
 - Files: native open/save dialogs, drag-drop `.map`, recent files,
-  60s recovery autosave, dirty-close guard, save-in-place (Ctrl+S)
+  60s recovery autosave (including unsaved scaffolds), dirty-close
+  guard, save-in-place (Ctrl+S); duplicate kingdom/town/province/
+  culture names in a loaded file are flagged, and inspector renames
+  refuse to create new duplicates
 - Atlas PNG export with Cinzel kingdom/title + EB Garamond town labels
-  (both OFL), 8-anchor declutter that keeps labels on-panel, title,
+  (both OFL), multi-anchor declutter that keeps labels on-panel, title,
   scale bar in map units, compass; shared-edge borders/coastlines
 - Azgaar compat: unknown/newer-version warning; save strips stale
   label pins, extends diplomacy, tombstones removed kingdoms,
