@@ -9,6 +9,8 @@ use image::{Rgb, RgbImage};
 use std::path::Path;
 
 pub const WATER: [[u8; 3]; 3] = [[0xB9, 0xE1, 0xFF], [0xDC, 0xF0, 0xFF], [0xF5, 0xFA, 0xFA]];
+/// Tempered ocean for the dark editor canvas (atlas keeps WATER).
+pub const OCEAN: [u8; 3] = [0x93, 0xB8, 0xD4];
 pub const LAND: [[u8; 3]; 6] = [
     [0xAA, 0xC3, 0x78],
     [0xE6, 0xCD, 0x9B],

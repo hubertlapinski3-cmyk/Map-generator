@@ -12,13 +12,15 @@ const SAMPLE_ARE: &[u8] = include_bytes!("../assets/ARE.map");
 const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
 const GARAMOND: &[u8] = include_bytes!("../assets/fonts/EBGaramond-SemiBold.ttf");
 
-// RapidGems-dark language (dribbble.com/RapidGems): near-black ground,
-// charcoal floating cards, large radius, pill navigation, soft
-// gold->sage accent gradient, calm generous spacing.
+// Design tokens (Hubert UI critique): spacing 4/8/12/16/24/32,
+// type 12/13/15/18, weights 400-600, ONE primary accent (gold,
+// Save / modal CTA only), surfaces over borders, docked flush
+// panels, semantic shapes — no pills/floating cards.
 const CHROME: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
-const PANEL: Color32 = Color32::from_rgb(0x17, 0x19, 0x1E);
-const CARD2: Color32 = Color32::from_rgb(0x20, 0x23, 0x2A);
-const BORDER: Color32 = Color32::from_rgb(0x2B, 0x2F, 0x38);
+const PANEL: Color32 = Color32::from_rgb(0x14, 0x16, 0x1A);
+const CARD2: Color32 = Color32::from_rgb(0x1E, 0x21, 0x27);
+const ACTIVE_BG: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x36);
+const BORDER: Color32 = Color32::from_rgb(0x26, 0x2A, 0x31);
 const ACCENT: Color32 = Color32::from_rgb(0xD9, 0xB4, 0x5C);
 const ACCENT2: Color32 = Color32::from_rgb(0x9D, 0xB3, 0x80);
 const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
@@ -98,6 +100,7 @@ pub struct App {
     stroke_snapshot_taken: bool,
     pending_stroke_snapshot: Option<Snapshot>,
     pending_scaffold: bool,
+    erase_province_mode: bool,
     dirty: bool,
     last_paint_pos: Option<(f64, f64)>,
     search: String,
@@ -183,6 +186,7 @@ impl App {
             stroke_snapshot_taken: false,
             pending_stroke_snapshot: None,
             pending_scaffold: false,
+            erase_province_mode: false,
             dirty: false,
             last_paint_pos: None,
             search: String::new(),
@@ -231,6 +235,10 @@ impl App {
         self.selected_river = None;
         self.selected_route = None;
         self.terrain_cache = None;
+        self.pending_stroke_snapshot = None;
+        self.stroke_snapshot_taken = false;
+        self.last_paint_pos = None;
+        self.erase_province_mode = false;
         self.saved_at = None;
         self.measure.clear();
         if let Some(map) = &self.map {
@@ -531,21 +539,27 @@ fn theme(ctx: &egui::Context) {
     style.visuals.override_text_color = Some(TEXT);
     for w in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered,
               &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
-        w.corner_radius = CornerRadius::same(16);
+        w.corner_radius = CornerRadius::same(6);
         w.bg_stroke = Stroke::new(1.0, BORDER);
     }
     style.visuals.widgets.inactive.bg_fill = CARD2;
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, MUTED);
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
     style.visuals.widgets.hovered.bg_fill = BORDER;
-    style.visuals.widgets.active.bg_fill = ACCENT;
+    style.visuals.widgets.active.bg_fill = ACTIVE_BG;
     style.visuals.extreme_bg_color = CHROME;
     style.visuals.faint_bg_color = CARD2;
-    style.visuals.window_corner_radius = CornerRadius::same(22);
-    style.visuals.menu_corner_radius = CornerRadius::same(18);
-    style.visuals.selection.bg_fill = ACCENT;
-    style.visuals.selection.stroke.color = Color32::BLACK;
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(14.0, 7.0);
-    style.spacing.interact_size.y = 32.0;
+    style.visuals.window_corner_radius = CornerRadius::same(8);
+    style.visuals.menu_corner_radius = CornerRadius::same(6);
+    style.visuals.selection.bg_fill = ACTIVE_BG;
+    style.visuals.selection.stroke.color = ACCENT;
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size.y = 28.0;
+    for (id, size) in [(egui::TextStyle::Small, 12.0), (egui::TextStyle::Body, 13.0),
+                       (egui::TextStyle::Button, 13.0), (egui::TextStyle::Heading, 18.0)] {
+        style.text_styles.insert(id, egui::FontId::proportional(size));
+    }
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
@@ -561,47 +575,37 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Floating charcoal card: large radius, soft border, generous padding.
+/// Docked flat surface: no radius, no shadow, hairline only.
 fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(egui::Margin::same(14))
-        .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0,
-            color: Color32::from_black_alpha(90) })
+    egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(12))
 }
 fn panel_frame() -> egui::Frame {
-    egui::Frame::new().fill(CHROME).inner_margin(egui::Margin::same(10))
+    egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::ZERO)
 }
-/// Gold->sage gradient strip (RapidGems soft-gradient accent).
 fn gradient_strip(ui: &mut egui::Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 3.0), Sense::hover());
-    let mut mesh = egui::Mesh::default();
-    for (x, c) in [(rect.min.x, ACCENT), (rect.max.x, ACCENT2)] {
-        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x, rect.min.y), uv: egui::epaint::WHITE_UV, color: c });
-        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x, rect.max.y), uv: egui::epaint::WHITE_UV, color: c });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-    ui.painter().add(egui::Shape::mesh(mesh));
+    // Subtraction: a single hairline, not a gradient.
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, BORDER);
 }
+/// Neutral action button. `active` = muted tint + accent text,
+/// never gold fill (gold is reserved for the primary action).
 fn pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let text = if active {
-        egui::RichText::new(label).color(Color32::BLACK).strong()
-    } else {
-        egui::RichText::new(label).color(TEXT)
-    };
-    let btn = egui::Button::new(text)
-        .corner_radius(CornerRadius::same(18))
-        .fill(if active { ACCENT } else { CARD2 })
-        .stroke(Stroke::new(1.0, BORDER));
+    let btn = egui::Button::new(egui::RichText::new(label).size(13.0)
+            .color(if active { ACCENT } else { TEXT }))
+        .corner_radius(CornerRadius::same(6))
+        .fill(if active { ACTIVE_BG } else { CARD2 })
+        .stroke(Stroke::NONE);
     ui.add(btn)
 }
-
+/// THE primary action (Save / modal CTA): the only gold fill.
+fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(label).size(13.0).strong().color(Color32::BLACK))
+        .corner_radius(CornerRadius::same(6)).fill(ACCENT).stroke(Stroke::NONE))
+}
 fn section(ui: &mut egui::Ui, label: &str) {
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(label).color(MUTED).small().strong());
-    ui.add_space(2.0);
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(label).color(MUTED).size(12.0).strong());
+    ui.add_space(4.0);
 }
 
 const SWATCHES: [[u8;3]; 12] = [
@@ -694,7 +698,7 @@ impl eframe::App for App {
         if keys.7 && !typing { self.fit_pending = true; }
         if keys.8 {
             // Esc cancels the topmost dialog first, then transient state.
-            if self.heightmap.is_some() {
+            if self.heightmap.is_some() && !self.pending_scaffold {
                 self.heightmap = None;
                 self.heightmap_texture = None;
                 self.status = "Heightmap import cancelled".into();
@@ -770,7 +774,7 @@ impl eframe::App for App {
 
         if self.show_chrome {
             // ---- Top bar ----
-            egui::Panel::top("top").exact_size(78.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
+            egui::Panel::top("top").exact_size(48.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.menu_button("Menu", |ui| {
                         if ui.button("Open .map…  (Ctrl+O)").clicked() { self.open_dialog(); ui.close(); }
@@ -792,15 +796,19 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "FantasyGenerator".into());
-                    let shown = if name.chars().count() > 18 {
-                        format!("{}…", name.chars().take(17).collect::<String>())
-                    } else { name };
-                    ui.label(egui::RichText::new(shown).strong().size(16.0));
+                    // Editable map title (saved into the .map lore name
+                    // via settings rewrite on save is pending; edits
+                    // mark dirty and show in window title/atlas).
+                    if let Some(map) = &mut self.map {
+                        let resp = ui.add(egui::TextEdit::singleline(&mut map.name)
+                            .desired_width(96.0).font(egui::FontId::proportional(15.0)));
+                        if resp.changed() { self.dirty = true; }
+                    }
                     if self.dirty {
-                        ui.label(egui::RichText::new("● unsaved").color(ACCENT).small());
+                        ui.label(egui::RichText::new("●").color(MUTED).size(12.0))
+                            .on_hover_text("Unsaved changes");
                     } else if let Some(t) = &self.saved_at {
-                        ui.label(egui::RichText::new(format!("saved {t}")).color(OK).small());
+                        ui.label(egui::RichText::new(format!("saved {t}")).color(MUTED).size(12.0));
                     }
                     ui.separator();
                     // Narrow window: presets collapse to a menu so Save
@@ -822,93 +830,124 @@ impl eframe::App for App {
                             }
                         });
                     }
-                    for (preset, label) in [
-                        (Preset::Political, "Political"),
-                        (Preset::Physical, "Physical"),
-                        (Preset::Height, "Height"),
-                        (Preset::Culture, "Culture"),
-                        (Preset::Land, "Land"),
-                    ] {
-                        if !narrow && pill(ui, label, self.preset == preset).clicked() {
-                            self.apply_preset(preset);
-                        }
+                    if !narrow {
+                        // Compact segmented switch, one surface.
+                        egui::Frame::new().fill(CARD2).corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(2)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (preset, label) in [
+                                    (Preset::Political, "Political"),
+                                    (Preset::Physical, "Physical"),
+                                    (Preset::Height, "Height"),
+                                    (Preset::Culture, "Culture"),
+                                    (Preset::Land, "Land"),
+                                ] {
+                                    let active = self.preset == preset;
+                                    let btn = egui::Button::new(egui::RichText::new(label).size(12.0)
+                                            .color(if active { TEXT } else { MUTED }))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .fill(if active { ACTIVE_BG } else { Color32::TRANSPARENT })
+                                        .stroke(Stroke::NONE);
+                                    if ui.add(btn).clicked() { self.apply_preset(preset); }
+                                }
+                                if self.preset == Preset::Custom {
+                                    ui.label(egui::RichText::new("Custom").size(12.0).color(TEXT));
+                                }
+                            });
+                        });
                     }
-                    if !narrow && self.preset == Preset::Custom {
-                        let _ = pill(ui, "Custom", true);
-                    }
-                    ui.separator();
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search town / kingdom  (Ctrl+K)")
-                            .desired_width(if narrow { 120.0 } else { 190.0 }),
+                            .hint_text("Search map (Ctrl+K)")
+                            .desired_width(if narrow { 156.0 } else { 190.0 }),
                     );
                     if self.search_focus {
                         search_resp.request_focus();
                         self.search_focus = false;
                     }
-                    if ui.button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
-                    if ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
-                    if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
-                    if pill(ui, "Export", false).clicked() { self.export_png(); }
-                    if pill(ui, "Save", true).clicked() { self.save(); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
+                        if primary(ui, "Save").clicked() { self.save(); }
+                        if pill(ui, "Export", false).clicked() { self.export_png(); }
+                        ui.separator();
+                        if ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
+                        if ui.button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
+                    });
                 });
             }); });
 
             // ---- Status bar ----
-            egui::Panel::bottom("status").exact_size(46.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
+            egui::Panel::bottom("status").exact_size(32.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(&self.status).color(MUTED).small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.0}% · {:.1} ms", self.zoom * 100.0, self.frame_ms)).color(MUTED).small());
+                        ui.label(egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(MUTED).small());
                         ui.separator();
                         ui.label(egui::RichText::new(&self.pointer_info).color(MUTED).small());
                     });
                 });
             }); });
 
-            // ---- Left tool rail ----
-            egui::Panel::left("rail").exact_size(112.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| { ui.vertical_centered(|ui| {
-                    for (tool, icon, label, hint) in [
-                        (Tool::Select, "", "Select", "Select / inspect (V) — drag pans"),
-                        (Tool::Kingdom, "", "Kingdom", "Paint kingdom (B)"),
-                        (Tool::Culture, "", "Culture", "Paint culture (C)"),
-                        (Tool::Height, "", "Height", "Raise / lower terrain (H)"),
-                        (Tool::Towns, "", "Towns", "Add / move towns (T)"),
-                        (Tool::Fill, "", "Fill", "Flood-fill kingdom (F)"),
-                        (Tool::Eyedropper, "", "Pick", "Eyedropper (I)"),
-                        (Tool::Measure, "", "Measure", "Measure distance (M)"),
-                        (Tool::Label, "", "Label", "Labels: click town/kingdom to rename (L)"),
-                        (Tool::River, "", "River", "Rivers: click to select, rename/delete in inspector (R)"),
-                        (Tool::Route, "", "Route", "Routes: click to select, rename/delete in inspector (U)"),
-                        (Tool::Province, "", "Province", "Paint province inside its kingdom (P)"),
-                        (Tool::Biome, "", "Biome", "Paint biome on land (E)"),
-                    ] {
-                        let active = self.tool == tool;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(if icon.is_empty() { label.to_string() } else { format!("{icon}\n{label}") })
-                                .size(11.0)
-                                .color(if active { Color32::BLACK } else { TEXT }),
-                        )
-                        .corner_radius(CornerRadius::same(18))
-                        .fill(if active { ACCENT } else { CARD2 })
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .min_size(Vec2::new(78.0, 38.0));
-                        if ui.add(btn).on_hover_text(hint).clicked() {
-                            self.tool = tool;
+            // ---- Left tool rail: grouped, two-column, square ----
+            egui::Panel::left("rail").exact_size(204.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let groups: [(&str, &[(Tool, &str, &str, &str)]); 3] = [
+                        ("SELECTION", &[
+                            (Tool::Select, "Select", "V", "Select / inspect — drag pans"),
+                            (Tool::Eyedropper, "Pick", "I", "Pick kingdom/culture/province/biome"),
+                            (Tool::Measure, "Measure", "M", "Measure distance"),
+                            (Tool::Label, "Rename", "L", "Click town/kingdom to rename"),
+                        ]),
+                        ("TERRAIN & REGIONS", &[
+                            (Tool::Height, "Sculpt\nHeight", "H", "Raise / lower terrain"),
+                            (Tool::Kingdom, "Paint\nKingdom", "B", "Paint kingdom territory"),
+                            (Tool::Province, "Paint\nProvince", "P", "Paint province inside its kingdom"),
+                            (Tool::Culture, "Paint\nCulture", "C", "Paint culture"),
+                            (Tool::Biome, "Paint\nBiome", "E", "Paint biome on land"),
+                            (Tool::Fill, "Fill\nKingdom", "F", "Flood-fill kingdom"),
+                        ]),
+                        ("FEATURES", &[
+                            (Tool::Towns, "Place\nTowns", "T", "Add / move towns"),
+                            (Tool::River, "Edit\nRivers", "R", "Click river to select"),
+                            (Tool::Route, "Edit\nRoutes", "U", "Click route to select"),
+                        ]),
+                    ];
+                    for (gi, (group, tools)) in groups.iter().enumerate() {
+                        if gi > 0 { ui.separator(); }
+                        ui.label(egui::RichText::new(*group).color(MUTED).size(12.0).strong());
+                        ui.add_space(4.0);
+                        for pair in tools.chunks(2) {
+                            ui.horizontal(|ui| {
+                                for (tool, label, key, hint) in pair {
+                                    let active = self.tool == *tool;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{label}
+{key}")).size(12.0)
+                                            .color(if active { TEXT } else { MUTED }))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .fill(if active { ACTIVE_BG } else { CARD2 })
+                                        .stroke(if active { Stroke::new(2.0, ACCENT) } else { Stroke::NONE })
+                                        .min_size(Vec2::new(84.0, 44.0));
+                                    if ui.add(btn).on_hover_text(*hint).clicked() {
+                                        self.tool = *tool;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                     }
-                }); });
+                });
             }); });
 
             // ---- Right inspector ----
-            egui::Panel::right("inspector").default_size(330.0).size_range(260.0..=400.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| { self.inspector(ui); }); });
+            egui::Panel::right("inspector").default_size(300.0).size_range(260.0..=380.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| { self.inspector(ui); }); });
         }
 
         // ---- Canvas ----
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CHROME).inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 10 }))
+            .frame(egui::Frame::new().fill(CHROME).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
                 canvas_rect = ui.available_rect_before_wrap();
                 self.canvas(ui);
@@ -1033,39 +1072,30 @@ impl eframe::App for App {
             });
         }
         if self.show_welcome && self.map.is_some() {
-            let (name, kingdoms, towns, rivers) = self.map.as_ref()
-                .map(|m| (m.name.clone(), m.active_states().count(), m.active_burgs().count(), m.active_rivers().count()))
-                .unwrap_or_default();
+            let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_default();
             let is_sample = self.path.is_none();
-            let screen_w = ctx.content_rect().width();
-            let welcome_w = (screen_w - 176.0).clamp(240.0, 330.0);
-            let welcome_x = if screen_w < 900.0 { 16.0 } else { 128.0 };
-            egui::Window::new("Welcome to FantasyGenerator")
-                .collapsible(false).resizable(false)
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(welcome_x, -62.0))
+            // Centered modal + scrim, sans, no duplicate metrics.
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("welcome-scrim"))
+                .fixed_pos(screen.min).order(egui::Order::Middle)
                 .show(&ctx, |ui| {
-                    ui.set_width(welcome_w);
-                    gradient_strip(ui, ui.available_width());
+                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                });
+            egui::Window::new("Welcome")
+                .collapsible(false).resizable(false).title_bar(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.set_width((screen.width() - 64.0).clamp(260.0, 360.0));
                     ui.label(egui::RichText::new(format!("{name} is loaded")).strong().size(18.0));
+                    ui.add_space(8.0);
                     ui.label(egui::RichText::new(if is_sample {
                         "Your sample world, ready to edit. Paint a border, rename a capital, then Save — the file stays Azgaar-compatible."
                     } else {
                         "Paint borders, provinces and biomes, add notes, then Save — the file stays Azgaar-compatible."
-                    }).color(MUTED));
+                    }).color(MUTED).size(13.0));
+                    ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (label, value) in [("Kingdoms", kingdoms), ("Towns", towns), ("Rivers", rivers)] {
-                            egui::Frame::new().fill(CARD2).corner_radius(CornerRadius::same(16))
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(value.to_string()).strong().size(17.0).color(ACCENT));
-                                        ui.label(egui::RichText::new(label).color(MUTED).small());
-                                    });
-                                });
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if pill(ui, "Start painting", true).clicked() {
+                        if primary(ui, "Start painting").clicked() {
                             self.tool = Tool::Kingdom;
                             self.show_welcome = false; dismiss_welcome();
                         }
@@ -1079,7 +1109,9 @@ impl eframe::App for App {
                         }
                         if ui.button("Dismiss").clicked() { self.show_welcome = false; dismiss_welcome(); }
                     });
-                    ui.label(egui::RichText::new("Tip: ? shows shortcuts · Tab hides chrome · Ctrl+K searches everything, notes included.").color(MUTED).small());
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("? shortcuts · Tab hides chrome · Ctrl+K searches everything, notes included.")
+                        .color(MUTED).size(12.0));
                 });
         }
         if self.heightmap.is_some() {
@@ -1137,6 +1169,11 @@ impl eframe::App for App {
             if scaffold {
                 if self.dirty { self.pending_scaffold = true; }
                 else { self.create_scaffold(); }
+            }
+            // Confirmation replaces the import dialog (no stacking);
+            // heightmap stays stored for create_scaffold.
+            if self.pending_scaffold && self.heightmap.is_some() && !scaffold {
+                // keep stored, dialog hidden below via pending check
             }
             if export15 {
                 if let Some(hm) = &self.heightmap {
@@ -1320,25 +1357,11 @@ impl App {
             }
 
             if let Some(map) = &mut self.map {
-                // Stat chips (RapidGems dashboard cards, dark).
-                ui.horizontal_wrapped(|ui| {
-                    for (label, value) in [
-                        ("Kingdoms", map.active_states().count()),
-                        ("Towns", map.active_burgs().count()),
-                        ("Rivers", map.active_rivers().count()),
-                        ("Routes", map.active_routes().count()),
-                    ] {
-                        egui::Frame::new().fill(CARD2).corner_radius(CornerRadius::same(16))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(egui::RichText::new(value.to_string()).strong().size(18.0).color(ACCENT));
-                                    ui.label(egui::RichText::new(label).color(MUTED).small());
-                                });
-                            });
-                    }
-                });
-                gradient_strip(ui, ui.available_width());
+                ui.label(egui::RichText::new(format!(
+                    "{} kingdoms · {} towns · {} rivers · {} routes",
+                    map.active_states().count(), map.active_burgs().count(),
+                    map.active_rivers().count(), map.active_routes().count()))
+                    .color(MUTED).size(12.0));
                 // Kingdoms
                 section(ui, &format!("KINGDOMS — {}", map.name.to_uppercase()));
                 let stats = map.state_stats();
@@ -1346,24 +1369,26 @@ impl App {
                 states.sort_by(|a, b| a.name.cmp(&b.name));
                 for s in &states {
                     let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 3.0, c32(s.color));
-                        let row = egui::Button::new(egui::RichText::new(
-                                format!("{} — {cells} cells · {towns} towns", s.name))
-                                .color(if self.paint_state == s.id { Color32::BLACK } else { TEXT }))
-                            .corner_radius(CornerRadius::same(16))
-                            .fill(if self.paint_state == s.id { ACCENT } else { CARD2 })
-                            .stroke(Stroke::NONE);
-                        if ui.add(row).clicked()
-                        {
-                            self.paint_state = s.id;
-                            self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
-                            if self.tool == Tool::Select {
-                                self.tool = Tool::Kingdom;
-                            }
-                        }
-                    });
+                    let selected = self.paint_state == s.id;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 32.0), Sense::click());
+                    if selected || resp.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, if selected { ACTIVE_BG } else { CARD2 });
+                    }
+                    if selected {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, ACCENT);
+                    }
+                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 9.0), Vec2::splat(14.0));
+                    ui.painter().rect_filled(sw, 3.0, c32(s.color));
+                    ui.painter().text(rect.min + Vec2::new(32.0, 16.0), egui::Align2::LEFT_CENTER,
+                        format!("{} — {cells} cells · {towns} towns", s.name),
+                        egui::FontId::proportional(13.0), TEXT);
+                    if resp.clicked() {
+                        self.paint_state = s.id;
+                        self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
+                        if self.tool == Tool::Select { self.tool = Tool::Kingdom; }
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.new_kingdom_name).hint_text("New kingdom name").desired_width(150.0));
@@ -1472,7 +1497,8 @@ impl App {
                     for c in &map.cells { if c.province != 0 { *m.entry(c.province).or_default() += 1; } }
                     m
                 };
-                if ui.selectable_label(self.paint_province == 0, "⌫ Erase province").clicked() {
+                if ui.selectable_label(self.erase_province_mode, "⌫ Erase province").clicked() {
+                    self.erase_province_mode = true;
                     self.paint_province = 0;
                     self.tool = Tool::Province;
                     self.layers.provinces = true; self.preset = Preset::Custom;
@@ -1484,6 +1510,7 @@ impl App {
                         let cells = prov_counts.get(&pr.id).copied().unwrap_or(0);
                         if ui.selectable_label(self.paint_province == pr.id,
                             format!("{} — {cells} cells", pr.name)).clicked() {
+                            self.erase_province_mode = false;
                             self.paint_province = pr.id;
                             self.province_hex_text = format!("#{:02x}{:02x}{:02x}", pr.color[0], pr.color[1], pr.color[2]);
                             self.tool = Tool::Province;
@@ -1562,10 +1589,10 @@ impl App {
                 let biomes: Vec<_> = map.biomes.iter().filter(|b| b.id != 0).cloned().collect();
                 ui.horizontal_wrapped(|ui| {
                     let erase_active = self.paint_biome == 0;
-                    let erase_btn = egui::Button::new(egui::RichText::new("⌫ Erase (reset)").size(11.0)
-                            .color(if erase_active { Color32::BLACK } else { TEXT }))
-                        .corner_radius(CornerRadius::same(14))
-                        .fill(if erase_active { ACCENT } else { CARD2 });
+                    let erase_btn = egui::Button::new(egui::RichText::new(format!("⌫ Erase → {}", map.biomes.iter().find(|b| b.id == map.default_land_biome()).map(|b| b.name.clone()).unwrap_or_default())).size(11.0)
+                            .color(if erase_active { ACCENT } else { TEXT }))
+                        .corner_radius(CornerRadius::same(6))
+                        .fill(if erase_active { ACTIVE_BG } else { CARD2 });
                     if ui.add(erase_btn).clicked() {
                         self.paint_biome = 0;
                         self.tool = Tool::Biome;
@@ -1574,9 +1601,9 @@ impl App {
                     for b in &biomes {
                         let active = self.paint_biome == b.id;
                         let btn = egui::Button::new(egui::RichText::new(&b.name).size(11.0)
-                                .color(if active { Color32::BLACK } else { TEXT }))
-                            .corner_radius(CornerRadius::same(14))
-                            .fill(if active { ACCENT } else { CARD2 })
+                                .color(if active { ACCENT } else { TEXT }))
+                            .corner_radius(CornerRadius::same(6))
+                            .fill(if active { ACTIVE_BG } else { CARD2 })
                             .stroke(Stroke::new(1.0, c32(b.color)));
                         if ui.add(btn).clicked() {
                             self.paint_biome = b.id;
@@ -1831,7 +1858,7 @@ impl App {
         let (response, mut painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
         self.last_canvas = rect;
-        painter.rect_filled(rect, 22.0, c32(WATER[0]));
+        painter.rect_filled(rect, 0.0, c32(crate::render::OCEAN));
         painter.set_clip_rect(rect);
 
         if self.fit_pending {
@@ -1863,7 +1890,7 @@ impl App {
         if response.dragged() && panning {
             self.offset += response.drag_delta();
         }
-        if response.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
+        if response.drag_stopped() || ui.input(|i| i.pointer.primary_released()) {
             self.stroke_snapshot_taken = false;
             self.pending_stroke_snapshot = None; // no-op stroke: no undo entry
             self.last_paint_pos = None;
@@ -1920,7 +1947,7 @@ impl App {
                             changed += match self.tool {
                                 Tool::Kingdom => map.paint(px, py, self.brush as f64, self.paint_state),
                                 Tool::Culture => map.paint_culture(px, py, self.brush as f64, self.paint_culture),
-                                Tool::Province => map.paint_province(px, py, self.brush as f64, self.paint_province),
+                                Tool::Province => if self.paint_province == 0 && !self.erase_province_mode { 0 } else { map.paint_province(px, py, self.brush as f64, self.paint_province) },
                                 Tool::Biome => map.paint_biome(px, py, self.brush as f64, self.paint_biome),
                                 _ => map.paint_height(px, py, self.brush as f64, self.height_delta as f64 * ui.input(|i| i.stable_dt) as f64 / steps as f64),
                             };
@@ -2202,7 +2229,7 @@ impl App {
                         let lake = map.feature_types.get(cell.feature as usize)
                             .map(|t| t == "lake").unwrap_or(false);
                         let coastal = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-                        let col = if lake || coastal { crate::render::sea_color(cell.height, lake) } else { WATER[0] };
+                        let col = if lake || coastal { crate::render::sea_color(cell.height, lake) } else { crate::render::OCEAN };
                         push_tri(&mut mesh, &cell.polygon, c32(col));
                     }
                 }
@@ -2321,13 +2348,23 @@ impl App {
         if self.layers.labels {
             for s in map.active_states() {
                 if let Some((x, y)) = map.state_centroid(s.id) {
-                    let pos = to_screen(x, y);
+                    let mut pos = to_screen(x, y);
+                    // Offset kingdom label away from its capital so
+                    // Aa/A, Ea/E pairs never stack.
+                    if let Some(cap) = map.burgs.iter().find(|b| b.id == s.capital_burg && !b.removed) {
+                        let cpos = to_screen(cap.x, cap.y);
+                        let d = pos - cpos;
+                        if d.length() < 44.0 {
+                            let dir = if d.length() > 1.0 { d.normalized() } else { Vec2::new(0.0, -1.0) };
+                            pos = cpos + dir * 44.0;
+                        }
+                    }
                     let size = (26.0 * zoom).clamp(13.0, 34.0);
                     for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
                         painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(246, 241, 226));
                     }
                     painter.text(pos, egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(38, 32, 26));
-                    placed.push(egui::Rect::from_center_size(pos, Vec2::new(size * 2.2, size)));
+                    placed.push(egui::Rect::from_center_size(pos, Vec2::new(size * 0.62 * s.name.len() as f32 + 8.0, size)));
                 }
             }
         }
@@ -2501,12 +2538,12 @@ impl App {
         }
 
         // Compass + scale + zoom pill
-        let compass = Pos2::new(rect.max.x - 44.0, rect.min.y + 52.0);
-        painter.circle_stroke(compass, 27.0, Stroke::new(1.0, Color32::from_gray(80)));
-        painter.line_segment([compass + Vec2::new(0.0, 20.0), compass + Vec2::new(0.0, -19.0)], Stroke::new(1.6, Color32::from_gray(45)));
-        painter.line_segment([compass + Vec2::new(-7.0, -7.0), compass + Vec2::new(0.0, -21.0)], Stroke::new(1.6, Color32::from_gray(45)));
-        painter.line_segment([compass + Vec2::new(7.0, -7.0), compass + Vec2::new(0.0, -21.0)], Stroke::new(1.6, Color32::from_gray(45)));
-        painter.text(compass + Vec2::new(0.0, -36.0), egui::Align2::CENTER_CENTER, "N", cinzel(16.0), Color32::from_gray(45));
+        let compass = Pos2::new(rect.max.x - 28.0, rect.min.y + 36.0);
+        painter.circle_stroke(compass, 16.0, Stroke::new(1.0, Color32::from_gray(80)));
+        painter.line_segment([compass + Vec2::new(0.0, 12.0), compass + Vec2::new(0.0, -11.0)], Stroke::new(1.2, Color32::from_gray(45)));
+        painter.line_segment([compass + Vec2::new(-4.0, -4.0), compass + Vec2::new(0.0, -13.0)], Stroke::new(1.2, Color32::from_gray(45)));
+        painter.line_segment([compass + Vec2::new(4.0, -4.0), compass + Vec2::new(0.0, -13.0)], Stroke::new(1.2, Color32::from_gray(45)));
+        painter.text(compass + Vec2::new(0.0, -24.0), egui::Align2::CENTER_CENTER, "N", cinzel(12.0), Color32::from_gray(45));
         let km_raw = 140.0 * map.distance_scale;
         let km = [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0]
             .into_iter()
@@ -2531,26 +2568,6 @@ impl App {
             cinzel(13.0),
             Color32::from_gray(45),
         );
-        // Rounded-corner masks so the atlas sits in a floating card.
-        for (corner, sx, sy) in [(rect.min, 1.0f32, 1.0f32),
-            (Pos2::new(rect.max.x, rect.min.y), -1.0, 1.0),
-            (Pos2::new(rect.min.x, rect.max.y), 1.0, -1.0),
-            (rect.max, -1.0, -1.0)] {
-            let c = Pos2::new(corner.x + sx * 22.0, corner.y + sy * 22.0);
-            let mut pts = vec![corner, Pos2::new(c.x, corner.y)];
-            for i in 1..8 {
-                let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
-                pts.push(Pos2::new(c.x - sx * 22.0 * a.sin(), c.y - sy * 22.0 * a.cos()));
-            }
-            pts.push(Pos2::new(corner.x, c.y));
-            let mut mesh = egui::Mesh::default();
-            for (j, pt) in pts.iter().enumerate() {
-                mesh.vertices.push(egui::epaint::Vertex { pos: *pt, uv: egui::epaint::WHITE_UV, color: CHROME });
-                if j >= 2 { mesh.indices.extend_from_slice(&[0, j as u32 - 1, j as u32]); }
-            }
-            painter.add(egui::Shape::mesh(mesh));
-        }
-        painter.rect_stroke(rect, 22.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
         self.frame_ms = self.frame_ms * 0.9 + canvas_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
     }
 }

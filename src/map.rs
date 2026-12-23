@@ -685,6 +685,15 @@ impl MapData {
             return Err(MapError::Format(format!("save aborted: {e}")));
         }
         let mut lines = self.lines.clone();
+        // Editable title persists as lore.name in settings record.
+        if lines.len() > 1 {
+            if let Ok(mut settings) = serde_json::from_str::<Value>(&lines[1]) {
+                if settings.pointer("/lore/name").and_then(|v| v.as_str()) != Some(self.name.as_str()) {
+                    settings["lore"]["name"] = Value::String(self.name.clone());
+                    lines[1] = settings.to_string();
+                }
+            }
+        }
         // Pack burg array: cell -> burg id (0 = none).
         let burg_line = self.state_line - 8;
         let mut burg_arr = vec![0u32; self.cells.len()];
@@ -1774,8 +1783,10 @@ impl HeightmapImage {
 /// ARE 960x1440 portrait (heightmap stretched to fit).
 impl MapData {
     pub fn from_heightmap(img: &HeightmapImage, name: &str) -> Result<MapData> {
-        if img.land_fraction() <= 0.0 {
-            return Err(MapError::Format("heightmap has no land bands — nothing to build".into()));
+        if !(0.01..=0.95).contains(&img.land_fraction()) {
+            return Err(MapError::Format(format!(
+                "heightmap land fraction {:.1}% — need 1-95% land for a scaffold",
+                img.land_fraction() * 100.0)));
         }
         let template = include_str!("../assets/ARE.map");
         let mut lines: Vec<String> = template.lines().map(|l| l.to_string()).collect();
@@ -1828,7 +1839,7 @@ impl MapData {
             for &v in &neigh[u] {
                 if dist[v] == usize::MAX {
                     dist[v] = dist[u] + 1;
-                    if heights[v] < SEA_LEVEL { types[v] = -(dist[v] as i64); }
+                    if heights[v] < SEA_LEVEL { types[v] = if dist[v] <= 9 { -(dist[v] as i64) } else { 0 }; }
                     queue.push_back(v);
                 }
             }
@@ -1854,12 +1865,12 @@ impl MapData {
                     }
                 }
             }
-            let (ftype, subtype) = if land { ("landmass", "continent") }
+            let (ftype, subtype) = if land { ("island", "continent") }
                 else if touches_border { ("ocean", "ocean") } else { ("lake", "freshwater") };
             features.push(serde_json::json!({
                 "i": id, "type": ftype, "land": land, "border": touches_border,
                 "cells": cells, "firstCell": 0, "vertices": [], "area": 0,
-                "shoreline": [], "height": if land { 30 } else { 0 },
+                "shoreline": [], "height": 0,
                 "tags": [], "subtype": subtype,
                 "name": format!("{} {}", if land { "Landmass" } else if ftype == "lake" { "Lake" } else { "Ocean" }, id)
             }));
@@ -1903,6 +1914,7 @@ impl MapData {
             if let Some(o) = f.as_object_mut() {
                 let pc = o.remove("packCells").and_then(|v| v.as_u64()).unwrap_or(0);
                 o.insert("cells".into(), Value::from(pc));
+                o.insert("area".into(), Value::from((pc as f64 * spacing * spacing) as u64));
             }
         }
         let csv = |vals: &[String]| vals.join(",");
@@ -1971,7 +1983,18 @@ impl MapData {
         at(&mut lines, 37, "[]".into());  // deals
         at(&mut lines, 40, "[]".into());  // rulers
         at(&mut lines, 43, "[]".into());  // relief icons
-        MapData::parse(&lines.join("\r\n"))
+        at(&mut lines, 46, "[]".into());  // journeys
+        at(&mut lines, 48, zeros(pack_n));
+        at(&mut lines, 49, zeros(pack_n));
+        at(&mut lines, 50, "[]".into());  // wars/events
+        if pack_n == 0 {
+            return Err(MapError::Format("heightmap land missed the grid — no pack cells".into()));
+        }
+        let world = MapData::parse(&lines.join("\r\n"))?;
+        if world.land_cells() < 10 {
+            return Err(MapError::Format("heightmap produced under 10 land cells".into()));
+        }
+        Ok(world)
     }
 }
 

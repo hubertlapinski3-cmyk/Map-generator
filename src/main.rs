@@ -162,6 +162,11 @@ fn main() -> ExitCode {
                 // Create + paint a province inside the capital's kingdom.
                 let pid = m.create_province("FG-Pass5 Province".into(), [0x7a, 0xb5, 0xd6], state);
                 if pid == 0 { return Err("province creation refused (duplicate?)".into()); }
+                // Doomed province first so its deletion cannot steal
+                // cells from the surviving province count.
+                let doomed = m.create_province("FG-Pass5 Doomed".into(), [0xd6, 0x7a, 0x9b], state);
+                let doomed_cells = if doomed > 0 { m.paint_province(cx - 70.0, cy - 40.0, 40.0, doomed) } else { 0 };
+                let deleted = doomed > 0 && m.delete_province(doomed);
                 let prov_cells = m.paint_province(cx, cy, 55.0, pid);
                 // Kingdom + town notes.
                 if let Some(s) = m.states.iter_mut().find(|s| s.id == state) {
@@ -174,10 +179,9 @@ fn main() -> ExitCode {
                 let desert = m.biomes.iter().find(|b| b.name.to_lowercase().contains("hot desert"))
                     .map(|b| b.id).unwrap_or_else(|| m.default_land_biome());
                 let biome_cells = m.paint_biome(cx + 70.0, cy + 40.0, 45.0, desert);
-                // Create, paint, then delete a second province.
-                let doomed = m.create_province("FG-Pass5 Doomed".into(), [0xd6, 0x7a, 0x9b], state);
-                let doomed_cells = if doomed > 0 { m.paint_province(cx - 70.0, cy - 40.0, 40.0, doomed) } else { 0 };
-                let deleted = doomed > 0 && m.delete_province(doomed);
+                if prov_cells == 0 || biome_cells == 0 || doomed_cells == 0 || !deleted {
+                    return Err(format!("test edit ineffective: province {prov_cells}, biome {biome_cells}, doomed {doomed_cells}, deleted {deleted}"));
+                }
                 m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
                 Ok(format!("province FG-Pass5 Province painted {prov_cells} cells in kingdom {}, notes on kingdom+{}, biome painted {biome_cells} cells, doomed province {doomed_cells} cells deleted={deleted}, saved {out}",
                     m.states.iter().find(|s| s.id == state).map(|s| s.name.clone()).unwrap_or_default(), capital.name))
@@ -188,6 +192,7 @@ fn main() -> ExitCode {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the source doodle"); return ExitCode::FAILURE; }
             let name = args.get(3).map(|s| s.as_str()).unwrap_or("New World");
             let run = || -> Result<String, String> {
                 let hm = map::HeightmapImage::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
