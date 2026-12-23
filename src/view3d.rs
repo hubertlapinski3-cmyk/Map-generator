@@ -195,7 +195,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
             let ci = sampler.at(mx, my);
             let cell = &map.cells[ci];
             let land = cell.is_land();
-            let z = if land { z_km(cell.height) } else { z_km(cell.height).min(0.0) };
+            let z = if land { z_km(cell.height) } else { z_km(cell.height).clamp(-3.0, 0.0) };
             let mut l = layers;
             match view.colour {
                 ColourMode::Terrain => { l.kingdoms = false; l.biomes = false; l.cultures = false; l.provinces = false; }
@@ -277,7 +277,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     let surface = |mx: f64, my: f64| -> ((f64, f64), f64) {
         let ci = sampler.at(mx, my);
         let cell = &map.cells[ci];
-        let z = z_km(cell.height).max(0.0) + 2.0;
+        let z = z_km(cell.height).max(0.0) + if view.mode == Mode3d::TrueScale { 0.05 } else { 1.0 };
         let p = match view.mode {
             Mode3d::Globe => globe_point(map, mx, my, z),
             _ => [(mx - map.width / 2.0) * km_per_px,
@@ -323,10 +323,15 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
         Mode3d::TrueScale => format!(
             "{} at true scale · {:.0}×{:.0} km · highest ground {:.0} m = {:.2} km — relief is honestly almost flat",
             map.name, width_km, height_km, max_m, max_m / 1000.0),
-        Mode3d::Globe => format!(
-            "{} on Earth · lat {:.1}°..{:.1}°, lon {:.1}°..{:.1}° · patch {:.0}×{:.0} km on a 12,742 km planet · relief ×{:.0}, curvature true",
+        Mode3d::Globe => {
+            let lat_c = ((map.world.lat_n + map.world.lat_s) / 2.0).to_radians();
+            let patch_w = (map.world.lon_e - map.world.lon_w).to_radians() * 6371.0 * lat_c.cos();
+            let patch_h = (map.world.lat_n - map.world.lat_s).to_radians() * 6371.0;
+            format!(
+            "{} on Earth · lat {:.1}°..{:.1}°, lon {:.1}°..{:.1}° · patch {:.0}×{:.0} km by lat/lon on a 12,742 km planet · relief ×{:.0}, curvature true",
             map.name, map.world.lat_s, map.world.lat_n, map.world.lon_w, map.world.lon_e,
-            width_km, height_km, exagg),
+            patch_w, patch_h, exagg)
+        }
         Mode3d::CrossSection => unreachable!(),
     };
     Scene { tris, lines, dots, readout, north }
@@ -411,7 +416,7 @@ fn cross_section(map: &MapData, layers: Layers, view: &View3d,
         }
     }
     let readout = format!(
-        "Cross-section through {} at lat {:.1}° (west→east, {:.0} km) · relief ×{:.0}, crust to {:.0} km below sea level (strata schematic)",
+        "Cross-section through {} at lat {:.1} deg (west to east, {:.0} km) · relief x{:.0}, vertical scale exaggerated, crust to {:.0} km below sea level (strata schematic)",
         map.name, lat, width_km, exagg, depth_km);
     Scene { tris, lines, dots, readout,
         north: ((w - 60.0, 60.0), (w - 60.0, 30.0)) }
@@ -434,6 +439,9 @@ pub fn render_scene_png(map: &MapData, layers: Layers, view: &View3d,
         let r = if dot.capital { 4.0 } else { 2.2 };
         disc(&mut img, dot.pos, r + 1.2, [250, 247, 238]);
         disc(&mut img, dot.pos, r, [25, 22, 18]);
+        if let Some(label) = &dot.label {
+            crate::labels::draw_dot_label(&mut img, label, dot.pos);
+        }
     }
     crate::labels::draw_caption(&mut img, &format!("{} — {}", map.name, view.mode.label()),
         &scene.readout);

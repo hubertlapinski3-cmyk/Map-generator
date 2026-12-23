@@ -85,7 +85,7 @@ fn main() -> ExitCode {
             match map::MapData::load(&PathBuf::from(path))
                 .map_err(|e| e.to_string())
                 .and_then(|m| {
-                    render::render_png(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l }, 0.75, &PathBuf::from(out))
+                    render::render_png(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l.palette = m.palette; l.relief_density = m.relief_density; l.relief_size = m.relief_size; l }, 0.75, &PathBuf::from(out))
                         .map_err(|e| e.to_string())
                 }) {
                 Ok(()) => {
@@ -105,7 +105,7 @@ fn main() -> ExitCode {
                     let t = std::time::Instant::now();
                     let n = 20;
                     for _ in 0..n {
-                        let img = render::render_image(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l }, 0.75, true);
+                        let img = render::render_image(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l.palette = m.palette; l.relief_density = m.relief_density; l.relief_size = m.relief_size; l }, 0.75, true);
                         std::hint::black_box(img.width());
                     }
                     println!("atlas render: {:.1} ms/frame avg over {n} ({} cells)",

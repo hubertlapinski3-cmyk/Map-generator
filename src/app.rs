@@ -445,9 +445,10 @@ impl App {
     }
 
     fn save_to(&mut self, path: PathBuf) {
-        if let Some(map) = &self.map {
+        if let Some(map) = &mut self.map {
             match map.save(&path) {
                 Ok(()) => {
+                    map.mark_saved();
                     self.dirty = false;
                     self.path = Some(path.clone());
                     let secs = SystemTime::now()
@@ -3144,10 +3145,18 @@ impl App {
             for (i, pal) in PALETTES.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let active = self.layers.palette == i;
-                    if ui.selectable_label(active, pal.name).clicked() && !active {
-                        self.push_undo();
-                        if let Some(map) = &mut self.map {
-                            if map.set_palette(i) { self.dirty = true; }
+                    let needs_write = self.map.as_ref()
+                        .map(|m| !m.palette_is_saved()).unwrap_or(false);
+                    if ui.selectable_label(active, pal.name).clicked()
+                        && (!active || needs_write) {
+                        let changed = self.map.as_mut()
+                            .map(|m| {
+                                let snap = m.snapshot();
+                                if m.set_palette(i) { Some(snap) } else { None }
+                            }).unwrap_or(None);
+                        if let Some(snap) = changed {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.dirty = true;
                         }
                         self.layers.palette = i;
                         self.terrain_cache = None;
@@ -3319,7 +3328,10 @@ impl App {
         let (response, mut painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
         self.last_canvas = rect;
-        painter.rect_filled(rect, 0.0, c32(crate::render::OCEAN));
+        painter.rect_filled(rect, 0.0, c32(crate::render::blend(
+            crate::render::palette(self.layers.palette).water_shallow_deep
+                .last().copied().unwrap_or(crate::render::OCEAN),
+            [24, 34, 46], 0.45)));
         painter.set_clip_rect(rect);
 
         if self.fit_pending {
@@ -3701,6 +3713,7 @@ impl App {
              self.layers.biomes, self.layers.provinces, self.layers.hillshade)
                 .hash(&mut hasher);
             self.layers.kingdom_alpha.to_bits().hash(&mut hasher);
+            self.layers.palette.hash(&mut hasher);
             for c in &map.cells {
                 (c.state, c.culture, c.biome, c.province).hash(&mut hasher);
                 c.height.to_bits().hash(&mut hasher);
@@ -3728,7 +3741,13 @@ impl App {
                 };
                 if self.layers.terrain {
                     // Soft shallow halo: translucent fans around coastal cells.
-                    for (r, col) in [(1.45f32, GUI_HALO[0]), (1.1, GUI_HALO[1])] {
+                    let pal = crate::render::palette(self.layers.palette);
+                    let halo = [crate::render::blend(pal.water_shallow_deep
+                                    .get(1).copied().unwrap_or(pal.water_shallow_deep[0]),
+                                    [24, 34, 46], 0.35),
+                                crate::render::blend(pal.water_shallow_deep[0],
+                                    [24, 34, 46], 0.30)];
+                    for (r, col) in [(1.45f32, halo[0]), (1.1, halo[1])] {
                         for cell in &map.cells {
                             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                                 let rad = map.spacing as f32 * r;
@@ -3748,7 +3767,16 @@ impl App {
                         let lake = map.feature_types.get(cell.feature as usize)
                             .map(|t| t == "lake").unwrap_or(false);
                         let coastal = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-                        let col = if lake || coastal { crate::render::gui_sea_color(cell.height, lake) } else { crate::render::OCEAN };
+                        let pal = crate::render::palette(self.layers.palette);
+                        let deep = pal.water_shallow_deep.last().copied()
+                            .unwrap_or(crate::render::OCEAN);
+                        let col = if lake || coastal {
+                            crate::render::blend(
+                                crate::render::terrain_color_palette(pal, cell.height),
+                                [24, 34, 46], 0.30)
+                        } else {
+                            crate::render::blend(deep, [24, 34, 46], 0.45)
+                        };
                         push_tri(&mut mesh, &cell.polygon, c32(col));
                     }
                 }

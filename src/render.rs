@@ -61,8 +61,8 @@ pub fn palette(idx: usize) -> &'static Palette {
 }
 fn ramp(stops_low_high: &[[u8; 3]], t: f64) -> [u8; 3] {
     if stops_low_high.len() == 1 { return stops_low_high[0]; }
-    let t = t.clamp(0.0, 0.999) * (stops_low_high.len() - 1) as f64;
-    let i = t.floor() as usize;
+    let t = t.clamp(0.0, 1.0) * (stops_low_high.len() - 1) as f64;
+    let i = (t.floor() as usize).min(stops_low_high.len() - 2);
     blend(stops_low_high[i], stops_low_high[(i + 1).min(stops_low_high.len() - 1)], t - i as f64)
 }
 /// Palette terrain colour, interpolated. Land t over height 20..75,
@@ -73,8 +73,12 @@ pub fn terrain_color_palette(pal: &Palette, height: f64) -> [u8; 3] {
         ramp(pal.water_shallow_deep, t)
     } else {
         let t = ((height - SEA_LEVEL) / 55.0).clamp(0.0, 1.0);
-        let rev: Vec<[u8; 3]> = pal.land_high_low.iter().rev().copied().collect();
-        ramp(&rev, t)
+        // land stops stored high->low; ramp without allocating.
+        let n = pal.land_high_low.len();
+        if n == 1 { return pal.land_high_low[0]; }
+        let pos = t * (n - 1) as f64;
+        let i = (pos.floor() as usize).min(n - 2);
+        blend(pal.land_high_low[n - 1 - i], pal.land_high_low[n - 2 - i], pos - i as f64)
     }
 }
 pub fn palette_scheme_land(pal: &Palette) -> String {

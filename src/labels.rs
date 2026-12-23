@@ -351,3 +351,10 @@ pub fn draw_caption(img: &mut RgbImage, title: &str, readout: &str) {
         }
     }
 }
+
+pub fn draw_dot_label(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
+    if let Some(f) = garamond() {
+        draw_text_halo(img, &f, text, pos.0, pos.1 - 12.0, 15.0, 0.0,
+            [240, 236, 224], Some([16, 20, 26]));
+    }
+}
