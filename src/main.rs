@@ -18,6 +18,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator [file.map]                 open the app (optionally with a map)");
     eprintln!("  fantasy-generator --check <file.map>         parse and print a summary");
     eprintln!("  fantasy-generator --render <file.map> <out.png>  render a PNG headlessly");
+    eprintln!("  fantasy-generator --bench <file.map>         time atlas render");
+    eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
 }
 
 fn main() -> ExitCode {
@@ -58,6 +60,58 @@ fn main() -> ExitCode {
                     eprintln!("error: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        Some("--bench") => {
+            let Some(path) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            match map::MapData::load(&PathBuf::from(path)) {
+                Ok(m) => {
+                    let t = std::time::Instant::now();
+                    let n = 20;
+                    for _ in 0..n {
+                        let img = render::render_image(&m, render::Layers::default(), 0.75, true);
+                        std::hint::black_box(img.width());
+                    }
+                    println!("atlas render: {:.1} ms/frame avg over {n} ({} cells)",
+                        t.elapsed().as_secs_f64() * 1000.0 / n as f64, m.cells.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--make-test-edit") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                // Paint a visible border change: disc on the A/B frontier
+                // (first land cell of the first kingdom touching another).
+                let mut painted = 0;
+                'outer: for i in 0..m.cells.len() {
+                    let (st, x, y) = (m.cells[i].state, m.cells[i].x, m.cells[i].y);
+                    if st == 0 || !m.cells[i].is_land() { continue; }
+                    for &nb in &m.cells[i].neighbors.clone() {
+                        let other = m.cells[nb].state;
+                        if other != 0 && other != st {
+                            painted = m.paint(x, y, 26.0, other);
+                            break 'outer;
+                        }
+                    }
+                }
+                // Rename a capital + a river so reload shows text changes.
+                if let Some(b) = m.burgs.iter_mut().find(|b| b.capital && !b.removed) {
+                    b.name = format!("{}-Edited", b.name);
+                }
+                if let Some(r) = m.rivers.iter_mut().find(|r| !r.removed) {
+                    r.name = format!("{}-Edited", r.name);
+                }
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("painted {painted} cells, renamed capital+river, saved {out}"))
+            };
+            match run() {
+                Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
         }
         Some("--help" | "-h") => {

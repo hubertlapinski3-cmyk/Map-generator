@@ -6,8 +6,13 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 use image::{Rgb, RgbImage};
 
 const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
+// EB Garamond SemiBold (SIL OFL 1.1, assets/fonts/EBGaramond-OFL.txt):
+// mixed-case serif for town labels — Cinzel is all-caps (Aa -> AA).
+const GARAMOND: &[u8] = include_bytes!("../assets/fonts/EBGaramond-SemiBold.ttf");
 const INK: [u8;3] = [43,38,30];
 const HALO: [u8;3] = [246,241,226];
+
+fn garamond() -> Option<FontRef<'static>> { FontRef::try_from_slice(GARAMOND).ok() }
 
 fn font() -> Option<FontRef<'static>> {
     // Bundled Cinzel is a variable font defaulting to Regular (400);
@@ -95,8 +100,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     crate::render::line_w(img,(bx,by+6.0),(bx+bw,by+6.0),INK,0.8);
     crate::render::line_w(img,(bx,by),(bx,by+6.0),INK,0.8);
     crate::render::line_w(img,(bx+bw,by),(bx+bw,by+6.0),INK,0.8);
-    draw_text(img,&f,&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
-    draw_text(img,&f,&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
     if !layers.labels { return; }
     let mut placed: Vec<Placed> = Vec::new();
@@ -111,23 +116,41 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             placed.push(Placed{x:sx,y:sy,w:w+10.0,h:px as f64+8.0});
         }
     }
-    // Capitals then towns, declutter
+    // Capitals then towns: 8 candidate anchors, scored by collision
+    // and by staying inside the sea panel (Ja used to clip off-map).
+    let gf = garamond().unwrap_or_else(|| f.clone());
+    let panel = (margin, top, margin + map.width * scale, top + map.height * scale);
     let mut burgs: Vec<_> = map.active_burgs().collect();
     burgs.sort_by(|a,b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
     for b in burgs {
         if !b.capital && scale < 0.85 { continue; }
         let (sx,sy) = pt(b.x,b.y);
-        let px = if b.capital { (23.0*scale.max(0.55)) as f32 } else { (16.0*scale.max(0.55)) as f32 };
-        let w = text_width(&f,&b.name,px,0.5) as f64;
-        let mut lx = sx + w/2.0 + 9.0;
-        let ly = sy;
-        if collides(&placed,lx,ly,w,px as f64) {
-            // Try left of the dot before giving up / overdrawing.
-            let left = sx - w/2.0 - 9.0;
-            if !collides(&placed,left,ly,w,px as f64) { lx = left; }
-            else if !b.capital { continue; }
+        // Garamond has a small x-height: size up vs Cinzel.
+        let px = if b.capital { (30.0*scale.max(0.55)) as f32 } else { (22.0*scale.max(0.55)) as f32 };
+        let w = text_width(&gf,&b.name,px,0.3) as f64;
+        let h = px as f64 * 0.72;
+        let gap = 9.0;
+        let cands = [
+            (sx + w/2.0 + gap, sy), (sx - w/2.0 - gap, sy),
+            (sx, sy - h/2.0 - gap), (sx, sy + h/2.0 + gap),
+            (sx + w/2.0 + gap*0.7, sy - h/2.0 - gap*0.7),
+            (sx - w/2.0 - gap*0.7, sy - h/2.0 - gap*0.7),
+            (sx + w/2.0 + gap*0.7, sy + h/2.0 + gap*0.7),
+            (sx - w/2.0 - gap*0.7, sy + h/2.0 + gap*0.7),
+        ];
+        let mut best: Option<(f64,f64,f64)> = None; // score, x, y
+        for (i,(lx,ly)) in cands.iter().enumerate() {
+            let mut score = i as f64; // prefer right, then left, then N/S
+            if collides(&placed,*lx,*ly,w+4.0,h+2.0) { score += 100.0; }
+            // Out-of-panel penalty grows with overflow (clipped labels).
+            let over = (panel.0 - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - panel.2).max(0.0)
+                     + (panel.1 - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - panel.3).max(0.0);
+            score += over * 2.0;
+            if best.map(|(bs,_,_)| score < bs).unwrap_or(true) { best = Some((score,*lx,*ly)); }
         }
-        draw_text(img,&f,&b.name,lx,ly,px,0.5,INK,true);
-        placed.push(Placed{x:lx,y:ly,w,h:px as f64});
+        let (score,lx,ly) = best.unwrap();
+        if !b.capital && score >= 100.0 { continue; }
+        draw_text(img,&gf,&b.name,lx,ly,px,0.3,INK,true);
+        placed.push(Placed{x:lx,y:ly,w:w+4.0,h:h+2.0});
     }
 }

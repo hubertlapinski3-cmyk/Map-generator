@@ -75,6 +75,7 @@ pub struct River {
     pub name: String,
     pub cells: Vec<usize>,
     pub length: f64,
+    pub removed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +84,7 @@ pub struct Route {
     pub group: String,
     pub name: String,
     pub points: Vec<(f64, f64)>,
+    pub removed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -156,6 +158,10 @@ pub struct MapData {
     raw_states: Vec<Value>,
     raw_burgs: Vec<Value>,
     raw_cultures: Vec<Value>,
+    raw_rivers: Vec<Value>,
+    raw_routes: Vec<Value>,
+    rivers_line: usize,
+    routes_line: usize,
     culture_line: usize,
     grid_heights: Vec<f64>,
     grid_h_line: usize,
@@ -342,6 +348,8 @@ impl MapData {
         let raw_burgs = json_array(at(9)?)?;
         let states = parse_states(at(8)?)?;
         let burgs = parse_burgs(at(9)?)?;
+        let raw_rivers = json_array(at(26).unwrap_or("[]"))?;
+        let raw_routes = json_array(at(31).unwrap_or("[]"))?;
         let rivers = parse_rivers(at(26).unwrap_or("[]"))?;
         let routes = parse_routes(at(31).unwrap_or("[]"))?;
 
@@ -454,6 +462,10 @@ impl MapData {
             raw_states,
             raw_burgs,
             raw_cultures,
+            raw_rivers,
+            raw_routes,
+            rivers_line: grid_line + 26,
+            routes_line: grid_line + 31,
             culture_line: grid_line + 13,
             grid_heights: grid_h,
             grid_h_line: grid_line + 1,
@@ -762,6 +774,34 @@ impl MapData {
         }
         lines[self.culture_line - 6] = serde_json::to_string(&Value::Array(raw_cultures))?;
 
+        // Rivers/routes: rename + tombstone only, other fields preserved.
+        let mut raw_rivers = self.raw_rivers.clone();
+        for entry in raw_rivers.iter_mut() {
+            if let Some(id) = entry["i"].as_u64() {
+                if let Some(r) = self.rivers.iter().find(|r| r.id as u64 == id) {
+                    entry["name"] = Value::String(r.name.clone());
+                    if r.removed { entry["removed"] = Value::Bool(true); }
+                    else if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                }
+            }
+        }
+        if self.rivers_line < lines.len() {
+            lines[self.rivers_line] = serde_json::to_string(&Value::Array(raw_rivers))?;
+        }
+        let mut raw_routes = self.raw_routes.clone();
+        for entry in raw_routes.iter_mut() {
+            if let Some(id) = entry["i"].as_u64() {
+                if let Some(r) = self.routes.iter().find(|r| r.id as u64 == id) {
+                    entry["name"] = Value::String(r.name.clone());
+                    if r.removed { entry["removed"] = Value::Bool(true); }
+                    else if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                }
+            }
+        }
+        if self.routes_line < lines.len() {
+            lines[self.routes_line] = serde_json::to_string(&Value::Array(raw_routes))?;
+        }
+
         let text = lines.join("\r\n") + "\r\n";
         // Self-check: never write a file we cannot reload.
         let check = MapData::parse(&text)?;
@@ -866,6 +906,30 @@ impl MapData {
         }
     }
 
+    pub fn set_culture_color_hex(&mut self, id: u32, hex: &str) -> bool {
+        let h = hex.trim().trim_start_matches('#');
+        if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) { return false; }
+        if let Some(c) = self.cultures.iter_mut().find(|c| c.id == id) {
+            c.color = parse_hex_color(hex); true
+        } else { false }
+    }
+    pub fn delete_river(&mut self, id: u32) -> bool {
+        if let Some(r) = self.rivers.iter_mut().find(|r| r.id == id && !r.removed) {
+            r.removed = true; true
+        } else { false }
+    }
+    pub fn delete_route(&mut self, id: u32) -> bool {
+        if let Some(r) = self.routes.iter_mut().find(|r| r.id == id && !r.removed) {
+            r.removed = true; true
+        } else { false }
+    }
+    pub fn active_rivers(&self) -> impl Iterator<Item = &River> {
+        self.rivers.iter().filter(|r| !r.removed)
+    }
+    pub fn active_routes(&self) -> impl Iterator<Item = &Route> {
+        self.routes.iter().filter(|r| !r.removed)
+    }
+
     /// Raise/lower terrain within radius; writes through to grid heights on save.
     pub fn paint_height(&mut self, x: f64, y: f64, radius: f64, delta: f64) -> usize {
         let mut changed = 0;
@@ -899,6 +963,8 @@ impl MapData {
             states: self.states.clone(),
             burgs: self.burgs.clone(),
             cultures: self.cultures.clone(),
+            rivers: self.rivers.clone(),
+            routes: self.routes.clone(),
             cells_culture: self.cells.iter().map(|c| c.culture).collect(),
         }
     }
@@ -913,6 +979,8 @@ impl MapData {
         self.states = snap.states.clone();
         self.burgs = snap.burgs.clone();
         self.cultures = snap.cultures.clone();
+        self.rivers = snap.rivers.clone();
+        self.routes = snap.routes.clone();
     }
 
 
@@ -1104,8 +1172,8 @@ impl MapData {
             self.capitals().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(" ")
         ));
         out.push_str(&format!("Cultures: {}\n", self.cultures.iter().filter(|c| c.id != 0).count()));
-        out.push_str(&format!("Rivers: {}\n", self.rivers.len()));
-        out.push_str(&format!("Routes: {}\n", self.routes.len()));
+        out.push_str(&format!("Rivers: {}\n", self.active_rivers().count()));
+        out.push_str(&format!("Routes: {}\n", self.active_routes().count()));
         out
     }
 }
@@ -1118,6 +1186,8 @@ pub struct Snapshot {
     states: Vec<State>,
     burgs: Vec<Burg>,
     cultures: Vec<Culture>,
+    rivers: Vec<River>,
+    routes: Vec<Route>,
     cells_culture: Vec<u32>,
 }
 
@@ -1208,6 +1278,7 @@ fn parse_rivers(line: &str) -> Result<Vec<River>> {
                 .map(|a| a.iter().filter_map(|c| c.as_u64().map(|c| c as usize)).collect())
                 .unwrap_or_default(),
             length: r["length"].as_f64().unwrap_or(0.0),
+            removed: r["removed"].as_bool().unwrap_or(false),
         })
         .collect())
 }
@@ -1228,6 +1299,7 @@ fn parse_routes(line: &str) -> Result<Vec<Route>> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            removed: r["removed"].as_bool().unwrap_or(false),
         })
         .collect())
 }
@@ -1356,6 +1428,31 @@ mod tests {
         let orig = std::fs::read_to_string(&path).unwrap();
         let saved = std::fs::read_to_string(&out).unwrap();
         assert_eq!(orig.lines().count(), saved.lines().count());
+    }
+
+    #[test]
+    fn river_route_culture_edits_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let river_id = map.active_rivers().next().unwrap().id;
+        let route_id = map.active_routes().next().unwrap().id;
+        let culture_id = map.active_cultures().next().unwrap().id;
+        map.rivers.iter_mut().find(|r| r.id == river_id).unwrap().name = "Testwater".into();
+        assert!(map.delete_route(route_id));
+        assert!(map.set_culture_color_hex(culture_id, "#0a1b2c"));
+        assert!(!map.set_culture_color_hex(culture_id, "nope"));
+        // Undo snapshot restores route.
+        let snap = map.snapshot();
+        assert!(map.delete_river(river_id));
+        map.restore(&snap);
+        assert!(map.active_rivers().any(|r| r.id == river_id));
+        let out = std::env::temp_dir().join("fantasy-generator-river-route.map");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.rivers.iter().find(|r| r.id == river_id).unwrap().name, "Testwater");
+        assert!(re.routes.iter().find(|r| r.id == route_id).unwrap().removed);
+        assert_eq!(re.active_routes().count(), 47);
+        assert_eq!(re.cultures.iter().find(|c| c.id == culture_id).unwrap().color, [0x0a, 0x1b, 0x2c]);
     }
 
     #[test]

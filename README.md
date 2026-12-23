@@ -24,19 +24,23 @@ Working now:
   coastal pairs, Delaunay/Voronoi neighbours) — verified against ARE:
   4,513 pack cells, 2,762 land, every kingdom one component
 - Headless CLI: `--check` summary, `--render` PNG
-- Terrain in the Islamabad palette with exact hex values
+- Terrain in the Islamabad palette (exact hex stops, interpolated +
+  neighbour-smoothed + NW hillshade; optional contours in Height preset)
   (water `#B9E1FF #DCF0FF #F5FAFA`, land `#AAC378 #E6CD9B #C89B69
   #C3733C #AA4B00 #A0321E`)
 - egui shell per docs/DESIGN.md §5: left tool rail (Select/Kingdom/
-  Culture/Height/Towns/Fill/Pick/Measure), right inspector, layer
+  Culture/Height/Towns/Fill/Pick/Measure/Label/River/Route), right
+  inspector (tool cards scroll, Layers fixed), layer
   presets (Political/Physical/Height/Culture/Land), search, status bar,
   keyboard shortcuts + help, Tab hides chrome, fit-on-open
-- Editing: kingdom paint/fill/create/delete, culture paint, height
+- Editing: kingdom paint/fill/create/delete, culture paint + hex/swatch
+  colours, river/route select+rename+delete, label tool, height
   brush (coastline locked), towns add/move/delete, population edit,
   capital reassignment, exact-hex kingdom/culture colours, global undo
 - Files: native open/save dialogs, drag-drop `.map`, recent files,
   60s recovery autosave, dirty-close guard, save-in-place (Ctrl+S)
-- Atlas PNG export with Cinzel labels (OFL), halo + declutter, title,
+- Atlas PNG export with Cinzel kingdom/title + EB Garamond town labels
+  (both OFL), 8-anchor declutter that keeps labels on-panel, title,
   scale bar in map units, compass; shared-edge borders/coastlines
 - Azgaar compat: unknown/newer-version warning; save strips stale
   label pins, extends diplomacy, tombstones removed kingdoms,
@@ -48,6 +52,7 @@ Working now:
 cargo run -- path/to/map.map   # or no arg: bundled ARE sample          # open the app with a map
 cargo run -- --check path/to/map.map  # parse + summary
 cargo run -- --render path/to/map.map out.png
+cargo run -- --bench path/to/map.map
 cargo test
 # test against a real map without committing it:
 MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test

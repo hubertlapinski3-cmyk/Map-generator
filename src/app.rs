@@ -3,13 +3,14 @@
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
 use crate::map::{MapData, Snapshot};
-use crate::render::{blend, shared_edge, terrain_color, Layers, WATER};
+use crate::render::{cell_color, shared_edge, Layers, WATER};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE_ARE: &[u8] = include_bytes!("../assets/ARE.map");
 const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
+const GARAMOND: &[u8] = include_bytes!("../assets/fonts/EBGaramond-SemiBold.ttf");
 
 const CHROME: Color32 = Color32::from_rgb(0x14, 0x16, 0x1A);
 const PANEL: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x24);
@@ -31,6 +32,9 @@ enum Tool {
     Fill,
     Eyedropper,
     Measure,
+    Label,
+    River,
+    Route,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +62,11 @@ pub struct App {
     brush: f32,
     height_delta: f32,
     hex_text: String,
+    culture_hex_text: String,
+    selected_river: Option<u32>,
+    selected_route: Option<u32>,
+    terrain_cache: Option<(u64, egui::Mesh)>,
+    frame_ms: f32,
     selected_burg: Option<u32>,
     new_town_name: String,
     new_kingdom_name: String,
@@ -120,6 +129,11 @@ impl App {
             brush: 28.0,
             height_delta: 4.0,
             hex_text: String::new(),
+            culture_hex_text: String::new(),
+            selected_river: None,
+            selected_route: None,
+            terrain_cache: None,
+            frame_ms: 0.0,
             selected_burg: None,
             new_town_name: String::new(),
             new_kingdom_name: String::new(),
@@ -219,8 +233,8 @@ impl App {
                         map.name,
                         map.active_states().count(),
                         map.active_burgs().count(),
-                        map.rivers.len(),
-                        map.routes.len()
+                        map.active_rivers().count(),
+                        map.active_routes().count()
                     )
                 };
                 self.map = Some(map);
@@ -347,6 +361,7 @@ impl App {
                 l.routes = false;
             }
             Preset::Height => {
+                l.contours = true;
                 l.kingdoms = false;
                 l.borders = false;
                 l.routes = false;
@@ -413,6 +428,8 @@ fn install_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(CINZEL).into(),
     );
     fonts.families.insert(egui::FontFamily::Name("cinzel".into()), vec!["cinzel".to_owned()]);
+    fonts.font_data.insert("garamond".to_owned(), egui::FontData::from_static(GARAMOND).into());
+    fonts.families.insert(egui::FontFamily::Name("garamond".into()), vec!["garamond".to_owned()]);
     ctx.set_fonts(fonts);
 }
 
@@ -433,6 +450,29 @@ fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(6.0);
     ui.label(egui::RichText::new(label).color(MUTED).small().strong());
     ui.separator();
+}
+
+const SWATCHES: [[u8;3]; 12] = [
+    [0xC2,0xA5,0xCF],[0x8F,0xC8,0x9B],[0xE0,0xB0,0x7A],[0x7A,0xB5,0xD6],
+    [0xD6,0x7A,0x9B],[0xE6,0xCD,0x9B],[0xAA,0xC3,0x78],[0xC3,0x73,0x3C],
+    [0x5B,0x8C,0x5A],[0x4A,0x6F,0xA5],[0xB0,0x3A,0x3A],[0x8A,0x7D,0x6B],
+];
+/// Clickable colour swatches; returns chosen colour.
+fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        for c in SWATCHES {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            ui.painter().rect_filled(rect, 4.0, c32(c));
+            if c == current {
+                ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+            }
+            if resp.on_hover_text(format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).clicked() {
+                picked = Some(c);
+            }
+        }
+    });
+    picked
 }
 
 impl eframe::App for App {
@@ -512,6 +552,9 @@ impl eframe::App for App {
                     (egui::Key::F, Tool::Fill),
                     (egui::Key::I, Tool::Eyedropper),
                     (egui::Key::M, Tool::Measure),
+                    (egui::Key::L, Tool::Label),
+                    (egui::Key::R, Tool::River),
+                    (egui::Key::U, Tool::Route),
                 ]
                 .into_iter()
                 .find(|(k, _)| i.key_pressed(*k))
@@ -614,7 +657,7 @@ impl eframe::App for App {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(&self.status).color(MUTED).small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(MUTED).small());
+                        ui.label(egui::RichText::new(format!("{:.0}% · {:.1} ms", self.zoom * 100.0, self.frame_ms)).color(MUTED).small());
                         ui.separator();
                         ui.label(egui::RichText::new(&self.pointer_info).color(MUTED).small());
                     });
@@ -633,6 +676,9 @@ impl eframe::App for App {
                         (Tool::Fill, "▣", "Fill", "Flood-fill kingdom (F)"),
                         (Tool::Eyedropper, "◎", "Pick", "Eyedropper (I)"),
                         (Tool::Measure, "↔", "Measure", "Measure distance (M)"),
+                        (Tool::Label, "Aa", "Label", "Labels: click town/kingdom to rename (L)"),
+                        (Tool::River, "≈", "River", "Rivers: click to select, rename/delete in inspector (R)"),
+                        (Tool::Route, "┄", "Route", "Routes: click to select, rename/delete in inspector (U)"),
                     ] {
                         let active = self.tool == tool;
                         let btn = egui::Button::new(
@@ -671,7 +717,7 @@ impl eframe::App for App {
         if self.show_help {
             egui::Window::new("Shortcuts").collapsible(false).resizable(false).show(&ctx, |ui| {
                 for (k, v) in [
-                    ("V B C H T F I M", "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure"),
+                    ("V B C H T F I M L R U", "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route"),
                     ("Space+drag / middle-drag", "Pan"),
                     ("Wheel", "Zoom to cursor"),
                     ("Ctrl+0", "Fit map"),
@@ -798,7 +844,11 @@ impl eframe::App for App {
 
 impl App {
     fn inspector(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Tool/selection cards scroll; Layers stays fixed at the bottom.
+        let layers_h = 300.0;
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - layers_h).max(160.0))
+            .show(ui, |ui| {
             // Search results
             if !self.search.trim().is_empty() {
                 section(ui, "SEARCH");
@@ -837,6 +887,9 @@ impl App {
                 Tool::Fill => "FILL KINGDOM",
                 Tool::Eyedropper => "EYEDROPPER",
                 Tool::Measure => "MEASURE",
+                Tool::Label => "LABEL",
+                Tool::River => "RIVER",
+                Tool::Route => "ROUTE",
             };
             section(ui, tool_name);
             if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height) {
@@ -946,6 +999,17 @@ impl App {
                     }
                 });
 
+                if let Some(cur) = map.states.iter().find(|s| s.id == self.paint_state).map(|s| s.color) {
+                    if let Some(c) = swatches(ui, cur) {
+                        let snap = map.snapshot();
+                        if map.set_state_color_hex(self.paint_state, &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.dirty = true;
+                            self.hex_text = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+                        }
+                    }
+                }
+
                 // Cultures
                 section(ui, "CULTURES");
                 let cultures: Vec<_> = map.active_cultures().cloned().collect();
@@ -955,6 +1019,7 @@ impl App {
                         ui.painter().rect_filled(rect, 3.0, c32(c.color));
                         if ui.selectable_label(self.paint_culture == c.id, &c.name).clicked() {
                             self.paint_culture = c.id;
+                            self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]);
                             self.tool = Tool::Culture;
                             self.layers.cultures = true;
                             self.layers.kingdoms = false;
@@ -974,6 +1039,89 @@ impl App {
                                 self.text_undo_armed = false;
                             }
                             self.dirty = true;
+                        }
+                    }
+                }
+
+                ui.label("Culture colour (hex, exact):");
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    if let Some(c) = map.cultures.iter().find(|c| c.id == self.paint_culture) {
+                        ui.painter().rect_filled(rect, 4.0, c32(c.color));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.culture_hex_text).desired_width(90.0));
+                    if ui.button("Apply").clicked() {
+                        let snap = map.snapshot();
+                        let ok = map.set_culture_color_hex(self.paint_culture, &self.culture_hex_text.clone());
+                        if ok { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
+                        self.dirty |= ok;
+                        self.status = if ok { format!("Culture colour {}", self.culture_hex_text) }
+                            else { "Invalid hex — use #rrggbb".into() };
+                    }
+                });
+                if let Some(cur) = map.cultures.iter().find(|c| c.id == self.paint_culture).map(|c| c.color) {
+                    if let Some(c) = swatches(ui, cur) {
+                        let snap = map.snapshot();
+                        if map.set_culture_color_hex(self.paint_culture, &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.dirty = true;
+                            self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+                        }
+                    }
+                }
+
+                // Rivers / routes (select on canvas with River/Route tool)
+                section(ui, "RIVERS & ROUTES");
+                ui.label(egui::RichText::new("River tool (R) / Route tool (U): click on the map to select.").color(MUTED).small());
+                if let Some(id) = self.selected_river {
+                    let snap = map.snapshot();
+                    let mut delete = false;
+                    if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id && !r.removed) {
+                        ui.label(format!("River · {:.0} km", r.length * map.distance_scale));
+                        let resp = ui.text_edit_singleline(&mut r.name);
+                        if resp.gained_focus() { self.text_undo_armed = true; }
+                        if resp.changed() {
+                            if self.text_undo_armed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                self.text_undo_armed = false;
+                            }
+                            self.dirty = true;
+                        }
+                        if ui.button("Delete river").clicked() { delete = true; }
+                    }
+                    if delete {
+                        let snap = map.snapshot();
+                        if map.delete_river(id) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.selected_river = None;
+                            self.dirty = true;
+                            self.status = "River deleted (undo available)".into();
+                        }
+                    }
+                }
+                if let Some(id) = self.selected_route {
+                    let snap = map.snapshot();
+                    let mut delete = false;
+                    if let Some(r) = map.routes.iter_mut().find(|r| r.id == id && !r.removed) {
+                        ui.label(format!("Route · {}", r.group));
+                        let resp = ui.text_edit_singleline(&mut r.name);
+                        if resp.gained_focus() { self.text_undo_armed = true; }
+                        if resp.changed() {
+                            if self.text_undo_armed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                self.text_undo_armed = false;
+                            }
+                            self.dirty = true;
+                        }
+                        if ui.button("Delete route").clicked() { delete = true; }
+                    }
+                    if delete {
+                        let snap = map.snapshot();
+                        if map.delete_route(id) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.selected_route = None;
+                            self.dirty = true;
+                            self.status = "Route deleted (undo available)".into();
                         }
                     }
                 }
@@ -1041,8 +1189,8 @@ impl App {
                     egui::RichText::new(format!(
                         "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
                         map.active_burgs().count(),
-                        map.rivers.len(),
-                        map.routes.len(),
+                        map.active_rivers().count(),
+                        map.active_routes().count(),
                         map.active_cultures().count(),
                         map.provinces.iter().filter(|p| p.id != 0 && !p.removed).count()
                     ))
@@ -1051,7 +1199,8 @@ impl App {
                 );
             }
 
-            // Layers
+        });
+        {
             section(ui, "LAYERS");
             let mut changed = false;
             changed |= ui.checkbox(&mut self.layers.terrain, "Terrain (Islamabad)").changed();
@@ -1073,7 +1222,9 @@ impl App {
             if changed {
                 self.preset = Preset::Custom;
             }
-        });
+            ui.checkbox(&mut self.layers.hillshade, "Hillshade");
+            ui.checkbox(&mut self.layers.contours, "Contours");
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
@@ -1263,6 +1414,69 @@ impl App {
                         }
                     }
                 }
+                Tool::Label => {
+                    if response.clicked() {
+                        let nearest = map.active_burgs()
+                            .map(|b| (b.id, (b.x - mx).powi(2) + (b.y - my).powi(2)))
+                            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                        match nearest {
+                            Some((id, d)) if d <= (20.0 / zoom as f64).powi(2) => {
+                                self.selected_burg = Some(id);
+                                self.status = "Town label selected — rename in Towns card".into();
+                            }
+                            _ => {
+                                if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
+                                    let state = map.cells[ci].state;
+                                    if state != 0 {
+                                        self.paint_state = state;
+                                        if let Some(st) = map.states.iter().find(|st| st.id == state) {
+                                            self.hex_text = format!("#{:02x}{:02x}{:02x}", st.color[0], st.color[1], st.color[2]);
+                                        }
+                                        self.status = "Kingdom label selected — rename in Kingdoms card".into();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Tool::River => {
+                    if response.clicked() {
+                        let mut best: Option<(u32, f64)> = None;
+                        for r in map.active_rivers() {
+                            for &c in &r.cells {
+                                if let Some(cell) = map.cells.get(c) {
+                                    let d = (cell.x - mx).powi(2) + (cell.y - my).powi(2);
+                                    if best.map(|(_, bd)| d < bd).unwrap_or(true) { best = Some((r.id, d)); }
+                                }
+                            }
+                        }
+                        if let Some((id, d)) = best {
+                            if d <= (18.0 / zoom as f64).powi(2) {
+                                self.selected_river = Some(id);
+                                self.layers.rivers = true;
+                                self.status = "River selected — rename/delete in inspector".into();
+                            } else { self.status = "No river near click".into(); }
+                        }
+                    }
+                }
+                Tool::Route => {
+                    if response.clicked() {
+                        let mut best: Option<(u32, f64)> = None;
+                        for r in map.active_routes() {
+                            for &(x, y) in &r.points {
+                                let d = (x - mx).powi(2) + (y - my).powi(2);
+                                if best.map(|(_, bd)| d < bd).unwrap_or(true) { best = Some((r.id, d)); }
+                            }
+                        }
+                        if let Some((id, d)) = best {
+                            if d <= (18.0 / zoom as f64).powi(2) {
+                                self.selected_route = Some(id);
+                                self.layers.routes = true;
+                                self.status = "Route selected — rename/delete in inspector".into();
+                            } else { self.status = "No route near click".into(); }
+                        }
+                    }
+                }
                 Tool::Select => {
                     if response.clicked() {
                         if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
@@ -1289,52 +1503,75 @@ impl App {
             }
         }
 
-        // Shallow halo around coasts, then land cells.
-        if self.layers.terrain {
-            for cell in &map.cells {
-                if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
-                    painter.circle_filled(to_screen(cell.x, cell.y), map.spacing as f32 * 1.55 * zoom, c32(WATER[1]));
-                }
+        // Terrain as a cached mesh in map coordinates: rebuilt only
+        // when cell data / layers / colours change (hash), transformed
+        // per frame. Was: tessellating every Voronoi polygon per frame.
+        let frame_start = Instant::now();
+        {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            (self.layers.terrain, self.layers.kingdoms, self.layers.cultures,
+             self.layers.biomes, self.layers.provinces, self.layers.hillshade)
+                .hash(&mut hasher);
+            self.layers.kingdom_alpha.to_bits().hash(&mut hasher);
+            for c in &map.cells {
+                (c.state, c.culture, c.biome, c.province).hash(&mut hasher);
+                c.height.to_bits().hash(&mut hasher);
             }
-            for cell in &map.cells {
-                if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
-                    painter.circle_filled(to_screen(cell.x, cell.y), map.spacing as f32 * 1.05 * zoom, c32(WATER[2]));
+            for st in &map.states { st.color.hash(&mut hasher); }
+            for cu in &map.cultures { cu.color.hash(&mut hasher); }
+            let key = hasher.finish();
+            if self.terrain_cache.as_ref().map(|(k, _)| *k) != Some(key) {
+                let mut mesh = egui::Mesh::default();
+                let mut push_tri = |mesh: &mut egui::Mesh, pts: &[(f64, f64)], color: Color32| {
+                    if pts.len() < 3 { return; }
+                    let base = mesh.vertices.len() as u32;
+                    for &(x, y) in pts {
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(x as f32, y as f32),
+                            uv: egui::epaint::WHITE_UV,
+                            color,
+                        });
+                    }
+                    for i in 1..pts.len() - 1 {
+                        mesh.indices.extend_from_slice(&[base, base + i as u32, base + i as u32 + 1]);
+                    }
+                };
+                if self.layers.terrain {
+                    // Soft shallow halo: translucent fans around coastal cells.
+                    for (r, col) in [(1.9f32, WATER[1]), (1.25, WATER[2])] {
+                        for cell in &map.cells {
+                            if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
+                                let rad = map.spacing as f32 * r;
+                                let mut pts = vec![(cell.x, cell.y)];
+                                for i in 0..=14 {
+                                    let a = i as f32 / 14.0 * std::f32::consts::TAU;
+                                    pts.push((cell.x + (rad * a.cos()) as f64, cell.y + (rad * a.sin()) as f64));
+                                }
+                                push_tri(&mut mesh, &pts, c32(col).gamma_multiply(0.55));
+                            }
+                        }
+                    }
                 }
+                for (idx, cell) in map.cells.iter().enumerate() {
+                    if cell.polygon.len() < 3 || !cell.is_land() { continue; }
+                    push_tri(&mut mesh, &cell.polygon, c32(cell_color(map, idx, self.layers)));
+                }
+                self.terrain_cache = Some((key, mesh));
+            }
+            if let Some((_, mesh)) = &self.terrain_cache {
+                let mut m = mesh.clone();
+                for v in &mut m.vertices {
+                    v.pos = Pos2::new(
+                        rect.min.x + offset.x + v.pos.x * zoom,
+                        rect.min.y + offset.y + v.pos.y * zoom,
+                    );
+                }
+                painter.add(egui::Shape::mesh(m));
             }
         }
-        let culture_color = |id: u32| map.cultures.iter().find(|c| c.id == id).map(|c| c.color);
-        for cell in &map.cells {
-            let pos = to_screen(cell.x, cell.y);
-            if !rect.expand(40.0).contains(pos) {
-                continue;
-            }
-            if cell.polygon.len() < 3 {
-                continue;
-            }
-            let pts: Vec<Pos2> = cell.polygon.iter().map(|&(x, y)| to_screen(x, y)).collect();
-            if !cell.is_land() {
-                continue;
-            }
-            let mut color = if self.layers.terrain { terrain_color(cell.height) } else { WATER[2] };
-            if self.layers.biomes {
-                if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) {
-                    color = blend(color, b.color, 0.72);
-                }
-            } else if self.layers.cultures && cell.culture != 0 {
-                if let Some(c) = culture_color(cell.culture) {
-                    color = blend(color, c, 0.62);
-                }
-            } else if self.layers.provinces && cell.province != 0 {
-                if let Some(pr) = map.provinces.iter().find(|p| p.id == cell.province) {
-                    color = blend(color, pr.color, 0.55);
-                }
-            } else if self.layers.kingdoms && cell.state != 0 {
-                if let Some(s) = map.states.iter().find(|s| s.id == cell.state) {
-                    color = blend(color, s.color, self.layers.kingdom_alpha);
-                }
-            }
-            painter.add(egui::Shape::convex_polygon(pts, c32(color), Stroke::NONE));
-        }
+        self.frame_ms = self.frame_ms * 0.9 + frame_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
 
         // Coast + borders (shared edges)
         for (i, cell) in map.cells.iter().enumerate() {
@@ -1344,19 +1581,23 @@ impl App {
                 }
                 let other = &map.cells[n];
                 let coast = cell.is_land() != other.is_land();
+                let contour = self.layers.contours && cell.is_land() && other.is_land()
+                    && (cell.height / 10.0).floor() != (other.height / 10.0).floor();
                 let border = self.layers.borders
                     && cell.is_land()
                     && other.is_land()
                     && cell.state != 0
                     && other.state != 0
                     && cell.state != other.state;
-                if !coast && !border {
+                if !coast && !border && !contour {
                     continue;
                 }
                 if let Some((a, b)) = shared_edge(cell, other) {
                     let (a, b) = (to_screen(a.0, a.1), to_screen(b.0, b.1));
                     if coast {
                         painter.line_segment([a, b], Stroke::new(1.1, Color32::from_rgb(70, 90, 105)));
+                    } else if contour && !border {
+                        painter.line_segment([a, b], Stroke::new(0.7, Color32::from_rgba_unmultiplied(120, 92, 64, 150)));
                     } else {
                         painter.line_segment([a, b], Stroke::new(2.4, Color32::from_rgb(245, 240, 225)));
                         painter.line_segment([a, b], Stroke::new(1.3, Color32::from_rgb(52, 44, 36)));
@@ -1366,7 +1607,7 @@ impl App {
         }
 
         if self.layers.routes {
-            for route in &map.routes {
+            for route in map.active_routes() {
                 let sea = route.group == "searoutes";
                 let color = if sea { Color32::from_rgb(80, 110, 170) } else { Color32::from_rgb(122, 84, 48) };
                 for pair in route.points.windows(2) {
@@ -1384,7 +1625,7 @@ impl App {
             }
         }
         if self.layers.rivers {
-            for river in &map.rivers {
+            for river in map.active_rivers() {
                 let pts: Vec<Pos2> = river
                     .cells
                     .iter()
@@ -1398,8 +1639,25 @@ impl App {
             }
         }
 
+        if let Some(id) = self.selected_river {
+            if let Some(r) = map.active_rivers().find(|r| r.id == id) {
+                let pts: Vec<Pos2> = r.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| to_screen(c.x, c.y)).collect();
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], Stroke::new(3.2, ACCENT));
+                }
+            }
+        }
+        if let Some(id) = self.selected_route {
+            if let Some(r) = map.active_routes().find(|r| r.id == id) {
+                for pair in r.points.windows(2) {
+                    painter.line_segment([to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1)], Stroke::new(3.2, ACCENT));
+                }
+            }
+        }
+
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
+        let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
         let mut placed: Vec<egui::Rect> = Vec::new();
         if self.layers.labels {
             for s in map.active_states() {
@@ -1431,14 +1689,25 @@ impl App {
                     painter.circle_stroke(pos, 10.0, Stroke::new(2.0, ACCENT));
                 }
                 if self.layers.labels && (burg.capital || zoom > 0.85) {
-                    let size = if burg.capital { 15.0 } else { 12.0 };
-                    let label_rect = egui::Rect::from_min_size(pos + Vec2::new(8.0, -8.0), Vec2::new(burg.name.len() as f32 * size * 0.62, size));
-                    if burg.capital || !placed.iter().any(|r| r.intersects(label_rect)) {
+                    // Garamond mixed-case (Cinzel rendered Aa as AA);
+                    // try right, left, above, below before dropping.
+                    let size = if burg.capital { 19.0 } else { 15.0 };
+                    let w = burg.name.len() as f32 * size * 0.42;
+                    let cands = [
+                        (Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, egui::Rect::from_min_size(pos + Vec2::new(8.0, -size/2.0), Vec2::new(w, size))),
+                        (Vec2::new(-8.0, 0.0), egui::Align2::RIGHT_CENTER, egui::Rect::from_min_size(pos + Vec2::new(-8.0 - w, -size/2.0), Vec2::new(w, size))),
+                        (Vec2::new(0.0, -11.0), egui::Align2::CENTER_BOTTOM, egui::Rect::from_min_size(pos + Vec2::new(-w/2.0, -11.0 - size), Vec2::new(w, size))),
+                        (Vec2::new(0.0, 11.0), egui::Align2::CENTER_TOP, egui::Rect::from_min_size(pos + Vec2::new(-w/2.0, 11.0), Vec2::new(w, size))),
+                    ];
+                    let chosen = cands.iter().find(|(_, _, r)| {
+                        rect.contains_rect(*r) && !placed.iter().any(|p| p.intersects(*r))
+                    }).or(if burg.capital { cands.first() } else { None });
+                    if let Some((off, align, label_rect)) = chosen {
                         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                            painter.text(pos + Vec2::new(8.0 + dx, dy), egui::Align2::LEFT_CENTER, &burg.name, cinzel(size), Color32::from_rgb(246, 241, 226));
+                            painter.text(pos + *off + Vec2::new(dx, dy), *align, &burg.name, garamond(size), Color32::from_rgb(246, 241, 226));
                         }
-                        painter.text(pos + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, &burg.name, cinzel(size), Color32::from_rgb(43, 38, 30));
-                        placed.push(label_rect);
+                        painter.text(pos + *off, *align, &burg.name, garamond(size), Color32::from_rgb(43, 38, 30));
+                        placed.push(*label_rect);
                     }
                 }
             }

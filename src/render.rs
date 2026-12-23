@@ -35,6 +35,55 @@ pub fn terrain_color(height: f64) -> [u8; 3] {
     }
 }
 
+/// Interpolated Islamabad ramp: same six stops, no facet banding.
+pub fn terrain_color_smooth(height: f64) -> [u8; 3] {
+    if height < SEA_LEVEL { return terrain_color(height); }
+    let t = ((height - SEA_LEVEL) / 55.0).clamp(0.0, 0.999) * 5.0;
+    let i = t.floor() as usize;
+    blend(LAND[i], LAND[(i + 1).min(5)], t - i as f64)
+}
+
+/// Per-cell display colour: neighbour-smoothed height, NW hillshade,
+/// then the active thematic wash (kingdom/culture/biome/province).
+pub fn cell_color(map: &MapData, idx: usize, layers: Layers) -> [u8; 3] {
+    let cell = &map.cells[idx];
+    // Smooth height over land neighbours to kill Voronoi speckle.
+    let (mut sum, mut n) = (cell.height * 2.0, 2.0);
+    for &nb in &cell.neighbors {
+        let o = &map.cells[nb];
+        if o.is_land() { sum += o.height; n += 1.0; }
+    }
+    let h = sum / n;
+    let mut color = if layers.terrain { terrain_color_smooth(h) } else { WATER[2] };
+    if layers.hillshade && layers.terrain {
+        // Gradient vs NW light; gentle so palette stays recognisable.
+        let (mut gx, mut gy, mut gn) = (0.0, 0.0, 0.0);
+        for &nb in &cell.neighbors {
+            let o = &map.cells[nb];
+            let (dx, dy) = (o.x - cell.x, o.y - cell.y);
+            let d2 = dx * dx + dy * dy;
+            if d2 > 0.0 { gx += (o.height - cell.height) * dx / d2; gy += (o.height - cell.height) * dy / d2; gn += 1.0; }
+        }
+        if gn > 0.0 {
+            let shade = (-(gx / gn) * 0.55 - (gy / gn) * 0.55).clamp(-0.16, 0.16);
+            color = if shade >= 0.0 { blend(color, [255, 252, 240], shade) }
+                    else { blend(color, [38, 30, 24], -shade) };
+        }
+    }
+    if layers.biomes {
+        if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) { color = blend(color, b.color, 0.72); }
+    } else if layers.cultures && cell.culture != 0 {
+        if let Some(c) = map.cultures.iter().find(|c| c.id == cell.culture) { color = blend(color, c.color, 0.62); }
+    } else if layers.provinces && cell.province != 0 {
+        if let Some(pr) = map.provinces.iter().find(|p| p.id == cell.province) { color = blend(color, pr.color, 0.55); }
+    } else if layers.kingdoms && cell.state != 0 {
+        if let Some(st) = map.states.iter().find(|st| st.id == cell.state) {
+            color = blend(color, st.color, layers.kingdom_alpha);
+        }
+    }
+    color
+}
+
 pub fn blend(base: [u8; 3], over: [u8; 3], alpha: f64) -> [u8; 3] {
     let mut out = [0u8; 3];
     for i in 0..3 {
@@ -55,12 +104,29 @@ pub struct Layers {
     pub cultures: bool,
     pub biomes: bool,
     pub provinces: bool,
+    pub hillshade: bool,
+    pub contours: bool,
     pub kingdom_alpha: f64,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, kingdom_alpha: 0.38 }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, kingdom_alpha: 0.32 }
+    }
+}
+
+fn disc_blend(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3], alpha: f64) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
+        for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
+            if x < 0 || y < 0 || x >= w || y >= h { continue; }
+            let d = ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() / r;
+            if d <= 1.0 {
+                let a = alpha * (1.0 - d * d);
+                let old = img.get_pixel(x as u32, y as u32).0;
+                img.put_pixel(x as u32, y as u32, Rgb(blend(old, color, a)));
+            }
+        }
     }
 }
 
@@ -158,38 +224,42 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             if x < w && y < h { img.put_pixel(x, y, Rgb(WATER[0])); }
         }
     }
-    let state_color = |id: u32| map.states.iter().find(|s| s.id == id).map(|s| s.color).unwrap_or([160,160,160]);
     // Shallow-water halo: soft discs around coastal land, under land fill.
     if layers.terrain {
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc(&mut img, x, y, map.spacing*1.55*scale, WATER[1]);
+                disc_blend(&mut img, x, y, map.spacing*1.9*scale, WATER[1], 0.55);
             }
         }
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc(&mut img, x, y, map.spacing*1.05*scale, WATER[2]);
+                disc_blend(&mut img, x, y, map.spacing*1.25*scale, WATER[2], 0.65);
             }
         }
     }
-    // Water depth bands + land
-    for cell in &map.cells {
-        if cell.polygon.len() < 3 { continue; }
+    // Land cells (smoothed terrain + hillshade + thematic wash)
+    for (idx, cell) in map.cells.iter().enumerate() {
+        if cell.polygon.len() < 3 || !cell.is_land() { continue; }
         let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
-        if !cell.is_land() { continue; }
-        let mut color = if layers.terrain { terrain_color(cell.height) } else { WATER[2] };
-        if layers.biomes {
-            if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) { color = blend(color, b.color, 0.72); }
-        } else if layers.cultures && cell.culture != 0 {
-            if let Some(c) = map.cultures.iter().find(|c| c.id == cell.culture) { color = blend(color, c.color, 0.62); }
-        } else if layers.provinces && cell.province != 0 {
-            if let Some(pr) = map.provinces.iter().find(|p| p.id == cell.province) { color = blend(color, pr.color, 0.55); }
-        } else if layers.kingdoms && cell.state != 0 {
-            color = blend(color, state_color(cell.state), layers.kingdom_alpha);
+        fill_polygon(&mut img, &poly, cell_color(map, idx, layers));
+    }
+    // Contours: shared edges crossing a 10-unit height band.
+    if layers.contours {
+        for (i, cell) in map.cells.iter().enumerate() {
+            if !cell.is_land() { continue; }
+            for &n in &cell.neighbors {
+                if n <= i { continue; }
+                let other = &map.cells[n];
+                if !other.is_land() { continue; }
+                if (cell.height / 10.0).floor() != (other.height / 10.0).floor() {
+                    if let Some((a,b)) = shared_edge(cell, other) {
+                        line_w(&mut img, pt(a.0,a.1), pt(b.0,b.1), [120,92,64], 0.55*scale.max(0.6));
+                    }
+                }
+            }
         }
-        fill_polygon(&mut img, &poly, color);
     }
     // Coast + kingdom borders as shared Voronoi edges
     if layers.borders || layers.terrain {
@@ -218,7 +288,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         }
     }
     if layers.routes {
-        for route in &map.routes {
+        for route in map.active_routes() {
             let sea = route.group == "searoutes";
             let color = if sea { [80,110,170] } else { [122,84,48] };
             for pair in route.points.windows(2) {
@@ -227,7 +297,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         }
     }
     if layers.rivers {
-        for river in &map.rivers {
+        for river in map.active_rivers() {
             let pts: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
             let r = if river.length > 90.0 { 1.5 } else { 1.0 };
             for pair in pts.windows(2) { line_w(&mut img, pair[0], pair[1], [52,102,186], r*scale.max(0.7)); }
