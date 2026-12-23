@@ -2757,9 +2757,24 @@ impl App {
                             if let Some(&(x, y)) = r.points.get(r.points.len() / 2) { jump = Some((x, y)); }
                         }
                     }
-                    ui.label(egui::RichText::new("Searches towns, kingdoms, cultures, provinces, rivers, routes and notes.").color(MUTED).small());
+                    // Decor icons are searchable by kind (pass 28).
+                    for icon in map.decor.iter().filter(|i| {
+                        i.kind.name().to_lowercase().contains(&q)
+                            || i.kind.slug().contains(&q)
+                    }).take(6) {
+                        if ui.button(format!("✦ {} icon #{}", icon.kind.name(), icon.id)).clicked() {
+                            self.selected_decor = Some(icon.id);
+                            self.decor_kind = icon.kind;
+                            self.tool = Tool::Decor;
+                            self.layers.decor = true;
+                            self.view3d_on = false;
+                            jump = Some((icon.x, icon.y));
+                        }
+                    }
+                    ui.label(egui::RichText::new("Searches towns, kingdoms, cultures, provinces, rivers, routes, notes and decor icons.").color(MUTED).small());
                 }
                 if let Some((x, y)) = jump {
+                    self.view3d_on = false; // jump is 2D; don't hide it behind 3D
                     let rect = if self.last_canvas.is_positive() { self.last_canvas }
                         else { ui.ctx().input(|i| i.viewport_rect()) };
                     self.jump_to(x, y, rect);
@@ -3998,7 +4013,7 @@ impl App {
                 map.name, mw, mh, land_km2 / 1e6,
                 land_km2 / r.area_km2 * 100.0, r.name)).size(12.0));
             ui.label(egui::RichText::new(
-                "True scale · drag outline to move · outlines simplified after Natural Earth (public domain)")
+                "Equal-area (true area) · drag outline to move · outlines simplified after Natural Earth (public domain)")
                 .color(MUTED).size(11.0));
         }
         ui.horizontal(|ui| {
@@ -4017,11 +4032,24 @@ impl App {
         });
         ui.add_space(4.0);
         ui.label(egui::RichText::new("CLIMATE SITUATE").color(MUTED).size(12.0).strong());
+        // Slider range clamped so north/south stay on the
+        // planet for this map's latitude span (pass 28).
+        let lat_span = self.map.as_ref()
+            .map(|m| (m.world.lat_n - m.world.lat_s).abs()).unwrap_or(15.0);
+        let lat_max = (90.0 - lat_span / 2.0).max(0.0) as f32;
+        self.climate_lat = self.climate_lat.clamp(-lat_max, lat_max);
         ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut self.climate_lat, -75.0..=75.0)
+            ui.add(egui::Slider::new(&mut self.climate_lat, -lat_max..=lat_max)
                 .show_value(false));
             ui.label(format!("centre {:.0}°{}", self.climate_lat.abs(),
                 if self.climate_lat < 0.0 { "S" } else { "N" }));
+            if ui.button("Map centre").on_hover_text(
+                "Sync slider to the map's actual centre latitude").clicked() {
+                if let Some(map) = &self.map {
+                    self.climate_lat =
+                        ((map.world.lat_n + map.world.lat_s) / 2.0) as f32;
+                }
+            }
         });
         if let Some(map) = &self.map {
             let span = (map.world.lat_n - map.world.lat_s).abs().max(1.0);
@@ -4191,6 +4219,7 @@ impl App {
             ui.checkbox(&mut self.view3d.routes, "Routes");
             ui.checkbox(&mut self.view3d.towns, "Towns");
             ui.checkbox(&mut self.view3d.labels, "Labels");
+            ui.checkbox(&mut self.layers.decor, "Decor icons");
         });
         ui.horizontal(|ui| {
             if ui.button("Snapshot 3D PNG…").clicked() {
@@ -4288,7 +4317,7 @@ impl App {
                           v.section_y, rect.width() as f64, rect.height() as f64] {
                     f.to_bits().hash(&mut hasher);
                 }
-                (v.rivers, v.routes, v.towns, v.labels, v.climate_zones, grid_key).hash(&mut hasher);
+                (v.rivers, v.routes, v.towns, v.labels, v.climate_zones, self.layers.decor, grid_key).hash(&mut hasher);
                 map.name.hash(&mut hasher);
                 hasher.finish()
             };
@@ -4328,6 +4357,26 @@ impl App {
             if let Some(label) = &dot.label {
                 painter.text(pos + egui::vec2(0.0, -10.0), egui::Align2::CENTER_BOTTOM,
                     label, egui::FontId::proportional(12.0), Color32::from_rgb(240, 236, 224));
+            }
+        }
+        for icon in &scene.decor {
+            let pos = egui::pos2(rect.min.x + icon.pos.0 as f32, rect.min.y + icon.pos.1 as f32);
+            let size = icon.size_px as f32;
+            painter.circle_filled(pos, size * 0.52,
+                Color32::from_rgba_unmultiplied(250, 247, 238, 210));
+            let (segs, discs) = crate::icons::glyph(icon.kind);
+            for (i, (a, b)) in segs.iter().enumerate() {
+                let seed = icon.seed ^ (i as u64).wrapping_mul(0x9E37);
+                for (p, q) in crate::icons::wobble(*a, *b, seed) {
+                    painter.line_segment([
+                        pos + Vec2::new(p.0 as f32 * size, p.1 as f32 * size),
+                        pos + Vec2::new(q.0 as f32 * size, q.1 as f32 * size)],
+                        Stroke::new((size * 0.055).clamp(1.0, 3.2), c32(icon.kind.ink())));
+                }
+            }
+            for (c, rad) in &discs {
+                painter.circle_filled(pos + Vec2::new(c.0 as f32 * size, c.1 as f32 * size),
+                    *rad as f32 * size, c32(icon.kind.ink()));
             }
         }
         for (pos, text) in &scene.labels {
@@ -4469,9 +4518,13 @@ impl App {
                 let my = ((sp.y - rect.min.y - self.offset.y) / self.zoom) as f64;
                 let (cx, cy) = self.compare_centre;
                 let km = self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.11).max(0.01);
-                let (rw, rh) = crate::earth::region(&self.compare_slug)
-                    .map(|r| crate::earth::region_extent_km(r)).unwrap_or((0.0, 0.0));
-                (mx - cx).abs() <= rw / km / 2.0 && (my - cy).abs() <= rh / km / 2.0
+                let (x0, y0, x1, y1) = crate::earth::region(&self.compare_slug)
+                    .map(|r| crate::earth::region_bbox_km(r))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                // Bbox is asymmetric around the anchor (Europe
+                // extends far east); y north -> map y down.
+                mx >= cx + x0 / km && mx <= cx + x1 / km
+                    && my >= cy - y1 / km && my <= cy - y0 / km
             }).unwrap_or(false);
         if compare_drag {
             let d = response.drag_delta();
@@ -5184,14 +5237,14 @@ impl App {
                 let alpha = (self.compare_opacity * 255.0) as u8;
                 let fill = Color32::from_rgba_unmultiplied(230, 90, 60, alpha);
                 let edge = Color32::from_rgba_unmultiplied(255, 220, 200, 235);
-                for poly in crate::earth::region_km(region) {
+                for (poly, tri_idx) in crate::earth::region_tris(region) {
                     let pts: Vec<Pos2> = poly.iter()
                         .map(|&(x, y)| to_screen(cx + x / km, cy - y / km))
                         .collect();
                     let mut mesh = egui::Mesh::default();
-                    for tri in crate::earth::triangulate(&poly) {
+                    for tri in tri_idx {
                         let base = mesh.vertices.len() as u32;
-                        for &i in &tri {
+                        for &i in tri {
                             mesh.vertices.push(egui::epaint::Vertex {
                                 pos: pts[i], uv: egui::epaint::WHITE_UV, color: fill });
                         }
@@ -5223,9 +5276,9 @@ impl App {
                     painter.add(egui::Shape::mesh(mesh));
                 }
                 let (rw, rh) = crate::earth::region_extent_km(region);
-                painter.text(to_screen(cx, cy - rh / km / 2.0) + egui::vec2(0.0, -10.0),
+                painter.text(to_screen(cx, cy - crate::earth::region_bbox_km(region).3 / km) + egui::vec2(0.0, -10.0),
                     egui::Align2::CENTER_BOTTOM,
-                    format!("{} · {:.0}×{:.0} km · true scale", region.name, rw, rh),
+                    format!("{} · mainland {:.0}×{:.0} km · equal-area", region.name, rw, rh),
                     egui::FontId::proportional(13.0),
                     Color32::from_rgb(255, 230, 210));
             }

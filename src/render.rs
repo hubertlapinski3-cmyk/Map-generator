@@ -1011,21 +1011,29 @@ pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
         for &(x, y) in &pts {
             x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
         }
-        let inside = |x: f64, y: f64| {
-            let mut c = false;
+        // Scanline fill (pass 28): edge intersections per row
+        // instead of point-in-polygon per pixel — denser
+        // outlines made the old fill minutes-slow.
+        let _ = (x0, x1);
+        for y in (y0.max(0.0) as u32)..=(y1.min(img.height() as f64 - 1.0) as u32) {
+            let yf = y as f64;
+            let mut xs: Vec<f64> = Vec::new();
             let mut j = pts.len() - 1;
             for i in 0..pts.len() {
                 let (xi, yi) = pts[i];
                 let (xj, yj) = pts[j];
-                if (yi > y) != (yj > y)
-                    && x < (xj - xi) * (y - yi) / (yj - yi) + xi { c = !c; }
+                if (yi > yf) != (yj > yf) {
+                    xs.push((xj - xi) * (yf - yi) / (yj - yi) + xi);
+                }
                 j = i;
             }
-            c
-        };
-        for y in (y0.max(0.0) as u32)..=(y1.min(img.height() as f64 - 1.0) as u32) {
-            for x in (x0.max(0.0) as u32)..=(x1.min(img.width() as f64 - 1.0) as u32) {
-                if inside(x as f64, y as f64) {
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for pair in xs.chunks(2) {
+                if pair.len() < 2 { break; }
+                let xa = pair[0].ceil().max(0.0) as u32;
+                let xb = pair[1].floor().min(img.width() as f64 - 1.0) as u32;
+                if xa > xb { continue; }
+                for x in xa..=xb {
                     let p = img.get_pixel_mut(x, y);
                     *p = Rgb(blend(p.0, [230, 90, 60], opacity));
                 }

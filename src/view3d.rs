@@ -77,10 +77,14 @@ pub struct Tri { pub pts: [(f64, f64); 3], pub depth: f64, pub color: [u8; 3] }
 /// far-side globe segments can be culled and depth-sorted).
 pub struct Line3 { pub pts: Vec<(f64, f64)>, pub depth: f64, pub color: [u8; 3], pub width: f64 }
 pub struct Dot { pub pos: (f64, f64), pub depth: f64, pub capital: bool, pub label: Option<String> }
+/// Placed decorative icon projected into 3D (pass 28).
+pub struct Decor3 { pub pos: (f64, f64), pub depth: f64,
+    pub kind: crate::icons::IconKind, pub size_px: f64, pub seed: u64 }
 pub struct Scene {
     pub tris: Vec<Tri>,
     pub lines: Vec<Line3>,
     pub dots: Vec<Dot>,
+    pub decor: Vec<Decor3>,
     pub readout: String,
     pub north: ((f64, f64), (f64, f64)),
     /// Graticule / comparison labels (globe), screen space.
@@ -251,6 +255,33 @@ fn globe_view(p: [f64; 3], view: &View3d) -> [f64; 3] {
     let q = globe_view_dir(q, view);
     [q[0] + centre[0], q[1] + centre[1], q[2] + centre[2]]
 }
+/// Exact lat/lon of a point on the visible Earth disc
+/// (pass 28). Disc coords are normalised screen offsets from
+/// disc centre (x east, y DOWN, radius 1 at the limb). The old
+/// climate colouring used centre_lat + asin(-y), which is only
+/// right at the patch centre: it ignored the orbit and the
+/// cos(lat) squeeze, so biome belts drifted several degrees
+/// and did not move when the globe was orbited. This inverts
+/// the camera rotation and the tangent frame exactly.
+pub fn disc_latlon(map: &MapData, view: &View3d, x: f64, y_down: f64)
+    -> Option<(f64, f64)>
+{
+    let r2 = x * x + y_down * y_down;
+    if r2 > 1.0 { return None; }
+    let cam = [x, y_down, (1.0 - r2).sqrt()];
+    // Inverse of globe_view_dir: rot_x(rot_y(v, yaw+.5), pitch-.95).
+    let v = rot_y(rot_x(cam, -(view.pitch - 0.95)), -(view.yaw + 0.5));
+    // Local tangent frame -> sphere frame (see globe_point_latlon).
+    let lat_c = ((map.world.lat_n + map.world.lat_s) / 2.0).to_radians();
+    let lon_c = ((map.world.lon_w + map.world.lon_e) / 2.0).to_radians();
+    let east = [lon_c.cos(), 0.0, -lon_c.sin()];
+    let north = [-lat_c.sin() * lon_c.sin(), lat_c.cos(), -lat_c.sin() * lon_c.cos()];
+    let up = [lat_c.cos() * lon_c.sin(), lat_c.sin(), lat_c.cos() * lon_c.cos()];
+    // v = [east, -north, up] components.
+    let pos = [0, 1, 2].map(|k| v[0] * east[k] - v[1] * north[k] + v[2] * up[k]);
+    Some((pos[1].clamp(-1.0, 1.0).asin().to_degrees(),
+          pos[0].atan2(pos[2]).to_degrees()))
+}
 fn globe_view_dir(v: [f64; 3], view: &View3d) -> [f64; 3] {
     // Default yaw/pitch: tilt -0.55 only (patch read). Yaw orbits
     // longitude, pitch orbits latitude around the centre.
@@ -277,6 +308,7 @@ pub struct Grid3d {
     pub verts: Vec<(f64, f64, f64, [u8; 3], bool)>,
     pub lines: Vec<GridLine>,
     pub dots: Vec<GridDot>,
+    pub decor: Vec<GridDecor>,
     pub max_m: f64,
 }
 pub struct GridLine {
@@ -285,6 +317,10 @@ pub struct GridLine {
     pub color: [u8; 3],
     pub width: f64,
     pub river: bool,
+}
+pub struct GridDecor {
+    pub mx: f64, pub my: f64, pub height: f64,
+    pub kind: crate::icons::IconKind, pub size: f64, pub id: u32,
 }
 pub struct GridDot {
     pub mx: f64,
@@ -360,7 +396,11 @@ pub fn sample_grid(map: &MapData, layers: Layers, view: &View3d) -> Grid3d {
         capital: burg.capital,
         label: if burg.capital { Some(burg.name.clone()) } else { None },
     }).collect();
-    Grid3d { nx, ny, verts, lines, dots, max_m: height_metres(max_h) }
+    let decor = map.decor.iter().map(|i| GridDecor {
+        mx: i.x, my: i.y, height: height_at(i.x, i.y),
+        kind: i.kind, size: i.size, id: i.id,
+    }).collect();
+    Grid3d { nx, ny, verts, lines, dots, decor, max_m: height_metres(max_h) }
 }
 
 /// Build the projected scene for a viewport of w x h pixels.
@@ -478,20 +518,69 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
                 let light = [-0.45, -0.55, 0.70];
                 let d = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]).clamp(-1.0, 1.0);
                 let f = 0.55 + 0.55 * d.max(0.0) + 0.18 * nz;
-                let base = if view.climate_zones {
-                    // Latitude of this disc point (north up):
-                    // screen y down, so lat = asin(-y/r).
-                    let centre_lat = (map.world.lat_n + map.world.lat_s) / 2.0;
-                    let lat = centre_lat
-                        + (-(rm * am.sin())).clamp(-1.0, 1.0).asin().to_degrees();
-                    blend(crate::earth::biome_color(lat), ocean, 0.35)
-                } else { ocean };
+                let base = ocean;
                 let col = [0, 1, 2].map(|k| (base[k] as f64 * f).clamp(0.0, 255.0) as u8);
                 if ring == 0 {
                     tris.push(Tri { pts: [c, pt(r1, a0), pt(r1, a1)], depth: -1e8, color: col });
                 } else {
                     tris.push(Tri { pts: [pt(r0, a0), pt(r1, a0), pt(r1, a1)], depth: -1e8, color: col });
                     tris.push(Tri { pts: [pt(r0, a0), pt(r1, a1), pt(r0, a1)], depth: -1e8, color: col });
+                }
+            }
+        }
+        if view.climate_zones {
+            // Climate belts as a lat/lon sphere mesh (pass 28
+            // critic): band edges exactly at biome thresholds,
+            // vertices on the sphere through the same orbit as
+            // the graticule, triangles clipped at the limb
+            // plane. Screen-space rings gave sawtooth edges and
+            // bands glued to the screen while orbiting.
+            let edges = [-90.0, -75.0, -65.0, -55.0, -40.0, -30.0,
+                -20.0, -10.0, 10.0, 20.0, 30.0, 40.0, 55.0, 65.0,
+                75.0, 90.0];
+            let lon_steps = 180usize;
+            let pt3 = |lat: f64, lon: f64| globe_view(
+                globe_point_latlon(map, lat, lon, 4.0), view);
+            for band in edges.windows(2) {
+                let (la0, la1) = (band[0], band[1]);
+                let base = blend(crate::earth::biome_color((la0 + la1) / 2.0),
+                    ocean, 0.35);
+                for i in 0..lon_steps {
+                    let lo0 = -180.0 + i as f64 * 360.0 / lon_steps as f64;
+                    let lo1 = lo0 + 360.0 / lon_steps as f64;
+                    let quad = [pt3(la0, lo0), pt3(la0, lo1),
+                                pt3(la1, lo1), pt3(la1, lo0)];
+                    for tri in [[quad[0], quad[1], quad[2]],
+                                [quad[0], quad[2], quad[3]]] {
+                        // Clip against limb plane z + 6371 >= 0.
+                        let mut poly: Vec<[f64; 3]> = tri.to_vec();
+                        let mut clipped: Vec<[f64; 3]> = Vec::new();
+                        for k in 0..poly.len() {
+                            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+                            let (da, db) = (a[2] + 6371.0, b[2] + 6371.0);
+                            if da >= 0.0 { clipped.push(a); }
+                            if (da >= 0.0) != (db >= 0.0) {
+                                let t = da / (da - db);
+                                clipped.push([0, 1, 2].map(|m|
+                                    a[m] + (b[m] - a[m]) * t));
+                            }
+                        }
+                        poly = clipped;
+                        if poly.len() < 3 { continue; }
+                        // Shade by facing (limb darkening).
+                        let cz = poly.iter().map(|p| p[2] + 6371.0)
+                            .sum::<f64>() / poly.len() as f64 / 6371.0;
+                        let f = 0.62 + 0.45 * cz.clamp(0.0, 1.0);
+                        let col = [0, 1, 2].map(|k|
+                            (base[k] as f64 * f).clamp(0.0, 255.0) as u8);
+                        for k in 1..poly.len() - 1 {
+                            tris.push(Tri {
+                                pts: [project(poly[0]).0,
+                                      project(poly[k]).0,
+                                      project(poly[k + 1]).0],
+                                depth: -9e7, color: col });
+                        }
+                    }
                 }
             }
         }
@@ -598,6 +687,22 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
         }
     }
     dots.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+    // Decorative icons in 3D (pass 28): same surface projection
+    // + far-side culling as towns; size is true map size
+    // (icon.size map px x km/px) through the scene scale,
+    // clamped readable. Planet zoom hides them like capitals.
+    let mut decor = Vec::new();
+    if layers.decor && !(view.mode == Mode3d::Globe && view.zoom < 2.5) {
+        for icon in &grid3d.decor {
+            let (pos, depth, visible) = surface(icon.mx, icon.my, icon.height);
+            if !visible { continue; }
+            let size_px = (icon.size * km_per_px * scale).clamp(12.0, 110.0);
+            decor.push(Decor3 { pos, depth, kind: icon.kind, size_px,
+                seed: (icon.id as u64).wrapping_mul(2654435761) });
+        }
+        decor.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth)
+            .unwrap_or(std::cmp::Ordering::Equal));
+    }
     // Graticule + patch frame + lat/lon labels (globe only).
     if view.mode == Mode3d::Globe {
         let grat = |pts: Vec<(f64, f64)>, color: [u8; 3], width: f64,
@@ -748,7 +853,7 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
     let scale_km = nice_distance(170.0 / px_per_km);
     let scale_bar = (scale_km, scale_km * px_per_km,
         format!("{} at centre", format_distance(scale_km, &map.distance_unit)));
-    Scene { tris, lines, dots, readout, north, labels: globe_labels, scale_bar }
+    Scene { tris, lines, dots, decor, readout, north, labels: globe_labels, scale_bar }
 }
 
 fn cross_section(map: &MapData, layers: Layers, view: &View3d,
@@ -833,7 +938,7 @@ fn cross_section(map: &MapData, layers: Layers, view: &View3d,
         "Cross-section through {} at lat {:.1} deg (west to east, {:.0} km) · relief x{:.0}, vertical scale exaggerated, crust to {:.0} km below sea level (strata schematic)",
         map.name, lat, width_km, exagg, depth_km);
     let scale_km = nice_distance(170.0 / (plot_w / width_km.max(1.0)));
-    Scene { tris, lines, dots, readout,
+    Scene { tris, lines, dots, decor: Vec::new(), readout,
         north: ((w - 60.0, 60.0), (w - 60.0, 30.0)),
         labels: Vec::new(),
         scale_bar: (scale_km, scale_km / width_km.max(1.0) * plot_w,
@@ -859,6 +964,23 @@ pub fn render_scene_png(map: &MapData, layers: Layers, view: &View3d,
         disc(&mut img, dot.pos, r, [25, 22, 18]);
         if let Some(label) = &dot.label {
             crate::labels::draw_dot_label(&mut img, label, dot.pos);
+        }
+    }
+    for icon in &scene.decor {
+        disc(&mut img, icon.pos, icon.size_px * 0.52, [250, 247, 238]);
+        let (segs, discs) = crate::icons::glyph(icon.kind);
+        for (i, (a, b)) in segs.iter().enumerate() {
+            let seed = icon.seed ^ (i as u64).wrapping_mul(0x9E37);
+            for (p, q) in crate::icons::wobble(*a, *b, seed) {
+                draw_line(&mut img,
+                    (icon.pos.0 + p.0 * icon.size_px, icon.pos.1 + p.1 * icon.size_px),
+                    (icon.pos.0 + q.0 * icon.size_px, icon.pos.1 + q.1 * icon.size_px),
+                    icon.kind.ink(), (icon.size_px * 0.055).clamp(1.0, 3.2));
+            }
+        }
+        for (c, rad) in &discs {
+            disc(&mut img, (icon.pos.0 + c.0 * icon.size_px,
+                icon.pos.1 + c.1 * icon.size_px), rad * icon.size_px, icon.kind.ink());
         }
     }
     for (pos, text) in &scene.labels {
@@ -1071,6 +1193,38 @@ mod tests {
                 }
             }
         }
+        // Decor in 3D (pass 28): atlas + zoomed globe show it,
+        // layer off / planet zoom / far side hide it.
+        let mut dmap = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
+        dmap.decor = vec![crate::icons::PlacedIcon { id: 7,
+            kind: crate::icons::IconKind::Dragon, x: 480.0, y: 720.0, size: 64.0 }];
+        let atlas = build_scene(&dmap, Layers::default(), &View3d::default(), 900.0, 700.0);
+        assert_eq!(atlas.decor.len(), 1, "atlas decor");
+        assert!(atlas.decor[0].size_px >= 12.0);
+        let mut off = Layers::default(); off.decor = false;
+        assert!(build_scene(&dmap, off, &View3d::default(), 900.0, 700.0).decor.is_empty());
+        let gz = View3d { mode: Mode3d::Globe, zoom: 7.0, ..Default::default() };
+        assert_eq!(build_scene(&dmap, Layers::default(), &gz, 900.0, 700.0).decor.len(), 1);
+        let gp = View3d { mode: Mode3d::Globe, ..Default::default() };
+        assert!(build_scene(&dmap, Layers::default(), &gp, 900.0, 700.0).decor.is_empty(),
+            "planet zoom hides decor");
+        // Exact disc latitude (pass 28): centre = patch centre,
+        // roundtrip lat/lon -> disc -> lat/lon under orbit.
+        let (lat, lon) = disc_latlon(&map, &gp, 0.0, 0.0).unwrap();
+        assert!((lat - 46.4).abs() < 1.0 && (lon - 3.5).abs() < 1.0, "{lat} {lon}");
+        for (yaw, pitch) in [(-0.5, 0.95), (0.4, 0.6), (-1.2, 1.3)] {
+            let v = View3d { mode: Mode3d::Globe, yaw, pitch, ..Default::default() };
+            for (la, lo) in [(46.4, 3.5), (23.0, 3.5), (0.0, 20.0), (65.0, -10.0)] {
+                let p = globe_view(globe_point_latlon(&map, la, lo, 0.0), &v);
+                let c = globe_view([0.0, 0.0, -6371.0], &v);
+                let (dx, dy) = ((p[0] - c[0]) / 6371.0, (p[1] - c[1]) / 6371.0);
+                if dx * dx + dy * dy > 0.98 || p[2] + 6371.0 <= 0.0 { continue; }
+                let (la2, lo2) = disc_latlon(&map, &v, dx, dy).unwrap();
+                assert!((la2 - la).abs() < 0.05 && (lo2 - lo).abs() < 0.05,
+                    "yaw{yaw} pitch{pitch} {la},{lo} -> {la2},{lo2}");
+            }
+        }
+        assert!(disc_latlon(&map, &gp, 1.1, 0.0).is_none());
         // True scale relief must be tiny vs atlas.
         let true_view = View3d { mode: Mode3d::TrueScale, ..Default::default() };
         let s = build_scene(&map, Layers::default(), &true_view, 900.0, 700.0);
