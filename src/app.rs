@@ -216,6 +216,7 @@ pub struct App {
     compare_are_over: bool,
     compare_opacity: f32,
     climate_lat: f32,
+    pending_climate_preset: Option<(&'static str, f32, f64)>,
     fit_compare_pending: bool,
     modal_prev_key: Option<&'static str>,
     modal_focus_pending: bool,
@@ -443,6 +444,7 @@ impl App {
             compare_are_over: false,
             compare_opacity: 0.5,
             climate_lat: 46.0,
+            pending_climate_preset: None,
             fit_compare_pending: std::env::var("FG_COMPARE").is_ok(),
             modal_prev_key: None,
             modal_focus_pending: false,
@@ -1310,7 +1312,7 @@ fn pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).size(13.0)
             .color(TEXT))
         .corner_radius(CornerRadius::same(6))
-        .fill(if active { ACTIVE_BG } else { CARD2 })
+        .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
         .stroke(Stroke::NONE);
     ui.add(btn)
 }
@@ -1865,7 +1867,7 @@ impl App {
                                 ] {
                                     let active = self.preset == preset;
                                     let btn = egui::Button::new(egui::RichText::new(label).size(12.0)
-                                            .color(if active { TEXT } else { MUTED }))
+                                            .color(Color32::from_rgb(0x3A,0x30,0x26)))
                                         .corner_radius(CornerRadius::same(4))
                                         .fill(if active { ACTIVE_BG } else { Color32::TRANSPARENT })
                                         .stroke(Stroke::NONE);
@@ -1955,9 +1957,9 @@ impl App {
                                     let btn = egui::Button::new(
                                         egui::RichText::new(format!("{label}
 {key}")).size(12.0)
-                                            .color(if active { TEXT } else { MUTED }))
+                                            .color(Color32::from_rgb(0x3A,0x30,0x26)))
                                         .corner_radius(CornerRadius::same(6))
-                                        .fill(if active { ACTIVE_BG } else { CARD2 })
+                                        .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
                                         .stroke(if active { Stroke::new(1.5, Color32::from_rgb(0x8A, 0x91, 0x9C)) } else { Stroke::NONE })
                                         .min_size(Vec2::new(84.0, 44.0));
                                     if ui.add(btn).on_hover_text(*hint).clicked() {
@@ -2477,9 +2479,9 @@ impl App {
                                    ScaffoldAspect::Landscape, ScaffoldAspect::Square] {
                         let active = self.scaffold_aspect == aspect;
                         let btn = egui::Button::new(egui::RichText::new(aspect.label()).size(12.0)
-                                .color(if active { TEXT } else { MUTED }))
+                                .color(Color32::from_rgb(0x3A,0x30,0x26)))
                             .corner_radius(CornerRadius::same(4))
-                            .fill(if active { ACTIVE_BG } else { CARD2 })
+                            .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
                             .stroke(Stroke::NONE);
                         if ui.add(btn).clicked() { self.scaffold_aspect = aspect; }
                     }
@@ -2835,7 +2837,8 @@ impl App {
                 ui.label(egui::RichText::new(format!(
                     "{} original hand-drawn icons — search or pick a category",
                     crate::icons::IconKind::ALL.len())).color(MUTED).small());
-                ui.text_edit_singleline(&mut self.decor_search)
+                ui.add(egui::TextEdit::singleline(&mut self.decor_search)
+                    .hint_text("Search 143 icons (all categories)"))
                     .on_hover_text("Filter icons by name, slug or category");
                 ui.horizontal_wrapped(|ui| {
                     for cat in std::iter::once("All")
@@ -2848,12 +2851,17 @@ impl App {
                 let q = self.decor_search.trim().to_lowercase();
                 let kinds: Vec<crate::icons::IconKind> =
                     crate::icons::IconKind::ALL.into_iter().filter(|k| {
-                        (self.decor_category == "All"
+                        // Search spans all categories (pass 30:
+                        // "dragon" under Terrain used to find none).
+                        (!q.is_empty() || self.decor_category == "All"
                             || k.category() == self.decor_category)
                         && (q.is_empty() || k.name().to_lowercase().contains(&q)
                             || k.slug().contains(&q)
                             || k.category().to_lowercase().contains(&q))
                     }).collect();
+                ui.label(egui::RichText::new(format!(
+                    "{} shown · brush: {}", kinds.len(), self.decor_kind.name()))
+                    .color(MUTED).small());
                 if kinds.is_empty() {
                     ui.label(egui::RichText::new("No icons match.").color(MUTED).small());
                 }
@@ -2867,7 +2875,7 @@ impl App {
                                 Vec2::new(58.0, 46.0), Sense::click());
                             let painter = ui.painter();
                             painter.rect_filled(rect, 6.0,
-                                if active { ACTIVE_BG } else { CARD2 });
+                                if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) });
                             if active {
                                 painter.rect_stroke(rect, 6.0,
                                     Stroke::new(1.5, Color32::from_rgb(0x8A, 0x91, 0x9C)),
@@ -2891,9 +2899,9 @@ impl App {
                             }
                             painter.text(rect.center() + Vec2::new(0.0, 16.0),
                                 egui::Align2::CENTER_CENTER,
-                                kind.name().split(' ').next().unwrap_or(""),
-                                egui::FontId::proportional(10.0),
-                                if active { TEXT } else { MUTED });
+                                kind.name(),
+                                egui::FontId::proportional(if kind.name().len() > 11 { 8.0 } else { 10.0 }),
+                                Color32::from_rgb(0x3A,0x30,0x26));
                             resp.widget_info(|| egui::WidgetInfo::selected(
                                 egui::accesskit::Role::Button, true, active,
                                 format!("Decor icon {}", kind.name())));
@@ -3322,7 +3330,7 @@ impl App {
                         let btn = egui::Button::new(egui::RichText::new(&b.name).size(11.0)
                                 .color(TEXT))
                             .corner_radius(CornerRadius::same(6))
-                            .fill(if active { ACTIVE_BG } else { CARD2 })
+                            .fill(if active { Color32::from_rgb(0xE8,0xDF,0xC8) } else { Color32::from_rgb(0xDD,0xD3,0xBC) })
                             .stroke(Stroke::new(1.0, c32(b.color)));
                         if ui.add(btn).clicked() {
                             self.paint_biome = b.id;
@@ -4116,14 +4124,34 @@ impl App {
                 }
                 self.scene3d_cache = None;
             }
-            for (label, lat) in [("Equatorial", 7.0f32), ("Desert belt", 23.0),
-                                 ("Temperate", 46.0), ("Boreal", 60.0)] {
+            // Presets carry precipitation too (pass 30: Desert
+            // belt at ARE precip made savanna, not desert) and
+            // need a confirm click — they re-derive every biome.
+            for (label, lat, precip) in [("Equatorial", 7.0f32, 150.0),
+                    ("Desert belt", 23.0, 18.0), ("Temperate", 46.0, 58.0),
+                    ("Boreal", 60.0, 42.0)] {
                 if ui.button(label).on_hover_text(
-                    "Set centre latitude + apply to the map climate frame").clicked() {
+                    "Preview climate preset (confirm before biomes change)").clicked() {
                     self.climate_lat = lat;
-                    self.apply_climate_preset(lat as f64);
+                    self.pending_climate_preset = Some((label, lat, precip));
                 }
             }
+        });
+        if let Some((label, lat, precip)) = self.pending_climate_preset {
+            ui.label(egui::RichText::new(format!(
+                "Apply {label} (centre {lat:.0}°, precip {precip:.0}%)? Recomputes temperature and re-derives ALL biomes (hand-painted desert lost; undo available)."))
+                .color(Color32::from_rgb(0xE8, 0xB4, 0x6A)).size(12.0));
+            ui.horizontal(|ui| {
+                if ui.button(format!("Apply {label}")).clicked() {
+                    self.pending_climate_preset = None;
+                    self.apply_climate_preset(lat as f64, precip);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.pending_climate_preset = None;
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
         });
         ui.separator();
     }
@@ -4131,12 +4159,18 @@ impl App {
     /// Climate preset: shift the map lat frame so its centre sits
     /// at `centre_lat`, recompute temperature/precip + biomes
     /// (undoable, via the same path as the World modal).
-    fn apply_climate_preset(&mut self, centre_lat: f64) {
+    fn apply_climate_preset(&mut self, centre_lat: f64, precip: f64) {
         if let Some(map) = &mut self.map {
             let mut w = map.world.clone();
             let span = (w.lat_n - w.lat_s).abs().max(1.0);
             w.lat_n = (centre_lat + span / 2.0).clamp(-89.0, 89.0);
             w.lat_s = (centre_lat - span / 2.0).clamp(-89.0, 89.0);
+            // Unified anchors (pass 30): panel temps = applied
+            // temps. Undo restores the map's previous anchors.
+            w.equator = crate::earth::ZONAL_EQUATOR_C;
+            w.north_pole = crate::earth::ZONAL_POLE_C;
+            w.south_pole = crate::earth::ZONAL_POLE_C;
+            w.precipitation = precip;
             if !w.valid() {
                 self.status = "Climate preset refused (latitude out of range)".into();
                 return;
@@ -4494,16 +4528,10 @@ impl App {
                     .min(rect.height() / oh.max(mh)) * 0.94).clamp(0.02, 5.0);
                 // Centre the overlay bbox (asymmetric around
                 // its anchor), not just the anchor point.
-                let (mut bx0, mut bx1, mut by0, mut by1) =
-                    (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-                // Main polygon only (Alaska would shift the fit).
-                if let Some(poly) = crate::earth::region_km(region)
-                    .into_iter().max_by_key(|p| p.len()) {
-                    for &(x, y) in &poly {
-                        bx0 = bx0.min(x); bx1 = bx1.max(x);
-                        by0 = by0.min(y); by1 = by1.max(y);
-                    }
-                }
+                // Non-inset bbox (Alaska is the corner inset;
+                // Ireland stays in the UK fit).
+                let (bx0, by0, bx1, by1) =
+                    crate::earth::region_bbox_km(region);
                 let bcx = self.compare_centre.0 + (bx0 + bx1) / 2.0 / km;
                 let bcy = self.compare_centre.1 - (by0 + by1) / 2.0 / km;
                 self.offset = Vec2::new(
@@ -4542,7 +4570,11 @@ impl App {
                 && ui.ctx().memory(|m| m.focused().is_none()));
         // Compare overlay drag (pass 27): drag starting inside
         // the outline bbox moves the outline, not the map.
+        // Only Select drags the overlay (pass 30 critic P0):
+        // with a paint/town/decor tool active the drag is an
+        // edit, never both an edit and an overlay move.
         let compare_drag = self.compare_on && !self.view3d_on
+            && self.tool == Tool::Select && !space_pan
             && response.dragged()
             && ui.input(|i| i.pointer.press_origin()).map(|sp| {
                 let mx = ((sp.x - rect.min.x - self.offset.x) / self.zoom) as f64;
@@ -4604,8 +4636,8 @@ impl App {
             }
         }
 
-        // Tool actions
-        if let Some(pos) = response.interact_pointer_pos() {
+        // Tool actions (never while dragging the compare overlay)
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| !compare_drag) {
             let (mx, my) = to_map(pos);
             match self.tool {
                 Tool::Culture if self.placing_culture => {
@@ -5268,7 +5300,9 @@ impl App {
                 let alpha = (self.compare_opacity * 255.0) as u8;
                 let fill = Color32::from_rgba_unmultiplied(230, 90, 60, alpha);
                 let edge = Color32::from_rgba_unmultiplied(255, 220, 200, 235);
-                for (poly, tri_idx) in crate::earth::region_tris(region) {
+                let inset = crate::earth::inset_range(region);
+                for (pi, (poly, tri_idx)) in crate::earth::region_tris(region).iter().enumerate() {
+                    if inset.contains(&pi) { continue; } // corner inset below
                     let pts: Vec<Pos2> = poly.iter()
                         .map(|&(x, y)| to_screen(cx + x / km, cy - y / km))
                         .collect();
@@ -5306,10 +5340,73 @@ impl App {
                     }
                     painter.add(egui::Shape::mesh(mesh));
                 }
+                // Alaska/Hawaii corner inset (pass 30): same
+                // true km scale as the main overlay when it fits
+                // in 38% of canvas width, else shrunk + labelled.
+                if !inset.is_empty() {
+                    let inset_polys = crate::earth::inset_km(region);
+                    let tris: Vec<_> = inset_polys.iter()
+                        .map(|p| (p.clone(), crate::earth::triangulate(p))).collect();
+                    let (mut ix0, mut iy0, mut ix1, mut iy1) =
+                        (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                    // Box sized by Alaska alone; Hawaii (far
+                    // southwest in true position) is placed in
+                    // the box corner, atlas-style.
+                    for &(x, y) in &tris[0].0 {
+                        ix0 = ix0.min(x); iy0 = iy0.min(y);
+                        ix1 = ix1.max(x); iy1 = iy1.max(y);
+                    }
+                    let px_per_km = (zoom as f64 / km).max(1e-6);
+                    let want_w = (ix1 - ix0) * px_per_km;
+                    let max_w = rect.width() as f64 * 0.38;
+                    let shrink = if want_w > max_w { max_w / want_w } else { 1.0 };
+                    let sc = px_per_km * shrink;
+                    let box_w = ((ix1 - ix0) * sc) as f32 + 16.0;
+                    let box_h = ((iy1 - iy0) * sc) as f32 + 30.0;
+                    let origin = Pos2::new(rect.min.x + 12.0, rect.max.y - 44.0 - box_h);
+                    let box_rect = egui::Rect::from_min_size(origin, Vec2::new(box_w, box_h));
+                    painter.rect_filled(box_rect, 6.0,
+                        Color32::from_rgba_unmultiplied(16, 18, 22, 205));
+                    painter.rect_stroke(box_rect, 6.0,
+                        egui::Stroke::new(1.0, Color32::from_gray(90)),
+                        egui::StrokeKind::Inside);
+                    for (ii, _pi) in inset.clone().enumerate() {
+                        let (poly, tri_idx) = &tris[ii];
+                        let (px0, py1) = if ii == 0 { (ix0, iy1) } else {
+                            let (mut a, mut b) = (f64::MAX, f64::MIN);
+                            for &(x, y) in poly { a = a.min(x); b = b.max(y); }
+                            (a, b)
+                        };
+                        let y_off = if ii == 0 { 22.0 }
+                            else { box_h - 8.0 - ((py1 - poly.iter().map(|p| p.1)
+                                .fold(f64::MAX, f64::min)) * sc) as f32 };
+                        let pts: Vec<Pos2> = poly.iter().map(|&(x, y)| Pos2::new(
+                            origin.x + 8.0 + ((x - px0) * sc) as f32,
+                            origin.y + y_off + ((py1 - y) * sc) as f32)).collect();
+                        let mut mesh = egui::Mesh::default();
+                        for tri in tri_idx {
+                            let base = mesh.vertices.len() as u32;
+                            for &i in tri {
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: pts[i], uv: egui::epaint::WHITE_UV, color: fill });
+                            }
+                            mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                        }
+                        painter.add(egui::Shape::mesh(mesh));
+                        let mut closed = pts.clone();
+                        if let Some(&first) = pts.first() { closed.push(first); }
+                        painter.add(egui::Shape::line(closed, egui::Stroke::new(1.4, edge)));
+                    }
+                    painter.text(origin + Vec2::new(8.0, 4.0), egui::Align2::LEFT_TOP,
+                        if shrink < 0.999 {
+                            format!("Alaska + Hawaii inset ×{shrink:.2} (not to scale)")
+                        } else { "Alaska + Hawaii inset (true scale)".into() },
+                        egui::FontId::proportional(11.0), Color32::from_rgb(255, 230, 210));
+                }
                 let (rw, rh) = crate::earth::region_extent_km(region);
                 painter.text(to_screen(cx, cy - crate::earth::region_bbox_km(region).3 / km) + egui::vec2(0.0, -10.0),
                     egui::Align2::CENTER_BOTTOM,
-                    format!("{} · mainland {:.0}×{:.0} km · equal-area", region.name, rw, rh),
+                    format!("{} · {:.0}×{:.0} km · equal-area", region.name, rw, rh),
                     egui::FontId::proportional(13.0),
                     Color32::from_rgb(255, 230, 210));
             }

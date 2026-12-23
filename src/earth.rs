@@ -232,12 +232,16 @@ pub fn region_km(r: &Region) -> Vec<Vec<(f64, f64)>> {
     }).collect()).collect()
 }
 
-/// Mainland bbox in km (largest polygon): (min_x, min_y, max_x,
-/// max_y), y north. Fit/drag/label anchor share this so the
-/// draggable area is the drawn outline, not a centred guess.
+/// Bbox in km of all non-inset polygons (pass 30: largest-only
+/// cropped Ireland out of "UK + Ireland"): (min_x, min_y,
+/// max_x, max_y), y north. Fit/drag/label share this.
 pub fn region_bbox_km(r: &Region) -> (f64, f64, f64, f64) {
     let polys = region_km(r);
-    let main = polys.iter().max_by_key(|p| p.len());
+    let inset = inset_range(r);
+    let main: Vec<&(f64, f64)> = polys.iter().enumerate()
+        .filter(|(i, _)| !inset.contains(i))
+        .flat_map(|(_, p)| p.iter()).collect();
+    let main = if main.is_empty() { None } else { Some(main) };
     let (mut x0, mut y0, mut x1, mut y1) =
         (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     if let Some(poly) = main {
@@ -268,11 +272,12 @@ pub fn region_tris(r: &Region)
 }
 
 pub fn region_extent_km(r: &Region) -> (f64, f64) {
-    // Largest polygon only: USA extent = CONUS (Alaska sits at
-    // its true far-northwest position and would shrink the fit).
+    // Non-inset polygons: USA extent = CONUS (Alaska/Hawaii are
+    // the corner inset); UK extent includes Ireland.
     let polys = region_km(r);
-    let polys = polys.into_iter()
-        .max_by_key(|p| p.len()).into_iter().collect::<Vec<_>>();
+    let inset = inset_range(r);
+    let polys: Vec<_> = polys.into_iter().enumerate()
+        .filter(|(i, _)| !inset.contains(i)).map(|(_, p)| p).collect();
     let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
     for p in polys.iter().flatten() {
         x0 = x0.min(p.0); x1 = x1.max(p.0);
@@ -293,6 +298,15 @@ const TEMP_TABLE: &[(f64, f64)] = &[
     (80.0, -20.0), (90.0, -30.0),
 ];
 
+/// Unified climate anchors (pass 30): the situate panel, globe
+/// zones and climate presets all read this one zonal table.
+/// Presets set the map's equator/pole settings to these values
+/// so the temperature the panel promises is the temperature
+/// set_world actually applies (previously panel said equator
+/// ~26°C while the Azgaar-anchor formula applied 39°C).
+pub const ZONAL_EQUATOR_C: f64 = 26.0;
+pub const ZONAL_POLE_C: f64 = -30.0;
+
 pub fn zonal_temp_c(lat: f64) -> f64 {
     let a = lat.abs().clamp(0.0, 90.0);
     for w in TEMP_TABLE.windows(2) {
@@ -302,6 +316,49 @@ pub fn zonal_temp_c(lat: f64) -> f64 {
         }
     }
     -30.0
+}
+
+/// Sea-level temperature for a map whose climate settings carry
+/// its own equator/pole anchors (Azgaar fields), using the SAME
+/// zonal shape as the panel: shape(|lat|) is the table's
+/// normalised cooling, rescaled between the map's anchors.
+/// With anchors 26/-30 this equals zonal_temp_c exactly.
+pub fn sea_level_temp_c(lat: f64, equator: f64, north_pole: f64, south_pole: f64) -> f64 {
+    let pole = if lat >= 0.0 { north_pole } else { south_pole };
+    let shape = (ZONAL_EQUATOR_C - zonal_temp_c(lat))
+        / (ZONAL_EQUATOR_C - ZONAL_POLE_C);
+    equator + (pole - equator) * shape
+}
+
+/// Polygons drawn as a corner inset instead of at their true
+/// far-away position (pass 30): Alaska/Hawaii sat thousands of
+/// km northwest/southwest of CONUS, so the fit either shrank
+/// CONUS or left them off-screen. Classic atlas inset, labelled
+/// with its scale factor when shrunk.
+pub fn inset_range(r: &Region) -> std::ops::Range<usize> {
+    if r.slug == "usa" { 1..r.polys.len() } else { r.polys.len()..r.polys.len() }
+}
+
+/// Inset polygons projected around their OWN centre (pass 30:
+/// Alaska through the CONUS-centred projection was stretched
+/// beyond recognition). Same equal-area formula, local centre.
+pub fn inset_km(r: &Region) -> Vec<Vec<(f64, f64)>> {
+    const R: f64 = 6371.0;
+    inset_range(r).map(|pi| {
+        let poly = r.polys[pi];
+        let (lon0, lat0) = (poly.iter().map(|p| p.0).sum::<f64>() / poly.len() as f64,
+                            poly.iter().map(|p| p.1).sum::<f64>() / poly.len() as f64);
+        let (lon0, lat0) = (lon0.to_radians(), lat0.to_radians());
+        poly.iter().map(|&(lon, lat)| {
+            let (lon, lat) = (lon.to_radians(), lat.to_radians());
+            let dl = lon - lon0;
+            let denom = 1.0 + lat0.sin() * lat.sin()
+                + lat0.cos() * lat.cos() * dl.cos();
+            let k = (2.0 / denom.max(1e-9)).sqrt();
+            (R * k * lat.cos() * dl.sin(),
+             R * k * (lat0.cos() * lat.sin() - lat0.sin() * lat.cos() * dl.cos()))
+        }).collect()
+    }).collect()
 }
 
 pub fn biome_belt(lat: f64) -> &'static str {
@@ -391,7 +448,7 @@ mod tests {
         let (w, h) = region_extent_km(region("usa").unwrap());
         assert!(w > 4000.0 && h > 2000.0, "{w}x{h}");
         let (w, h) = region_extent_km(region("uk").unwrap());
-        assert!(w > 400.0 && w < 1200.0 && h > 700.0 && h < 1300.0, "{w}x{h}"); // Britain only
+        assert!(w > 700.0 && w < 1400.0 && h > 700.0 && h < 1300.0, "{w}x{h}"); // Britain + Ireland
         // Pass 28 fidelity: dense outlines + polygon area in
         // the right ballpark (equirectangular shoelace).
         for (slug, min_pts) in [("europe", 140), ("usa", 90), ("africa", 60)] {
@@ -471,6 +528,19 @@ mod tests {
         assert_eq!(biome_belt(23.0), "Hot desert / subtropical");
         assert_eq!(biome_belt(50.0), "Temperate forest");
         assert_eq!(biome_belt(-88.0), "Polar ice");
+        // Unified temps: preset anchors reproduce the panel.
+        for lat in [-90.0, -46.0, 0.0, 23.0, 50.0, 90.0] {
+            let t = sea_level_temp_c(lat, ZONAL_EQUATOR_C, ZONAL_POLE_C, ZONAL_POLE_C);
+            assert!((t - zonal_temp_c(lat)).abs() < 1e-9, "{lat}: {t}");
+        }
+        // Azgaar anchors (ARE 39/-20/-17) still hit their poles.
+        assert!((sea_level_temp_c(0.0, 39.0, -20.0, -17.0) - 39.0).abs() < 1e-9);
+        assert!((sea_level_temp_c(90.0, 39.0, -20.0, -17.0) + 20.0).abs() < 1e-9);
+        assert!((sea_level_temp_c(-90.0, 39.0, -20.0, -17.0) + 17.0).abs() < 1e-9);
+        // Alaska/Hawaii are inset, CONUS is not.
+        let usa = region("usa").unwrap();
+        assert_eq!(inset_range(usa), 1..3);
+        assert!(inset_range(region("europe").unwrap()).is_empty());
         // Monotonic cooling poleward.
         let mut prev = f64::MAX;
         for lat in (0..=90).step_by(5) {

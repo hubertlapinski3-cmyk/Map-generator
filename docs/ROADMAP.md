@@ -65,6 +65,8 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Original hand-drawn icon set (20 icons: mountain/snow/hills/conifer/deciduous/cactus/dune/swamp/castle/town/village/port/tower/monastery/compass/ship/dragon/anchor/bridge/ruin — no stock assets), wobbled ink strokes, burg icons by group/coast, Layers toggle, `--icons` contact sheet, v0.25.0 (pass 25)
 - [x] Map generation counter keying terrain/relief/label-grid/3D caches (per-frame O(cells) checksums gone; mark_dirty! macro at every mutation site), async 15-colour heightmap export (Arc snapshot, worker, cancel-before-rename), synthetic keyboard/modal focus test driving ui_inner (found+fixed ?-close under focused button), Azgaar version ceiling 1.163.x + unrecognised-version warning + save re-warn, v0.23.0 (pass 23)
 
+- [x] Final critic tear-apart + fixes (pass 30): compare overlay drag only in Select tool (was painting while dragging outline), CLI `--render/--render3d/--compare/--icons/--palette-sheet` in==out guards, Alaska/Hawaii corner inset in GUI + CLI compare (own-centre projection, labelled shrink; Ireland back in UK fit), unified climate temperatures (one zonal table: panel = globe zones = preset-applied, presets set equator 26°C/poles −30°C + precipitation + confirm step before biome re-derive), icon picker parchment tiles/full labels/search-all-categories/count+brush readout, final screenshots, v0.30.0
+
 ## Next candidates (in value order)
 
 - [ ] Burg citadel/walls flags; river widthFactor; route split/join

@@ -2505,8 +2505,11 @@ impl MapData {
                 let (x, y) = self.grid_points[i];
                 let _ = x;
                 let lat = w.lat_at(y, self.height);
-                let pole = if lat >= 0.0 { w.north_pole } else { w.south_pole };
-                let sea = w.equator + (pole - w.equator) * (lat.abs() / 90.0).powf(1.25);
+                // Unified zonal shape (pass 30): same table the
+                // climate-situate panel shows, rescaled between
+                // this map's equator/pole anchors.
+                let sea = crate::earth::sea_level_temp_c(
+                    lat, w.equator, w.north_pole, w.south_pole);
                 let h = self.grid_heights.get(i).copied().unwrap_or(0.0);
                 let lapse = if h > SEA_LEVEL { (h - SEA_LEVEL) * 0.22 } else { 0.0 };
                 self.grid_temp[i] = (sea - lapse).round();
@@ -7000,7 +7003,7 @@ mod tests {
         let (changed, lo, hi) = m.set_world(w, true, false).unwrap();
         assert_eq!(changed, 0);
         assert_eq!(biomes_before, m.cells.iter().map(|c| c.biome).collect::<Vec<_>>());
-        assert!(hi < 20.0 && lo < 0.0, "colder world {lo}..{hi}");
+        assert!(hi < 24.0 && lo < 5.0, "colder world {lo}..{hi}"); // unified zonal shape (pass 30)
         // Invalid coords refused, world unchanged.
         let mut bad = m.world.clone(); bad.lat_n = 10.0;
         assert!(m.set_world(bad, false, false).is_none());

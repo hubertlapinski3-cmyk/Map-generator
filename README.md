@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.29, pass 29 — 143 original hand-drawn icons, searchable categorized picker; pass 28 equal-area outlines + decor 3D/search + exact climate globe):
+Working now (v0.30, pass 30 — final critic fixes: Alaska/Hawaii inset, unified climate temps, compare-drag gating, CLI in==out guards, readable icon picker; pass 29: 143 original hand-drawn icons):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -82,6 +82,18 @@ Working now (v0.29, pass 29 — 143 original hand-drawn icons, searchable catego
   Wellington palette rendering blue-ocean exact (passes 17–18).
   The pass-19 submap file is save/reload-verified locally;
   its Azgaar reload verification is pending
+- Real-world compare: Europe/USA/Africa/etc outlines (simplified
+  after Natural Earth, public domain) at true scale, 50% transparent,
+  draggable (Select tool), Alaska/Hawaii corner inset (labelled
+  shrink), CLI `--compare`; climate situate: latitude slider with
+  zonal temperature + biome belt vs Equator/Sahara/South Pole
+  references, climate-zone globe, presets (confirm + precipitation)
+  applying the same unified zonal temperatures the panel shows
+  (equator 26°C, poles −30°C)
+- 143 original hand-drawn icons (terrain/settlements/nature/
+  creatures/magic/items/weapons/travel/resources/symbols; no
+  stock/game-icons paths copied), searchable picker, place/move/
+  delete decor (FG-only sidecar), `--icons` contact sheets
 - World editor: climate (equator/pole temperatures, precipitation,
   winds) + coordinates (lat/lon frame, map size/shifts), optional
   temperature/precipitation recompute and opt-in biome re-derivation

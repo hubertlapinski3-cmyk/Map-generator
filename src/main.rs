@@ -115,6 +115,7 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::FAILURE;
             };
+            if same_path(path, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             match map::MapData::load(&PathBuf::from(path))
                 .map_err(|e| e.to_string())
                 .and_then(|m| {
@@ -644,6 +645,7 @@ fn main() -> ExitCode {
             let (Some(path), Some(out), Some(mode_s)) = (args.get(1), args.get(2), args.get(3)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if same_path(path, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             let climate = mode_s == "climate";
             let Some(mode) = view3d::Mode3d::from_str(
                 if climate { "globe" } else { mode_s }) else {
@@ -672,6 +674,7 @@ fn main() -> ExitCode {
             let (Some(path), Some(out), Some(slug)) = (args.get(1), args.get(2), args.get(3)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if same_path(path, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             match map::MapData::load(&PathBuf::from(path)) {
                 Ok(m) => match render::render_compare(&m, slug, 0.5,
                     args.get(4).map(|v| v == "are-over").unwrap_or(false)) {
@@ -688,6 +691,7 @@ fn main() -> ExitCode {
             let (Some(path), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if same_path(path, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             match map::MapData::load(&PathBuf::from(path)) {
                 Ok(m) => {
                     let img = icons::contact_sheet(&m.name,
@@ -701,7 +705,7 @@ fn main() -> ExitCode {
                         let stem = p.file_stem().unwrap_or_default().to_string_lossy();
                         let cat_path = p.with_file_name(format!(
                             "{stem}-{}.png", cat.to_lowercase()));
-                        let _ = sheet.save(&cat_path);
+                        if let Err(e) = sheet.save(&cat_path) { eprintln!("warning: category sheet {}: {e}", cat_path.display()); }
                     }
                     match img.save(out) {
                         Ok(()) => { println!("wrote {out} + 10 category sheets ({} icons)", icons::IconKind::ALL.len()); ExitCode::SUCCESS }
@@ -715,6 +719,7 @@ fn main() -> ExitCode {
             let (Some(path), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if same_path(path, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             match map::MapData::load(&PathBuf::from(path)) {
                 Ok(m) => {
                     let (tw, th) = (420u32, 640u32);

@@ -986,8 +986,9 @@ pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
     // fully visible around it (Europe vs ARE).
     // Overlay bbox in atlas coords (asymmetric around centre).
     let (mut bx0, mut bx1, mut by0, mut by1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for poly in crate::earth::region_km(region) {
-        for &(x, y) in &poly {
+    for (pi, poly) in crate::earth::region_km(region).iter().enumerate() {
+        if crate::earth::inset_range(region).contains(&pi) { continue; }
+        for &(x, y) in poly {
             let px = margin + (cx + x / km) * scale;
             let py = top + (cy - y / km) * scale;
             bx0 = bx0.min(px); bx1 = bx1.max(px);
@@ -1003,7 +1004,9 @@ pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
     let mut img = RgbImage::from_pixel(w, h, Rgb([0xE8, 0xE2, 0xD2]));
     image::imageops::overlay(&mut img, &atlas, ox as i64, oy as i64);
     let pt = |x: f64, y: f64| (ox + margin + x * scale, oy + top + y * scale);
-    for poly in crate::earth::region_km(region) {
+    let inset = crate::earth::inset_range(region);
+    for (pi, poly) in crate::earth::region_km(region).iter().enumerate() {
+        if inset.contains(&pi) { continue; } // corner inset below
         let pts: Vec<(f64, f64)> = poly.iter()
             .map(|&(x, y)| pt(cx + x / km, cy - y / km)).collect();
         // 50% fill: blend inside the polygon bbox.
@@ -1050,6 +1053,49 @@ pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
                 .map(|&(x, y)| pt(x, y)).collect();
             fill_polygon(&mut img, &poly, [240, 232, 210]);
         }
+    }
+    // Alaska/Hawaii corner inset (pass 30), same shrink rule
+    // as the GUI: true scale if it fits in 38% width.
+    if !inset.is_empty() {
+        let polys = crate::earth::inset_km(region);
+        let (mut ix0, mut iy0, mut ix1, mut iy1) =
+            (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &(x, y) in &polys[0] {
+            ix0 = ix0.min(x); iy0 = iy0.min(y);
+            ix1 = ix1.max(x); iy1 = iy1.max(y);
+        }
+        let px_per_km = scale / km;
+        let want_w = (ix1 - ix0) * px_per_km;
+        let max_w = img.width() as f64 * 0.38;
+        let shrink = if want_w > max_w { max_w / want_w } else { 1.0 };
+        let sc = px_per_km * shrink;
+        let bw = ((ix1 - ix0) * sc) as u32 + 16;
+        let bh = ((iy1 - iy0) * sc) as u32 + 34;
+        let (ox2, oy2) = (12u32, img.height().saturating_sub(bh + 12));
+        for y in oy2..(oy2 + bh).min(img.height()) {
+            for x in ox2..(ox2 + bw).min(img.width()) {
+                img.put_pixel(x, y, Rgb([16, 18, 22]));
+            }
+        }
+        for (ii, pi) in inset.clone().enumerate() {
+            let (px0, py0, py1) = if ii == 0 { (ix0, iy0, iy1) } else {
+                let (mut a, mut b, mut c) = (f64::MAX, f64::MAX, f64::MIN);
+                for &(x, y) in &polys[ii] { a = a.min(x); b = b.min(y); c = c.max(y); }
+                (a, b, c)
+            };
+            let y_off = if ii == 0 { 26.0 }
+                else { bh as f64 - 8.0 - (py1 - py0) * sc };
+            let _ = pi; let pts: Vec<(f64, f64)> = polys[ii].iter().map(|&(x, y)| (
+                ox2 as f64 + 8.0 + (x - px0) * sc,
+                oy2 as f64 + y_off + (py1 - y) * sc)).collect();
+            fill_polygon(&mut img, &pts, [230, 90, 60]);
+            for w in pts.windows(2) { line_w(&mut img, w[0], w[1], [255, 220, 200], 1.2); }
+        }
+        crate::labels::draw_scene_label(&mut img,
+            &if shrink < 0.999 {
+                format!("Alaska + Hawaii inset x{shrink:.2} (not to scale)")
+            } else { "Alaska + Hawaii inset (true scale)".into() },
+            (ox2 as f64 + bw as f64 / 2.0, oy2 as f64 + 14.0));
     }
     Some(img)
 }
