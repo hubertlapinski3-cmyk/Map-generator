@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.33, pass 33 — creator: blank-ocean maps + Paint Coast height-level brush (deep ocean→peaks, raise/lower/smooth/flatten, coastline rebuild preserving entities), guided first run (doodle / blank ocean / ARE), label density tiers, dark tool rail; Germany built from scratch as the creator test (`--make-germany-test`, docs/germany-from-scratch.png); pass 32: icons + country compare):
+Working now (v0.34, pass 34 — Azgaar States Overview fix: new kingdoms save complete economy/meaning/coa records (salesTax crash), lasso fill + erase-to-sea creator modes, after-paint next-steps + whole-map climate/biome recompute prompt; pass 33 — creator: blank-ocean maps + Paint Coast height-level brush (deep ocean→peaks, raise/lower/smooth/flatten, coastline rebuild preserving entities), guided first run (doodle / blank ocean / ARE), label density tiers, dark tool rail; Germany built from scratch as the creator test (`--make-germany-test`, docs/germany-from-scratch.png); pass 32: icons + country compare):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)

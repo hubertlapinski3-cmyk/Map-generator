@@ -117,6 +117,8 @@ pub struct App {
     creator_level: usize,
     creator_amount: f32,
     coast_stroke: Vec<(f64, f64)>,
+    /// New land painted: offer climate/biome recompute (pass 34).
+    creator_climate_prompt: bool,
     show_new_blank: bool,
     pending_blank: bool,
     blank_name: String,
@@ -407,6 +409,7 @@ impl App {
             creator_level: 4, // Plains
             creator_amount: 6.0,
             coast_stroke: Vec::new(),
+            creator_climate_prompt: std::env::var_os("FG_COAST_PROMPT").is_some(),
             show_new_blank: std::env::var_os("FG_NEW_BLANK").is_some(),
             pending_blank: false,
             blank_name: "New World".into(),
@@ -616,6 +619,7 @@ impl App {
             Ok(map) => {
                 self.status = format!("Sample loaded: {} — paint a border, then Save.", map.name);
                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                 self.path = None;
                 self.after_load();
             }
@@ -662,6 +666,7 @@ impl App {
                     )
                 };
                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                 self.path = Some(path.clone());
                 self.after_load();
                 self.load_decor_sidecar(&path);
@@ -981,6 +986,7 @@ impl App {
             Ok(map) => {
                 self.status = format!("New blank world '{}' — {} land cells. Create a kingdom and paint.", map.name, map.land_cells());
                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                 self.path = None;
                 self.heightmap = None;
                 self.heightmap_texture = None;
@@ -1023,6 +1029,7 @@ impl App {
                     "Blank ocean '{}' {:.0}x{:.0} at {:.2} km/px — Paint Coast (K): pick a land level and draw your continent.",
                     map.name, map.width, map.height, map.distance_scale);
                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                 self.path = None;
                 self.show_welcome = false;
                 self.show_new_blank = false;
@@ -1200,6 +1207,7 @@ impl App {
                 let snap = map.snapshot_full();
                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                 self.map = Some(new_map);
+                self.creator_climate_prompt = false;
                 // Keep any unapplied climate draft open on the
                 // transformed map instead of discarding it silently.
                 mark_dirty!(self);
@@ -1233,6 +1241,7 @@ impl App {
                 let snap = map.snapshot_full();
                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                 self.map = Some(new_map);
+                self.creator_climate_prompt = false;
                 self.path = None;
                 self.world_draft = None;
                 mark_dirty!(self);
@@ -1260,6 +1269,7 @@ impl App {
     }
 
     fn do_undo(&mut self) {
+        self.creator_climate_prompt = false;
         self.commit_title_session();
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
@@ -1281,6 +1291,7 @@ impl App {
     }
 
     fn do_redo(&mut self) {
+        self.creator_climate_prompt = false;
         self.commit_title_session();
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.redo.pop()) {
@@ -2781,6 +2792,7 @@ impl App {
                         match MapData::load(&auto) {
                             Ok(map) => {
                                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                                 self.path = Some(path.clone());
                                 self.after_load();
                                 if !self.load_decor_sidecar(&auto) {
@@ -2854,6 +2866,7 @@ impl App {
                         match MapData::load(&auto) {
                             Ok(map) => {
                                 self.map = Some(map);
+                self.creator_climate_prompt = false;
                                 self.path = None;
                                 self.after_load();
                                 self.load_decor_sidecar(&auto);
@@ -3044,14 +3057,49 @@ impl App {
                     .color(MUTED).small());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    for mode in [CreatorMode::SetLevel, CreatorMode::Raise, CreatorMode::Lower,
+                    for mode in [CreatorMode::SetLevel, CreatorMode::LassoFill, CreatorMode::Erase,
+                                 CreatorMode::Raise, CreatorMode::Lower,
                                  CreatorMode::Flatten, CreatorMode::Smooth] {
                         if ui.selectable_label(self.creator_mode == mode, mode.label()).clicked() {
                             self.creator_mode = mode;
                         }
                     }
                 });
-                if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten) {
+            if self.tool == Tool::Coastline {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(
+                    "Lasso fill: draw a closed outline, release to flatten everything inside to the picked level (sea level erases it; Esc cancels). Erase to sea: brush land back to ocean.\nNext steps: 1 Paint Kingdom (create one in the inspector) · 2 Place Towns · 3 Edit Rivers / Routes · 4 Paint Culture/Biome.")
+                    .color(MUTED).small());
+                if self.creator_climate_prompt {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(
+                        "New land has the old climate/biomes. Recompute temperature, precipitation and biomes for the WHOLE map? (Overwrites painted biomes everywhere; undoable.)")
+                        .strong().small());
+                    ui.horizontal(|ui| {
+                        if ui.button("Recompute climate + biomes").clicked() {
+                            if let Some(map) = &mut self.map {
+                                let snap = map.snapshot();
+                                let world = map.world.clone();
+                                if let Some((changed, lo, hi)) = map.set_world(world, true, true) {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    mark_dirty!(self);
+                                    self.terrain_cache = None;
+                                    self.relief_cache = None;
+                                    self.scene3d_cache = None;
+                                    self.grid3d_cache = None;
+                                    self.status = format!(
+                                        "Climate recomputed ({lo:.0}–{hi:.0}°C), {changed} biome cells re-derived — next: Paint Kingdom, then Place Towns");
+                                }
+                            }
+                            self.creator_climate_prompt = false;
+                        }
+                        if ui.button("Later").clicked() {
+                            self.creator_climate_prompt = false;
+                        }
+                    });
+                }
+            }
+                if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten | CreatorMode::LassoFill) {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("HEIGHT LEVEL").color(MUTED).size(12.0).strong());
                     for pair in MapData::HEIGHT_LEVELS.iter().enumerate()
@@ -5009,10 +5057,12 @@ impl App {
                             self.creator_amount as f64,
                             self.brush as f64);
                         let snap = map.snapshot_full();
-                        let (old_towns, old_rivers, old_routes) = (
+                        let (old_towns, old_rivers, old_routes, old_land) = (
                             map.active_burgs().count(), map.active_rivers().count(),
-                            map.active_routes().count());
-                        match map.creator_stroke(&stroke, radius, mode, level, amount) {
+                            map.active_routes().count(), map.land_cells());
+                        if mode == CreatorMode::LassoFill && stroke.len() < 3 {
+                            self.status = "Lasso fill: draw a closed outline around the area, then release".into();
+                        } else { match map.creator_stroke(&stroke, radius, mode, level, amount) {
                             Ok((new_map, changed, rebuilt)) => {
                                 if changed > 0 {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
@@ -5029,8 +5079,14 @@ impl App {
                                     let dropped = (old_towns as i64 - towns as i64).max(0)
                                         + (old_rivers as i64 - map.active_rivers().count() as i64).max(0)
                                         + (old_routes as i64 - map.active_routes().count() as i64).max(0);
+                                    if land > old_land { self.creator_climate_prompt = true; }
+                                    let next = if kingdoms == 0 {
+                                        " — next: create a kingdom (inspector), Paint Kingdom, Place Towns"
+                                    } else if towns == 0 {
+                                        " — next: Place Towns, then Edit Rivers"
+                                    } else { "" };
                                     self.status = format!(
-                                        "Coastline stroke: {changed} grid points, {land} land cells, {kingdoms} kingdoms, {towns} towns{}{} — Undo restores",
+                                        "Coastline stroke: {changed} grid points, {land} land cells, {kingdoms} kingdoms, {towns} towns{}{}{next} — Undo restores",
                                         if rebuilt { " (pack rebuilt)" } else { "" },
                                         if dropped > 0 { format!(", {dropped} town/river/route dropped") } else { String::new() });
                                     self.selected_burg = self.selected_burg
@@ -5047,7 +5103,7 @@ impl App {
                                 }
                             }
                             Err(e) => self.status = format!("Coastline stroke refused: {e}"),
-                        }
+                        } }
                     }
                 }
                 Tool::Fill => {
@@ -6157,13 +6213,26 @@ impl App {
 
         // Coastline stroke ghost: translucent level-coloured band.
         if self.tool == Tool::Coastline && !self.coast_stroke.is_empty() {
-            let level_h = MapData::HEIGHT_LEVELS[self.creator_level].1;
+            let level_h = if self.creator_mode == CreatorMode::Erase { 8.0 }
+                else { MapData::HEIGHT_LEVELS[self.creator_level].1 };
             let col = c32(crate::render::terrain_color(level_h));
             let pts: Vec<Pos2> = self.coast_stroke.iter().map(|&(x, y)| to_screen(x, y)).collect();
-            for pair in pts.windows(2) {
-                painter.line_segment([pair[0], pair[1]],
-                    Stroke::new((self.brush * 2.0 * zoom).max(2.0),
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)));
+            if self.creator_mode == CreatorMode::LassoFill {
+                // Closed outline preview (fill happens on release).
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]],
+                        Stroke::new(2.0, Color32::WHITE));
+                }
+                if pts.len() > 2 {
+                    painter.line_segment([*pts.last().unwrap(), pts[0]],
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255,255,255,160)));
+                }
+            } else {
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]],
+                        Stroke::new((self.brush * 2.0 * zoom).max(2.0),
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)));
+                }
             }
             for p in pts {
                 painter.circle_filled(p, (self.brush * zoom).max(2.0),
@@ -6171,7 +6240,8 @@ impl App {
             }
         }
         // Brush preview
-        if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome | Tool::Coastline) {
+        if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome)
+            || (self.tool == Tool::Coastline && self.creator_mode != CreatorMode::LassoFill) {
             if let Some(pos) = response.hover_pos() {
                 painter.circle_stroke(pos, self.brush * zoom, Stroke::new(1.5, Color32::WHITE));
                 painter.circle_stroke(pos, self.brush * zoom, Stroke::new(0.7, Color32::from_gray(40)));

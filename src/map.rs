@@ -271,11 +271,12 @@ impl Transform {
 
 /// Creator brush modes (pass 33).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreatorMode { SetLevel, Raise, Lower, Flatten, Smooth }
+pub enum CreatorMode { SetLevel, Raise, Lower, Flatten, Smooth, LassoFill, Erase }
 impl CreatorMode {
     pub fn label(self) -> &'static str {
         match self { Self::SetLevel => "Set level", Self::Raise => "Raise",
-            Self::Lower => "Lower", Self::Flatten => "Flatten", Self::Smooth => "Smooth" }
+            Self::Lower => "Lower", Self::Flatten => "Flatten", Self::Smooth => "Smooth",
+            Self::LassoFill => "Lasso fill", Self::Erase => "Erase to sea" }
     }
 }
 
@@ -1485,7 +1486,10 @@ impl MapData {
             raw_states.push(serde_json::json!({
                 "i": nid, "name": "", "fullName": "", "formName": "Kingdom", "form": "Kingdom",
                 "color": "#888888", "capital": 0, "center": 0, "culture": 0,
-                "expansionism": 1, "type": "Generic", "coa": {}, "tags": [],
+                "expansionism": 1, "type": "Generic",
+                "coa": {"t1": "argent", "shield": "heater"}, "tags": [],
+                "meaning": {"pattern": "root-land", "tokens": ["land", "realm"], "origin": "generic"},
+                "economy": default_state_economy(), "pole": [0, 0],
                 "diplomacy": vec!["Neutral"; max_sid + 1],
                 "military": [], "provinces": [], "alert": 0,
                 "neighbors": [], "urban": 0, "rural": 0, "burgs": 0, "area": 0, "cells": 0
@@ -1549,6 +1553,70 @@ impl MapData {
                         entry["center"] = Value::from(cap.cell);
                         entry["culture"] = Value::from(cap.culture);
                     }
+                }
+            }
+        }
+        for entry in raw_states.iter_mut() {
+            let Some(obj) = entry.as_object_mut() else { continue };
+            let id = obj.get("i").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let known = self.states.iter().any(|st| st.id == id);
+            if id != 0 && !known && obj.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                // Orphan stub: tombstone rather than crash-shaped.
+                *obj = serde_json::json!({"i": id, "removed": true}).as_object().unwrap().clone();
+                continue;
+            }
+            if self.states.iter().find(|st| st.id == id).map(|st| st.removed).unwrap_or(false) {
+                continue; // tombstoned below
+            }
+            // Repair absent AND null/corrupt values; keep valid ones.
+            if !obj.get("economy").map(|v| v.is_object()).unwrap_or(false) {
+                obj.insert("economy".into(), if id == 0 {
+                    let mut e = default_state_economy();
+                    e["salesTax"] = serde_json::json!(0); e["pollTax"] = serde_json::json!(0);
+                    e["marketFee"] = serde_json::json!(0); e["tariffs"] = serde_json::json!([]);
+                    e
+                } else { default_state_economy() });
+            }
+            if let Some(eco) = obj.get_mut("economy").and_then(|v| v.as_object_mut()) {
+                let def = default_state_economy();
+                for (k, v) in def.as_object().unwrap() {
+                    let bad = match eco.get(k) {
+                        None => true,
+                        Some(slot) => (v.is_number() && !slot.is_number())
+                            || (v.is_array() && !slot.is_array())
+                            || (v.is_object() && !slot.is_object()),
+                    };
+                    if bad { eco.insert(k.clone(), v.clone()); }
+                    if let (Some(slot), Some(dv)) = (eco.get_mut(k).and_then(|x| x.as_object_mut()), v.as_object()) {
+                        for (k2, v2) in dv {
+                            if !slot.get(k2).map(|x| x.is_number()).unwrap_or(false) {
+                                slot.insert(k2.clone(), v2.clone());
+                            }
+                        }
+                    }
+                }
+                if id == 0 && !eco.get("tariffs").map(|v| v.is_array()).unwrap_or(false) {
+                    eco.insert("tariffs".into(), serde_json::json!([]));
+                }
+            }
+            if id != 0 {
+                if !obj.get("meaning").map(|v| v.is_object()).unwrap_or(false) {
+                    obj.insert("meaning".into(), serde_json::json!(
+                        {"pattern": "root-land", "tokens": ["land", "realm"], "origin": "generic"}));
+                }
+                if !obj.get("coa").map(|v| v.is_object()).unwrap_or(false) {
+                    obj.insert("coa".into(), serde_json::json!({}));
+                }
+                if let Some(coa) = obj.get_mut("coa").and_then(|v| v.as_object_mut()) {
+                    coa.entry("t1").or_insert_with(|| Value::String("argent".into()));
+                    coa.entry("shield").or_insert_with(|| Value::String("heater".into()));
+                }
+                for (k, v) in [("alert", serde_json::json!(0)), ("tags", serde_json::json!([])),
+                               ("military", serde_json::json!([])), ("provinces", serde_json::json!([])),
+                               ("neighbors", serde_json::json!([])), ("pole", serde_json::json!([0, 0])),
+                               ("culture", serde_json::json!(0)), ("center", serde_json::json!(0)),
+                               ("capital", serde_json::json!(0)), ("expansionism", serde_json::json!(1))] {
+                    if obj.get(k).map(|x| x.is_null()).unwrap_or(true) { obj.insert(k.into(), v); }
                 }
             }
         }
@@ -2616,6 +2684,9 @@ impl MapData {
     pub fn creator_stroke(&self, points: &[(f64, f64)], radius: f64,
                           mode: CreatorMode, target: f64, amount: f64)
         -> Result<(MapData, usize, bool)> {
+        if mode == CreatorMode::LassoFill {
+            return self.creator_fill_polygon(points, target);
+        }
         if points.is_empty() || !radius.is_finite() || radius <= 0.0 {
             return Err(MapError::Format("creator stroke: no points or bad radius".into()));
         }
@@ -2651,6 +2722,8 @@ impl MapData {
             let new_h = match mode {
                 CreatorMode::SetLevel => h + (target.clamp(0.0, 100.0) - h) * f,
                 CreatorMode::Flatten => h + (target.clamp(0.0, 100.0) - h) * (0.35 + 0.65 * f),
+                CreatorMode::Erase => if h > 8.0 { h + (8.0 - h) * (f * 1.8).min(1.0) } else { h },
+                CreatorMode::LassoFill => h, // handled above
                 CreatorMode::Raise => h + amount.abs() * f,
                 CreatorMode::Lower => h - amount.abs() * f,
                 CreatorMode::Smooth => {
@@ -6511,6 +6584,22 @@ fn parse_label_subgroup_pct(line: Option<&str>) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// Azgaar state economy defaults (shape copied from ARE records;
+/// values are modest defaults in ARE's observed range — Azgaar recomputes on its own edits,
+/// but States Overview crashes if the object is absent).
+fn default_state_economy() -> Value {
+    serde_json::json!({
+        "salesTax": 0.05, "pollTax": 0.05, "marketFee": 10,
+        "adjustments": [],
+        "budget": {"court": 10, "administration": 25, "infrastructure": 10,
+                   "military": 40, "corruption": 25},
+        "collected": 0,
+        "spent": {"court": 0, "administration": 0, "infrastructure": 0, "military": 0},
+        "pocketed": 0, "treasury": 0,
+        "tariffs": [{"states": "all", "goods": "all", "rate": 0.05}]
+    })
+}
+
 fn parse_states(line: &str) -> Result<Vec<State>> {
     Ok(json_array(line)?
         .iter()
@@ -7070,6 +7159,56 @@ mod tests {
         assert!(MapData::blank_ocean(10.0, 900.0, "x", 1.0).is_err());
         assert!(MapData::blank_ocean(720.0, 900.0, "x", 0.0).is_err());
         assert!(m.creator_stroke(&[], 10.0, CreatorMode::Raise, 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn new_kingdom_record_complete_for_azgaar() {
+        // Pass 34: Germany-from-scratch crashed Azgaar States
+        // Overview (economy.salesTax undefined). A kingdom created
+        // in FG must save with every field ARE kingdoms carry.
+        let m = MapData::blank_ocean(720.0, 900.0, "Scratch", 1.0).unwrap();
+        // Lasso fill a continent, erase a bite back to sea.
+        let (mut m, changed, rebuilt) = m.creator_stroke(
+            &[(200.0,300.0),(520.0,300.0),(520.0,620.0),(200.0,620.0)],
+            10.0, CreatorMode::LassoFill, 32.0, 0.0).unwrap();
+        assert!(changed > 50 && rebuilt && m.land_cells() > 100);
+        let land = m.land_cells();
+        let (m2, _, rebuilt) = m.creator_stroke(&[(520.0,460.0)], 90.0,
+            CreatorMode::Erase, 0.0, 0.0).unwrap();
+        assert!(rebuilt && m2.land_cells() < land);
+        m = m2;
+        let gid = m.create_state("Testland".into(), [0x88,0x99,0x66], None);
+        assert!(gid != 0);
+        m.paint(360.0, 460.0, 400.0, gid);
+        let burg = m.add_burg(360.0, 460.0, "Capital".into()).unwrap();
+        assert!(m.set_capital(burg));
+        let out = std::env::temp_dir().join("fantasy-generator-new-kingdom.map");
+        m.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let states: Value = text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.as_array().map(|a| a.iter().any(|e|
+                e.get("fullName").is_some())).unwrap_or(false))
+            .expect("states record");
+        let are_keys = ["alert","area","burgs","capital","cells","center","coa",
+            "color","culture","diplomacy","economy","expansionism","form",
+            "formName","fullName","i","meaning","military","name","neighbors",
+            "pole","provinces","rural","tags","type","urban"];
+        for e in states.as_array().unwrap() {
+            let eco = &e["economy"];
+            assert!(eco["salesTax"].is_number(), "salesTax missing: {e}");
+            for k in ["pollTax","marketFee","adjustments","budget","collected",
+                      "spent","pocketed","treasury","tariffs"] {
+                assert!(!eco[k].is_null(), "economy.{k} missing");
+            }
+            for k in ["court","administration","infrastructure","military","corruption"] {
+                assert!(eco["budget"][k].is_number(), "budget.{k}");
+            }
+            if e["i"].as_u64() != Some(0) {
+                for k in are_keys { assert!(!e[k].is_null(), "state field {k} missing"); }
+                assert!(e["coa"]["shield"].is_string());
+            }
+        }
     }
 
     #[test]
