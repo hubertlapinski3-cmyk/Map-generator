@@ -220,9 +220,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     crate::render::line_w(img,(cx-7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
     crate::render::line_w(img,(cx+7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
     // Scale bar: choose round km
-    let target_units = 140.0;
-    let km_raw = target_units * map.distance_scale;
-    let km = [10.0,25.0,50.0,100.0,200.0,250.0,500.0].into_iter().min_by(|a,b| (a-km_raw).abs().partial_cmp(&(b-km_raw).abs()).unwrap()).unwrap();
+    let km = crate::render::nice_distance(170.0 / scale.max(0.01) * map.distance_scale);
     let bar_units = km / map.distance_scale.max(0.001);
     let (bx, by) = (margin*1.2, ih as f64 - margin*0.95);
     let bw = bar_units * scale;
@@ -237,7 +235,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     crate::render::line_w(img,(bx,by),(bx,by+6.0),INK,0.8);
     crate::render::line_w(img,(bx+bw,by),(bx+bw,by+6.0),INK,0.8);
     draw_text(img,LabelFont::Garamond,&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
-    draw_text(img,LabelFont::Garamond,&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,LabelFont::Garamond,&crate::render::format_distance(km / 2.0, &map.distance_unit),bx+bw/2.0,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,LabelFont::Garamond,&crate::render::format_distance(km, &map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
     if layers.legend {
         let gf = LabelFont::Garamond;
@@ -451,6 +450,50 @@ pub fn draw_caption(img: &mut RgbImage, title: &str, readout: &str) {
     }
 }
 
+/// Scene label (graticule/comparison) on dark 3D background.
+pub fn draw_scene_label(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
+    draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1, 16.0, 0.0,
+        [235, 240, 248], Some([16, 20, 26]));
+}
+/// Scale bar bottom-left for 3D PNGs: alternating segments,
+/// 0 / half / full labels (pass 24).
+pub fn draw_scale_bar_dark(img: &mut RgbImage, px: f64, label: &str) {
+    let (bx, by) = (28.0f64, img.height() as f64 - 64.0);
+    let bw = px.clamp(20.0, img.width() as f64 - 80.0);
+    for i in 0..4 {
+        let col = if i % 2 == 0 { [240, 236, 224] } else { [40, 44, 52] };
+        for y in by as u32..(by + 7.0) as u32 {
+            for x in (bx + bw * i as f64 / 4.0) as u32..(bx + bw * (i + 1) as f64 / 4.0) as u32 {
+                if x < img.width() && y < img.height() { img.put_pixel(x, y, Rgb(col)); }
+            }
+        }
+    }
+    crate::render::line_w(img, (bx, by), (bx + bw, by), [240, 236, 224], 1.0);
+    crate::render::line_w(img, (bx, by + 7.0), (bx + bw, by + 7.0), [240, 236, 224], 1.0);
+    draw_text_halo(img, LabelFont::Garamond, "0", bx, by - 12.0, 15.0, 0.0,
+        [235, 240, 248], Some([16, 20, 26]));
+    draw_text_halo(img, LabelFont::Garamond, label, bx + bw, by - 12.0, 15.0, 0.0,
+        [235, 240, 248], Some([16, 20, 26]));
+}
+pub fn draw_scene_label_dark(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
+    draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1, 19.0, 0.0,
+        [58, 48, 38], Some([243, 236, 218]));
+}
+pub fn draw_scale_bar_light(img: &mut RgbImage, px: f64, label: &str) {
+    let (bx, by) = (28.0f64, img.height() as f64 - 34.0);
+    for i in 0..4 {
+        let col = if i % 2 == 0 { [58, 48, 38] } else { [243, 236, 218] };
+        for y in by as u32..(by + 7.0) as u32 {
+            for x in (bx + px * i as f64 / 4.0) as u32..(bx + px * (i + 1) as f64 / 4.0) as u32 {
+                if x < img.width() && y < img.height() { img.put_pixel(x, y, Rgb(col)); }
+            }
+        }
+    }
+    draw_text_halo(img, LabelFont::Garamond, "0", bx, by - 12.0, 15.0, 0.0,
+        [58, 48, 38], Some([243, 236, 218]));
+    draw_text_halo(img, LabelFont::Garamond, label, bx + px, by - 12.0, 15.0, 0.0,
+        [58, 48, 38], Some([243, 236, 218]));
+}
 pub fn draw_dot_label(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
     {
         draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1 - 12.0, 15.0, 0.0,

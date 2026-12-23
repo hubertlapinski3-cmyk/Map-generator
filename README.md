@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.23, pass 23 — generation-counter caches, async heightmap export, synthetic keyboard/modal test, Azgaar 1.163 version handling):
+Working now (v0.25, passes 24–25 — polished Earth globe + scale bars everywhere, original hand-drawn icon set; pass 23 generation-counter caches/async heightmap export/synthetic keyboard test):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)

@@ -4843,17 +4843,16 @@ impl MapData {
         }
         let ly = ly0 + (legend_rows - 1.0).max(0.0) * 18.0;
         // Nice-number scale bar that fits the panel at any scale.
-        let target = 160.0 * self.distance_scale;
-        let nice = [1.0,2.0,5.0,10.0,20.0,25.0,50.0,100.0,200.0,250.0,500.0,1000.0,2000.0,5000.0,10000.0,20000.0,50000.0,100000.0]
-            .into_iter().min_by(|a,b| (a-target).abs().partial_cmp(&(b-target).abs()).unwrap()).unwrap();
+        let nice = crate::render::nice_distance(170.0 * self.distance_scale);
         let bar_units = nice / self.distance_scale.max(0.000_001);
         let bx = 40.0 + w - bar_units;
         o.push_str(&format!(
             "<g stroke=\"#2b261e\"><rect x=\"{bx:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"5\" fill=\"#2b261e\"/><rect x=\"{:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"5\" fill=\"#faf7ee\"/></g>\n",
             ly + 14.0, bar_units / 2.0, bx + bar_units / 2.0, ly + 14.0, bar_units / 2.0));
         o.push_str(&format!(
-            "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"11\" fill=\"#2b261e\">{} {}</text>\n",
-            bx + bar_units / 2.0, ly + 32.0, nice as i64, Self::esc(&self.distance_unit)));
+            "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"11\" fill=\"#2b261e\">{}{}</text>\n",
+            bx + bar_units / 2.0, ly + 32.0,
+            Self::esc(&crate::render::format_distance(nice, &self.distance_unit)), ""));
         o.push_str("</svg>\n");
         o
     }

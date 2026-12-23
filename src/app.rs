@@ -416,6 +416,10 @@ impl App {
             Some(path) => app.open(path),
             None => app.load_sample(),
         }
+        if std::env::var("FG_MEASURE").is_ok() {
+            app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
+            app.tool = Tool::Measure;
+        }
         // Unsaved-scaffold recovery from a previous session? Only on
         // a plain launch — never interrupt an explicit file open.
         if !had_initial {
@@ -1749,7 +1753,7 @@ impl App {
                         });
                     }
                     if ui.selectable_label(self.view3d_on, "3D")
-                        .on_hover_text("3D visualisation: atlas / true scale / globe / cross-section")
+                        .on_hover_text("3D visualisation: atlas / true scale / globe")
                         .clicked() {
                         self.view3d_on = !self.view3d_on;
                     }
@@ -3634,6 +3638,8 @@ impl App {
                 changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
                 changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
             });
+            ui.checkbox(&mut self.layers.hand_icons,
+                "Hand-drawn icons (castle/town/port, inked relief)");
             if self.layers.relief {
                 // Density/size edit the map (saved to Azgaar style
                 // options); regenerate rewrites the stored relief
@@ -3743,8 +3749,9 @@ impl App {
         ui.add_space(4.0);
         ui.label(egui::RichText::new("3D VIEW").color(MUTED).size(12.0).strong());
         ui.horizontal(|ui| {
+            // Surface only (Hubert): cross-section hidden.
             for (mode, short) in [(Mode3d::Atlas, "Atlas"), (Mode3d::TrueScale, "True"),
-                                  (Mode3d::Globe, "Globe"), (Mode3d::CrossSection, "Section")] {
+                                  (Mode3d::Globe, "Globe")] {
                 if ui.selectable_label(self.view3d.mode == mode, short)
                     .on_hover_text(mode.label()).clicked() {
                     self.view3d.mode = mode;
@@ -3763,11 +3770,18 @@ impl App {
         if ui.add(egui::Slider::new(&mut el, 5.0..=85.0).text("Light elevation")).changed() {
             self.view3d.light_elevation = el as f64;
         }
-        if self.view3d.mode == Mode3d::CrossSection {
-            let mut sy = self.view3d.section_y as f32;
-            if ui.add(egui::Slider::new(&mut sy, 0.02..=0.98).text("Section latitude (N→S)")).changed() {
-                self.view3d.section_y = sy as f64;
-            }
+        if self.view3d.mode == Mode3d::Globe {
+            ui.horizontal(|ui| {
+                if ui.button("Whole Earth").clicked() {
+                    self.view3d.zoom = 1.0; self.view3d.pan = (0.0, 0.0);
+                    self.view3d.yaw = -0.5; self.view3d.pitch = 0.95;
+                }
+                if ui.button(format!("Zoom to {}", self.map.as_ref().map(|m| m.name.clone()).unwrap_or_default())).clicked() {
+                    self.view3d.zoom = 7.0; self.view3d.pan = (0.0, 0.0);
+                }
+            });
+            ui.label(egui::RichText::new("Earth Ø 12,742 km · circumference 40,075 km")
+                .color(MUTED).size(12.0));
         }
         ui.horizontal(|ui| {
             for (cm, label) in [(ColourMode::Terrain, "Terrain"),
@@ -3834,7 +3848,7 @@ impl App {
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                self.view3d.zoom = (self.view3d.zoom * (1.0 + scroll as f64 * 0.0015)).clamp(0.2, 8.0);
+                self.view3d.zoom = (self.view3d.zoom * (1.0 + scroll as f64 * 0.0015)).clamp(0.2, 40.0);
             }
         }
         let Some(map) = &self.map else {
@@ -3921,6 +3935,27 @@ impl App {
                 painter.text(pos + egui::vec2(0.0, -10.0), egui::Align2::CENTER_BOTTOM,
                     label, egui::FontId::proportional(12.0), Color32::from_rgb(240, 236, 224));
             }
+        }
+        for (pos, text) in &scene.labels {
+            painter.text(egui::pos2(rect.min.x + pos.0 as f32, rect.min.y + pos.1 as f32),
+                egui::Align2::CENTER_CENTER, text,
+                egui::FontId::proportional(12.0), Color32::from_rgb(235, 240, 248));
+        }
+        // Scale bar bottom-left (pass 24).
+        {
+            let bw = scene.scale_bar.1 as f32;
+            let bx = rect.min.x + 24.0;
+            let by = rect.max.y - 52.0;
+            for i in 0..4 {
+                let col = if i % 2 == 0 { Color32::from_rgb(240, 236, 224) } else { Color32::from_rgb(40, 44, 52) };
+                painter.rect_filled(egui::Rect::from_min_size(
+                    egui::pos2(bx + bw * i as f32 / 4.0, by), egui::vec2(bw / 4.0, 6.0)), 0.0, col);
+            }
+            painter.text(egui::pos2(bx, by - 10.0), egui::Align2::CENTER_CENTER, "0",
+                egui::FontId::proportional(11.0), Color32::from_rgb(235, 240, 248));
+            painter.text(egui::pos2(bx + bw, by - 10.0), egui::Align2::CENTER_CENTER,
+                &scene.scale_bar.2, egui::FontId::proportional(11.0),
+                Color32::from_rgb(235, 240, 248));
         }
         // Compass: projected north.
         let n0 = egui::pos2(rect.min.x + scene.north.0.0 as f32, rect.min.y + scene.north.0.1 as f32);
@@ -4702,7 +4737,29 @@ impl App {
             burgs.sort_by(|a, b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
             for burg in burgs {
                 let pos = to_screen(burg.x, burg.y);
-                if burg.capital {
+                if self.layers.hand_icons && zoom > 0.32 {
+                    let kind = crate::icons::burg_icon(map, burg);
+                    let size = if burg.capital { 26.0 } else { 16.0 } * zoom.clamp(0.55, 1.6);
+                    painter.circle_filled(pos, size * 0.52,
+                        Color32::from_rgba_unmultiplied(250, 247, 238, 215));
+                    let (segs, discs) = crate::icons::glyph(kind);
+                    for (i, (a, b)) in segs.iter().enumerate() {
+                        let pieces = crate::icons::wobble(*a, *b,
+                            (burg.id as u64).wrapping_mul(2654435761)
+                                ^ (i as u64).wrapping_mul(0x9E37));
+                        for (p, q) in pieces {
+                            painter.line_segment([
+                                pos + Vec2::new(p.0 as f32 * size, p.1 as f32 * size),
+                                pos + Vec2::new(q.0 as f32 * size, q.1 as f32 * size)],
+                                Stroke::new(1.4, c32(kind.ink())));
+                        }
+                    }
+                    for (c, rad) in discs {
+                        painter.circle_filled(
+                            pos + Vec2::new(c.0 as f32 * size, c.1 as f32 * size),
+                            rad as f32 * size, c32(kind.ink()));
+                    }
+                } else if burg.capital {
                     painter.circle_filled(pos, 5.0, Color32::from_rgb(250, 247, 238));
                     painter.circle_filled(pos, 3.2, Color32::from_rgb(25, 22, 18));
                     painter.circle_filled(pos, 1.3, Color32::from_rgb(250, 247, 238));
@@ -4868,10 +4925,16 @@ impl App {
         // Measure overlay
         if self.measure.len() >= 2 {
             for pair in self.measure.windows(2) {
-                painter.line_segment(
-                    [to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1)],
-                    Stroke::new(2.0, Color32::WHITE),
-                );
+                let (a, b) = (to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1));
+                painter.line_segment([a, b], Stroke::new(2.0, Color32::WHITE));
+                let seg_km = ((pair[1].0 - pair[0].0).powi(2)
+                    + (pair[1].1 - pair[0].1).powi(2)).sqrt() * map.distance_scale;
+                let mid = a + (b - a) * 0.5;
+                painter.rect_filled(egui::Rect::from_center_size(mid, egui::vec2(76.0, 18.0)),
+                    4.0, Color32::from_rgba_unmultiplied(16, 18, 22, 210));
+                painter.text(mid, egui::Align2::CENTER_CENTER,
+                    crate::render::format_distance(seg_km, &map.distance_unit),
+                    egui::FontId::proportional(12.0), Color32::WHITE);
             }
         }
         for &(x, y) in &self.measure {
@@ -4946,11 +5009,10 @@ impl App {
         painter.line_segment([compass + Vec2::new(-4.0, -4.0), compass + Vec2::new(0.0, -13.0)], Stroke::new(1.2, Color32::from_gray(45)));
         painter.line_segment([compass + Vec2::new(4.0, -4.0), compass + Vec2::new(0.0, -13.0)], Stroke::new(1.2, Color32::from_gray(45)));
         painter.text(compass + Vec2::new(0.0, -24.0), egui::Align2::CENTER_CENTER, "N", cinzel(12.0), Color32::from_gray(45));
-        let km_raw = 140.0 * map.distance_scale;
-        let km = [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0]
-            .into_iter()
-            .min_by(|a, b| (a - km_raw).abs().partial_cmp(&(b - km_raw).abs()).unwrap())
-            .unwrap();
+        // Dynamic: round distance nearest ~170 screen px at
+        // current zoom (was fixed choice, bar shrank/grew).
+        let km = crate::render::nice_distance(
+            170.0 / zoom.max(0.01) as f64 * map.distance_scale);
         let bar_w = (km / map.distance_scale.max(0.001)) as f32 * zoom;
         let bar_y = rect.max.y - 24.0;
         let bar_x = rect.min.x + 24.0;

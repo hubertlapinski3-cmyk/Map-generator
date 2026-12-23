@@ -56,6 +56,28 @@ pub const PALETTES: &[Palette] = &[
         land_high_low: hexes!(0x914B1E, 0xB46937, 0xE6A546, 0xEBC846, 0xF5E696, 0xA0B95F, 0x5FAF2D, 0x00552D),
         water_shallow_deep: hexes!(0xC8E6EB, 0x82D2F5, 0x0A91EB) },
 ];
+/// Round scale-bar distance nearest `target` (1/2/2.5/5 x 10^n),
+/// shared by every scale bar: 2D editor, atlas PNG/SVG, 3D,
+/// palettes, submap (pass 24 — scale everywhere).
+pub fn nice_distance(target: f64) -> f64 {
+    if !target.is_finite() || target <= 0.0 { return 100.0; }
+    let mag = 10f64.powf(target.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag)
+        .min_by(|a, b| (a - target).abs().partial_cmp(&(b - target).abs()).unwrap())
+        .unwrap()
+}
+pub fn format_distance(v: f64, unit: &str) -> String {
+    if v >= 1000.0 {
+        let s = format!("{:.0}", v);
+        let mut out = String::new();
+        for (i, c) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+            out.push(c);
+        }
+        format!("{out} {unit}")
+    } else if v.fract() == 0.0 { format!("{v:.0} {unit}") }
+    else { format!("{v:.1} {unit}") }
+}
 pub fn palette(idx: usize) -> &'static Palette {
     &PALETTES[idx.min(PALETTES.len() - 1)]
 }
@@ -248,11 +270,14 @@ pub struct Layers {
     pub relief_size: f64,
     pub kingdom_alpha: f64,
     pub label_style: LabelStyle,
+    /// Hand-drawn icon style (pass 25): wobbled ink relief +
+    /// castle/town/port burg icons instead of dots.
+    pub hand_icons: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default(), hand_icons: true }
     }
 }
 
@@ -277,7 +302,7 @@ fn disc_blend(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3], alph
     }
 }
 
-fn disc(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3]) {
+pub fn disc(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3]) {
     let (w, h) = (img.width() as i32, img.height() as i32);
     let r2 = r * r;
     let y0 = ((cy - r).floor() as i32).max(0);
@@ -616,9 +641,16 @@ fn draw_relief(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, ma
         let ink = icon.kind.ink();
         let (segs, discs) = glyphs.entry((icon.kind as u8, icon.variant))
             .or_insert_with(|| relief_glyph(icon.kind, icon.variant));
-        for (a, b) in segs.iter() {
-            line_w(img, (cx + a.0 * s, cy + a.1 * s), (cx + b.0 * s, cy + b.1 * s),
-                   ink, 0.72 * scale.max(0.55));
+        for (i, (a, b)) in segs.iter().enumerate() {
+            let seed = ((icon.x * 131.0 + icon.y * 17.0) as u64)
+                ^ (i as u64).wrapping_mul(0x9E37);
+            let pieces = if layers.hand_icons {
+                crate::icons::wobble(*a, *b, seed)
+            } else { vec![(*a, *b)] };
+            for (p, q) in pieces {
+                line_w(img, (cx + p.0 * s, cy + p.1 * s), (cx + q.0 * s, cy + q.1 * s),
+                       ink, if layers.hand_icons { 0.9 } else { 0.72 } * scale.max(0.55));
+            }
         }
         for (c, rad) in discs.iter() {
             disc(img, cx + c.0 * s, cy + c.1 * s, rad * s, ink);
@@ -802,7 +834,14 @@ pub fn render_image_progress(map: &MapData, layers: Layers, scale: f64, atlas: b
     if layers.towns {
         for burg in map.active_burgs() {
             let (x,y) = pt(burg.x, burg.y);
-            if burg.capital {
+            if layers.hand_icons && scale >= 0.45 {
+                let kind = crate::icons::burg_icon(map, burg);
+                let size = if burg.capital { 28.0 } else { 16.0 } * scale.max(0.55);
+                // Pale halo disc so ink reads over terrain.
+                disc(&mut img, x, y, size * 0.52, [250, 247, 238]);
+                crate::icons::draw_icon(&mut img, kind, x, y, size,
+                    kind.ink(), true, burg.id as u64 * 2654435761);
+            } else if burg.capital {
                 disc(&mut img, x, y, 5.2*scale.max(0.7), [250,247,238]);
                 disc(&mut img, x, y, 3.4*scale.max(0.7), [25,22,18]);
                 disc(&mut img, x, y, 1.4*scale.max(0.7), [250,247,238]);
@@ -877,6 +916,16 @@ pub fn relative_luminance(c: [u8; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nice_distance_rounds_to_scale_bar_values() {
+        assert_eq!(nice_distance(140.0), 100.0);
+        assert_eq!(nice_distance(180.0), 200.0);
+        assert_eq!(nice_distance(260.0), 250.0);
+        assert_eq!(nice_distance(3200.0), 2500.0);
+        assert_eq!(nice_distance(0.0), 100.0);
+        assert_eq!(format_distance(12742.0, "km"), "12,742 km");
+        assert_eq!(format_distance(2.5, "km"), "2.5 km");
+    }
     #[test]
     fn gui_ocean_is_tempered_but_labels_stay_legible() {
         let ocean = relative_luminance(OCEAN);
