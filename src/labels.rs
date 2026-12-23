@@ -1,0 +1,117 @@
+//! Atlas labels for PNG export: Cinzel (SIL OFL 1.1, see assets/fonts/OFL.txt),
+//! halo text, collision declutter, title cartouche, scale bar, compass.
+use crate::map::MapData;
+use crate::render::Layers;
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use image::{Rgb, RgbImage};
+
+const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
+const INK: [u8;3] = [43,38,30];
+const HALO: [u8;3] = [246,241,226];
+
+fn font() -> Option<FontRef<'static>> { FontRef::try_from_slice(CINZEL).ok() }
+
+pub fn text_width(f: &FontRef, text: &str, px: f32, tracking: f32) -> f32 {
+    let sf = f.as_scaled(PxScale::from(px));
+    text.chars().map(|c| sf.h_advance(f.glyph_id(c)) + tracking).sum()
+}
+
+fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: bool) {
+    let w = text_width(f, text, px, tracking) as f64;
+    let sf = f.as_scaled(PxScale::from(px));
+    let mut x = cx - w/2.0;
+    let baseline = cy + (sf.ascent() + sf.descent()) as f64 / 2.0;
+    for ch in text.chars() {
+        let gid = f.glyph_id(ch);
+        let glyph = gid.with_scale_and_position(PxScale::from(px), ab_glyph::point(x as f32, baseline as f32));
+        if let Some(outlined) = f.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let passes: &[(i32,i32,[u8;3])] = if halo {
+                &[(-2,0,HALO),(2,0,HALO),(0,-2,HALO),(0,2,HALO),(-1,-1,HALO),(1,1,HALO),(-1,1,HALO),(1,-1,HALO),(0,0,color)]
+            } else { &[(0,0,color)] };
+            for &(dx,dy,col) in passes {
+                outlined.draw(|gx, gy, cov| {
+                    if cov < 0.25 { return; }
+                    let px_ = bounds.min.x as i32 + gx as i32 + dx;
+                    let py_ = bounds.min.y as i32 + gy as i32 + dy;
+                    if px_ >= 0 && py_ >= 0 && (px_ as u32) < img.width() && (py_ as u32) < img.height() {
+                        let old = img.get_pixel(px_ as u32, py_ as u32).0;
+                        let a = cov as f64;
+                        img.put_pixel(px_ as u32, py_ as u32, Rgb([
+                            (old[0] as f64*(1.0-a)+col[0] as f64*a) as u8,
+                            (old[1] as f64*(1.0-a)+col[1] as f64*a) as u8,
+                            (old[2] as f64*(1.0-a)+col[2] as f64*a) as u8]));
+                    }
+                });
+            }
+        }
+        x += (sf.h_advance(gid) + tracking) as f64;
+    }
+}
+
+struct Placed { x: f64, y: f64, w: f64, h: f64 }
+fn collides(placed: &[Placed], x: f64, y: f64, w: f64, h: f64) -> bool {
+    placed.iter().any(|p| (p.x-x).abs() < (p.w+w)/2.0 && (p.y-y).abs() < (p.h+h)/2.0)
+}
+
+pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
+    let Some(f) = font() else { return };
+    let pt = |x: f64, y: f64| (margin + x*scale, top + y*scale);
+    // Frame
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    for t in 0..2 {
+        for x in 10+t..iw-10-t { img.put_pixel(x as u32,(10+t) as u32,Rgb(INK)); img.put_pixel(x as u32,(ih-11-t) as u32,Rgb(INK)); }
+        for y in 10+t..ih-10-t { img.put_pixel((10+t) as u32,y as u32,Rgb(INK)); img.put_pixel((iw-11-t) as u32,y as u32,Rgb(INK)); }
+    }
+    // Title
+    let title_px = (44.0*scale.max(0.6)) as f32;
+    draw_text(img, &f, &map.name.to_uppercase(), iw as f64/2.0, top*0.48, title_px, title_px*0.22, INK, false);
+    // Compass
+    let (cx, cy) = (iw as f64 - margin*1.15, top*0.55);
+    draw_text(img, &f, "N", cx, cy-30.0*scale.max(0.6), (20.0*scale.max(0.6)) as f32, 0.0, INK, false);
+    crate::render::line_w(img,(cx,cy+22.0*scale.max(0.6)),(cx,cy-18.0*scale.max(0.6)),INK,1.4);
+    crate::render::line_w(img,(cx-7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
+    crate::render::line_w(img,(cx+7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
+    // Scale bar: choose round km
+    let target_units = 140.0;
+    let km_raw = target_units * map.distance_scale;
+    let km = [10.0,25.0,50.0,100.0,200.0,250.0,500.0].into_iter().min_by(|a,b| (a-km_raw).abs().partial_cmp(&(b-km_raw).abs()).unwrap()).unwrap();
+    let bar_units = km / map.distance_scale.max(0.001);
+    let (bx, by) = (margin*1.2, ih as f64 - margin*0.75);
+    let bw = bar_units * scale;
+    for i in 0..4 {
+        let col = if i%2==0 { INK } else { HALO };
+        for y in by as u32..(by+6.0) as u32 { for x in (bx+bw*i as f64/4.0) as u32..(bx+bw*(i+1) as f64/4.0) as u32 {
+            if x < img.width() && y < img.height() { img.put_pixel(x,y,Rgb(col)); }
+        }}
+    }
+    draw_text(img,&f,&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,&f,&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+
+    if !layers.labels { return; }
+    let mut placed: Vec<Placed> = Vec::new();
+    // Kingdom labels at pole/centroid
+    for s in map.active_states() {
+        if let Some((x,y)) = map.state_centroid(s.id) {
+            let (sx,sy) = pt(x,y);
+            let px = (30.0*scale.max(0.55)) as f32;
+            let name = s.name.to_uppercase();
+            let w = text_width(&f,&name,px,px*0.18) as f64;
+            draw_text(img,&f,&name,sx,sy,px,px*0.18,[38,32,26],true);
+            placed.push(Placed{x:sx,y:sy,w:w+10.0,h:px as f64+8.0});
+        }
+    }
+    // Capitals then towns, declutter
+    let mut burgs: Vec<_> = map.active_burgs().collect();
+    burgs.sort_by(|a,b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
+    for b in burgs {
+        if !b.capital && scale < 0.85 { continue; }
+        let (sx,sy) = pt(b.x,b.y);
+        let px = if b.capital { (19.0*scale.max(0.55)) as f32 } else { (14.0*scale.max(0.55)) as f32 };
+        let w = text_width(&f,&b.name,px,0.5) as f64;
+        let (lx,ly) = (sx + w/2.0 + 9.0, sy);
+        if collides(&placed,lx,ly,w,px as f64) && !b.capital { continue; }
+        draw_text(img,&f,&b.name,lx,ly,px,0.5,INK,true);
+        placed.push(Placed{x:lx,y:ly,w,h:px as f64});
+    }
+}

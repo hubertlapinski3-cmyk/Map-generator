@@ -6,6 +6,7 @@
 //! layout as final.
 
 mod app;
+mod labels;
 mod map;
 mod render;
 

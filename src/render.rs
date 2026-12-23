@@ -53,11 +53,14 @@ pub struct Layers {
     pub labels: bool,
     pub borders: bool,
     pub cultures: bool,
+    pub biomes: bool,
+    pub provinces: bool,
+    pub kingdom_alpha: f64,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, kingdom_alpha: 0.38 }
     }
 }
 
@@ -113,103 +116,131 @@ fn line(img: &mut RgbImage, a: (f64, f64), b: (f64, f64), color: [u8; 3]) {
     }
 }
 
+pub fn line_w(img: &mut RgbImage, a: (f64,f64), b: (f64,f64), color: [u8;3], r: f64) {
+    let steps = (((b.0-a.0).powi(2)+(b.1-a.1).powi(2)).sqrt() as usize).max(1);
+    for i in 0..=steps { let t=i as f64/steps as f64; disc(img, a.0+(b.0-a.0)*t, a.1+(b.1-a.1)*t, r, color); }
+}
+pub fn dashed_line(img: &mut RgbImage, a: (f64,f64), b: (f64,f64), color: [u8;3], dash: f64) {
+    let len=((b.0-a.0).powi(2)+(b.1-a.1).powi(2)).sqrt();
+    let steps=(len as usize).max(1);
+    for i in 0..=steps { let t=i as f64/steps as f64; if (t*len/dash)%2.0<1.0 { disc(img,a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t,0.9,color); } }
+}
+/// Shared Voronoi edge between two cells (common polygon vertices).
+pub fn shared_edge(a: &crate::map::Cell, b: &crate::map::Cell) -> Option<((f64,f64),(f64,f64))> {
+    let mut common: Vec<(f64,f64)> = Vec::new();
+    for &p in &a.polygon {
+        if b.polygon.iter().any(|&q| (p.0-q.0).abs()<0.6 && (p.1-q.1).abs()<0.6)
+            && !common.iter().any(|&q| (p.0-q.0).abs()<0.6 && (p.1-q.1).abs()<0.6) {
+            common.push(p);
+        }
+    }
+    if common.len()>=2 { Some((common[0],common[1])) } else { None }
+}
+
 /// Render the map to a PNG at `scale` pixels per map unit.
 pub fn render_png(map: &MapData, layers: Layers, scale: f64, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let w = (map.width * scale).ceil() as u32;
-    let h = (map.height * scale).ceil() as u32;
-    let mut img = RgbImage::from_pixel(w, h, Rgb(WATER[1]));
+    let img = render_image(map, layers, scale, true);
+    img.save(out)?;
+    Ok(())
+}
 
-    let state_color = |id: u32| {
-        map.states.iter().find(|s| s.id == id).map(|s| s.color).unwrap_or([160, 160, 160])
-    };
-
-    if layers.terrain || layers.kingdoms {
-        let r = map.spacing * 0.98 * scale;
-        for cell in &map.cells {
-            if !cell.is_land() {
-                continue;
-            }
-            let mut color = if layers.terrain { terrain_color(cell.height) } else { WATER[2] };
-            if layers.kingdoms && cell.is_land() && cell.state != 0 {
-                color = blend(color, state_color(cell.state), 0.28);
-            }
-            if cell.polygon.len() >= 3 {
-                let poly: Vec<(f64, f64)> =
-                    cell.polygon.iter().map(|&(x, y)| (x * scale, y * scale)).collect();
-                fill_polygon(&mut img, &poly, color);
-            } else {
-                disc(&mut img, cell.x * scale, cell.y * scale, r, color);
-            }
+pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> RgbImage {
+    let margin = if atlas { 46.0 * scale.max(0.6) } else { 0.0 };
+    let top = if atlas { 74.0 * scale.max(0.6) } else { 0.0 };
+    let w = (map.width * scale + margin * 2.0).ceil() as u32;
+    let h = (map.height * scale + margin + top).ceil() as u32;
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0xF3, 0xED, 0xDC]));
+    let pt = |x: f64, y: f64| (margin + x * scale, top + y * scale);
+    // Sea panel
+    let (sx, sy) = pt(0.0, 0.0);
+    for y in sy as u32..(sy + map.height * scale) as u32 {
+        for x in sx as u32..(sx + map.width * scale) as u32 {
+            if x < w && y < h { img.put_pixel(x, y, Rgb(WATER[0])); }
         }
     }
-    if layers.cultures {
-        let palette: [[u8; 3]; 8] = [
-            [200, 120, 120], [120, 200, 140], [120, 150, 220], [220, 190, 110],
-            [180, 130, 210], [110, 200, 200], [220, 150, 90], [160, 200, 110],
-        ];
-        let r = map.spacing * 0.98 * scale;
-        for cell in &map.cells {
-            if cell.is_land() && cell.culture != 0 {
-                let poly: Vec<(f64, f64)> =
-                    cell.polygon.iter().map(|&(x, y)| (x * scale, y * scale)).collect();
-                fill_polygon(&mut img, &poly, palette[(cell.culture as usize) % 8]);
+    let state_color = |id: u32| map.states.iter().find(|s| s.id == id).map(|s| s.color).unwrap_or([160,160,160]);
+    // Water depth bands + land
+    for cell in &map.cells {
+        if cell.polygon.len() < 3 { continue; }
+        let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
+        if !cell.is_land() {
+            if layers.terrain {
+                let near_land = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
+                let near_coast = cell.neighbors.iter().any(|&n| map.cells[n].neighbors.iter().any(|&m| map.cells[m].is_land()));
+                let col = if near_land { WATER[2] } else if near_coast { WATER[1] } else { WATER[0] };
+                fill_polygon(&mut img, &poly, col);
             }
+            continue;
         }
+        let mut color = if layers.terrain { terrain_color(cell.height) } else { WATER[2] };
+        if layers.biomes {
+            if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) { color = blend(color, b.color, 0.72); }
+        } else if layers.cultures && cell.culture != 0 {
+            if let Some(c) = map.cultures.iter().find(|c| c.id == cell.culture) { color = blend(color, c.color, 0.62); }
+        } else if layers.provinces && cell.province != 0 {
+            if let Some(pr) = map.provinces.iter().find(|p| p.id == cell.province) { color = blend(color, pr.color, 0.55); }
+        } else if layers.kingdoms && cell.state != 0 {
+            color = blend(color, state_color(cell.state), layers.kingdom_alpha);
+        }
+        fill_polygon(&mut img, &poly, color);
     }
-    if layers.borders {
+    // Coast + kingdom borders as shared Voronoi edges
+    if layers.borders || layers.terrain {
         for (i, cell) in map.cells.iter().enumerate() {
-            if !cell.is_land() || cell.state == 0 {
-                continue;
-            }
             for &n in &cell.neighbors {
-                if n <= i {
-                    continue;
-                }
+                if n <= i { continue; }
                 let other = &map.cells[n];
-                if other.is_land() && other.state != 0 && other.state != cell.state {
-                    let mx = (cell.x + other.x) / 2.0 * scale;
-                    let my = (cell.y + other.y) / 2.0 * scale;
-                    disc(&mut img, mx, my, 1.4, [45, 40, 35]);
+                let coast = cell.is_land() != other.is_land();
+                let border = layers.borders && cell.is_land() && other.is_land()
+                    && cell.state != 0 && other.state != 0 && cell.state != other.state;
+                let prov = layers.provinces && cell.is_land() && other.is_land()
+                    && cell.province != 0 && other.province != 0 && cell.province != other.province;
+                if !coast && !border && !prov { continue; }
+                if let Some((a,b)) = shared_edge(cell, other) {
+                    let (a,b) = (pt(a.0,a.1), pt(b.0,b.1));
+                    if coast {
+                        line_w(&mut img, a, b, [70,90,105], 1.1*scale.max(0.7));
+                    } else if border {
+                        line_w(&mut img, a, b, [245,240,225], 2.0*scale.max(0.7));
+                        line_w(&mut img, a, b, [52,44,36], 1.05*scale.max(0.7));
+                    } else if prov {
+                        line_w(&mut img, a, b, [90,80,70], 0.7);
+                    }
                 }
             }
         }
     }
     if layers.routes {
         for route in &map.routes {
-            let color = if route.group == "searoutes" { [90, 120, 180] } else { [120, 85, 50] };
+            let sea = route.group == "searoutes";
+            let color = if sea { [80,110,170] } else { [122,84,48] };
             for pair in route.points.windows(2) {
-                line(&mut img, (pair[0].0 * scale, pair[0].1 * scale), (pair[1].0 * scale, pair[1].1 * scale), color);
+                dashed_line(&mut img, pt(pair[0].0,pair[0].1), pt(pair[1].0,pair[1].1), color, if sea {7.0} else {5.0});
             }
         }
     }
     if layers.rivers {
         for river in &map.rivers {
-            let pts: Vec<(f64, f64)> = river
-                .cells
-                .iter()
-                .filter_map(|&c| map.cells.get(c))
-                .map(|c| (c.x * scale, c.y * scale))
-                .collect();
-            for pair in pts.windows(2) {
-                line(&mut img, pair[0], pair[1], [60, 110, 190]);
-            }
+            let pts: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
+            let r = if river.length > 90.0 { 1.5 } else { 1.0 };
+            for pair in pts.windows(2) { line_w(&mut img, pair[0], pair[1], [52,102,186], r*scale.max(0.7)); }
         }
     }
     if layers.towns {
         for burg in map.active_burgs() {
-            let (r, color) = if burg.capital { (3.2, [0, 0, 0]) } else { (1.6, [40, 40, 40]) };
-            disc(&mut img, burg.x * scale, burg.y * scale, r, color);
+            let (x,y) = pt(burg.x, burg.y);
+            if burg.capital {
+                disc(&mut img, x, y, 5.2*scale.max(0.7), [250,247,238]);
+                disc(&mut img, x, y, 3.4*scale.max(0.7), [25,22,18]);
+                disc(&mut img, x, y, 1.4*scale.max(0.7), [250,247,238]);
+            } else {
+                disc(&mut img, x, y, 2.4*scale.max(0.7), [250,247,238]);
+                disc(&mut img, x, y, 1.5*scale.max(0.7), [45,40,34]);
+            }
         }
     }
-    // Scale bar: 100 map units, bottom-left. Compass: north arrow, top-right.
-    let bar_y = h as f64 - 18.0;
-    line(&mut img, (18.0, bar_y), (18.0 + 100.0 * scale, bar_y), [30, 30, 30]);
-    line(&mut img, (18.0, bar_y - 5.0), (18.0, bar_y + 5.0), [30, 30, 30]);
-    line(&mut img, (18.0 + 100.0 * scale, bar_y - 5.0), (18.0 + 100.0 * scale, bar_y + 5.0), [30, 30, 30]);
-    let (cx, cy) = (w as f64 - 34.0, 40.0);
-    line(&mut img, (cx, cy + 22.0), (cx, cy - 22.0), [30, 30, 30]);
-    line(&mut img, (cx - 6.0, cy - 12.0), (cx, cy - 24.0), [30, 30, 30]);
-    line(&mut img, (cx + 6.0, cy - 12.0), (cx, cy - 24.0), [30, 30, 30]);
-    img.save(out)?;
-    Ok(())
+    if atlas {
+        crate::labels::draw_atlas(&mut img, map, layers, scale, margin, top);
+    }
+    img
 }

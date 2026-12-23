@@ -89,6 +89,24 @@ pub struct Route {
 pub struct Culture {
     pub id: u32,
     pub name: String,
+    pub color: [u8; 3],
+    pub removed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Province {
+    pub id: u32,
+    pub name: String,
+    pub color: [u8; 3],
+    pub state: u32,
+    pub removed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Biome {
+    pub id: u32,
+    pub name: String,
+    pub color: [u8; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +119,7 @@ pub struct Cell {
     pub state: u32,
     pub culture: u32,
     pub biome: u32,
+    pub province: u32,
     pub burg: u32,
     pub population: f64,
     pub neighbors: Vec<usize>,
@@ -125,6 +144,10 @@ pub struct MapData {
     pub states: Vec<State>,
     pub burgs: Vec<Burg>,
     pub cultures: Vec<Culture>,
+    pub provinces: Vec<Province>,
+    pub biomes: Vec<Biome>,
+    pub distance_scale: f64,
+    pub distance_unit: String,
     pub rivers: Vec<River>,
     pub routes: Vec<Route>,
     pub cells: Vec<Cell>,
@@ -132,6 +155,8 @@ pub struct MapData {
     lines: Vec<String>,
     raw_states: Vec<Value>,
     raw_burgs: Vec<Value>,
+    raw_cultures: Vec<Value>,
+    culture_line: usize,
     grid_heights: Vec<f64>,
     grid_h_line: usize,
     state_line: usize,
@@ -307,7 +332,12 @@ impl MapData {
         }
 
         // Entities.
+        let raw_cultures = json_array(at(7)?)?;
         let cultures = parse_cultures(at(7)?)?;
+        let provinces = parse_provinces(at(24).unwrap_or("[0]"))?;
+        let biomes = parse_biomes(lines.get(3).map(|s| s.as_str()).unwrap_or("[]"));
+        let distance_scale = settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let distance_unit = settings.pointer("/units/distance/unit").and_then(|v| v.as_str()).unwrap_or("km").to_string();
         let raw_states = json_array(at(8)?)?;
         let raw_burgs = json_array(at(9)?)?;
         let states = parse_states(at(8)?)?;
@@ -321,6 +351,7 @@ impl MapData {
         let culture_arr = csv_u32(at(13)?);
         let pop = csv_f64(at(15)?);
         let state_arr = csv_u32(at(19)?);
+        let province_arr = csv_u32(at(21).unwrap_or(""));
 
         // Reconstruct pack cells from the grid (see module docs).
         let (grid_neigh, grid_border, _) = voronoi_neighbors(&points, &boundary);
@@ -348,6 +379,7 @@ impl MapData {
                 state: 0,
                 culture: 0,
                 biome: 0,
+                province: 0,
                 burg: 0,
                 population: 0.0,
                 neighbors: Vec::new(),
@@ -372,6 +404,7 @@ impl MapData {
                         state: 0,
                         culture: 0,
                         biome: 0,
+                        province: 0,
                         burg: 0,
                         population: 0.0,
                         neighbors: Vec::new(),
@@ -393,6 +426,7 @@ impl MapData {
         for (i, cell) in cells.iter_mut().enumerate() {
             cell.state = state_arr[i];
             cell.biome = biome.get(i).copied().unwrap_or(0);
+            cell.province = province_arr.get(i).copied().unwrap_or(0);
             cell.burg = burg_arr.get(i).copied().unwrap_or(0);
             cell.culture = culture_arr.get(i).copied().unwrap_or(0);
             cell.population = pop.get(i).copied().unwrap_or(0.0);
@@ -410,11 +444,17 @@ impl MapData {
             states,
             burgs,
             cultures,
+            provinces,
+            biomes,
+            distance_scale,
+            distance_unit,
             rivers,
             routes,
             cells,
             raw_states,
             raw_burgs,
+            raw_cultures,
+            culture_line: grid_line + 13,
             grid_heights: grid_h,
             grid_h_line: grid_line + 1,
             state_line: grid_line + 19,
@@ -527,6 +567,7 @@ impl MapData {
             }
         }
         lines[burg_line] = burg_arr.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        lines[self.culture_line] = self.cells.iter().map(|c| c.culture.to_string()).collect::<Vec<_>>().join(",");
         lines[self.state_line] = self
             .cells
             .iter()
@@ -542,6 +583,18 @@ impl MapData {
             .join(",");
 
         let mut raw_states = self.raw_states.clone();
+        let template = raw_states.iter().find(|e| e.is_object() && e["i"].as_u64().unwrap_or(0) != 0).cloned();
+        let max_sid = self.states.iter().map(|s| s.id).max().unwrap_or(0) as usize;
+        while raw_states.len() <= max_sid {
+            let mut t = template.clone().unwrap_or_else(|| serde_json::json!({}));
+            let nid = raw_states.len();
+            t["i"] = Value::from(nid);
+            t["diplomacy"] = Value::Array(vec![Value::String("Neutral".into()); max_sid + 1]);
+            t["military"] = Value::Array(vec![]);
+            t["provinces"] = Value::Array(vec![]);
+            t["alert"] = Value::from(0);
+            raw_states.push(t);
+        }
         for entry in raw_states.iter_mut() {
             if let Some(id) = entry["i"].as_u64() {
                 if let Some(s) = self.states.iter().find(|s| s.id as u64 == id) {
@@ -569,7 +622,36 @@ impl MapData {
                     entry["neighbors"] = Value::Array(
                         neighbors.into_iter().map(Value::from).collect(),
                     );
+                    entry["removed"] = Value::Bool(s.removed);
+                    if let Some(obj) = entry.as_object_mut() { obj.remove("label"); }
+                    entry["formName"] = Value::String(if s.form_name.is_empty() { "Kingdom".into() } else { s.form_name.clone() });
+                    let urban: f64 = self.active_burgs().filter(|b| b.state == s.id).map(|b| b.population).sum();
+                    let rural: f64 = self.cells.iter().filter(|c| c.is_land() && c.state == s.id).map(|c| c.population).sum();
+                    entry["urban"] = Value::from((urban * 1000.0).round() / 1000.0);
+                    entry["rural"] = Value::from((rural * 1000.0).round() / 1000.0);
+                    entry["area"] = Value::from((cells as f64 * self.spacing * self.spacing * self.distance_scale * self.distance_scale).round() as u64);
+                    if let Some((px, py)) = self.state_centroid(s.id) {
+                        entry["pole"] = Value::Array(vec![Value::from(px.round() as i64), Value::from(py.round() as i64)]);
+                    }
+                    if let Some(cap) = self.burgs.iter().find(|b| b.id == s.capital_burg) {
+                        entry["center"] = Value::from(cap.cell);
+                        entry["culture"] = Value::from(cap.culture);
+                    }
                 }
+            }
+        }
+        let n_states = raw_states.len();
+        for (idx, entry) in raw_states.iter_mut().enumerate() {
+            let removed = self.states.iter().find(|s| s.id as usize == idx).map(|s| s.removed).unwrap_or(false);
+            if removed && idx != 0 {
+                *entry = serde_json::json!({"i": idx, "removed": true});
+                continue;
+            }
+            if entry.is_object() {
+                let mut dip: Vec<Value> = entry["diplomacy"].as_array().cloned().unwrap_or_default();
+                dip.resize(n_states, Value::String("Neutral".into()));
+                if idx < dip.len() { dip[idx] = Value::String("x".into()); }
+                entry["diplomacy"] = Value::Array(dip);
             }
         }
         lines[self.states_line] = serde_json::to_string(&Value::Array(raw_states))?;
@@ -598,12 +680,28 @@ impl MapData {
                 slot["x"] = Value::from(b.x);
                 slot["y"] = Value::from(b.y);
                 slot["capital"] = Value::from(if b.capital { 1 } else { 0 });
+                slot["population"] = Value::from(b.population);
+                slot["culture"] = Value::from(b.culture);
+                slot["group"] = Value::String(if b.capital { "capital".into() } else { "town".into() });
+                if let Some(obj) = slot.as_object_mut() { obj.remove("label"); }
                 if b.removed {
                     slot["removed"] = Value::Bool(true);
                 }
             }
         }
         lines[self.burgs_line] = serde_json::to_string(&Value::Array(raw_burgs))?;
+        let mut raw_cultures = self.raw_cultures.clone();
+        for entry in raw_cultures.iter_mut() {
+            if let Some(id) = entry["i"].as_u64() {
+                if let Some(c) = self.cultures.iter().find(|c| c.id as u64 == id) {
+                    entry["name"] = Value::String(c.name.clone());
+                    entry["color"] = Value::String(format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]));
+                    let cells = self.cells.iter().filter(|x| x.is_land() && x.culture == c.id).count();
+                    entry["cells"] = Value::from(cells);
+                }
+            }
+        }
+        lines[self.culture_line - 6] = serde_json::to_string(&Value::Array(raw_cultures))?;
 
         let text = lines.join("\r\n") + "\r\n";
         // Self-check: never write a file we cannot reload.
@@ -737,21 +835,155 @@ impl MapData {
             grid_heights: self.grid_heights.clone(),
             states: self.states.clone(),
             burgs: self.burgs.clone(),
+            cultures: self.cultures.clone(),
+            cells_culture: self.cells.iter().map(|c| c.culture).collect(),
         }
     }
 
     pub fn restore(&mut self, snap: &Snapshot) {
-        for (cell, (&state, &height)) in self
-            .cells
-            .iter_mut()
-            .zip(snap.cells_state.iter().zip(snap.cells_height.iter()))
-        {
-            cell.state = state;
-            cell.height = height;
+        for (i, cell) in self.cells.iter_mut().enumerate() {
+            if let Some(&v) = snap.cells_state.get(i) { cell.state = v; }
+            if let Some(&v) = snap.cells_height.get(i) { cell.height = v; }
+            if let Some(&v) = snap.cells_culture.get(i) { cell.culture = v; }
         }
         self.grid_heights = snap.grid_heights.clone();
         self.states = snap.states.clone();
         self.burgs = snap.burgs.clone();
+        self.cultures = snap.cultures.clone();
+    }
+
+
+    pub fn version_warning(&self) -> Option<String> {
+        let parts: Vec<u32> = self.version.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+        let v = (parts.first().copied().unwrap_or(0), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
+        if v > (1, 162, 999) {
+            Some(format!("Map format {} is newer than this editor knows (1.162.x) — loading best-effort, saving may drop new fields.", self.version))
+        } else if v < (0, 70, 0) {
+            Some(format!("Map format {} is ancient (<0.70) — Azgaar itself needs an old version for these.", self.version))
+        } else { None }
+    }
+
+    pub fn cell_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.cells.iter().enumerate()
+            .min_by(|(_, a), (_, b)| ((a.x-x).powi(2)+(a.y-y).powi(2)).partial_cmp(&((b.x-x).powi(2)+(b.y-y).powi(2))).unwrap())
+            .map(|(i, _)| i)
+    }
+
+    fn sync_burg_states(&mut self) {
+        let cs: Vec<u32> = self.cells.iter().map(|c| c.state).collect();
+        for b in &mut self.burgs {
+            if b.id != 0 && !b.removed {
+                if let Some(&st) = cs.get(b.cell) { b.state = st; }
+            }
+        }
+    }
+
+    /// Flood-fill the connected same-kingdom land component at (x,y).
+    pub fn fill_state(&mut self, x: f64, y: f64, state_id: u32) -> usize {
+        let Some(start) = self.nearest_land_cell(x, y) else { return 0 };
+        let from = self.cells[start].state;
+        if from == state_id { return 0; }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![start]; seen.insert(start);
+        let mut changed = 0;
+        while let Some(u) = stack.pop() {
+            if self.cells[u].is_land() && self.cells[u].state == from {
+                self.cells[u].state = state_id; changed += 1;
+                for &v in &self.cells[u].neighbors.clone() {
+                    if seen.insert(v) { stack.push(v); }
+                }
+            }
+        }
+        if changed > 0 { self.sync_burg_states(); }
+        changed
+    }
+
+    pub fn paint_culture(&mut self, x: f64, y: f64, radius: f64, culture_id: u32) -> usize {
+        let mut changed = 0;
+        for cell in &mut self.cells {
+            if cell.is_land() && cell.culture != culture_id
+                && (cell.x-x).powi(2)+(cell.y-y).powi(2) <= radius*radius {
+                cell.culture = culture_id; changed += 1;
+            }
+        }
+        changed
+    }
+
+    pub fn fill_culture(&mut self, x: f64, y: f64, culture_id: u32) -> usize {
+        let Some(start) = self.nearest_land_cell(x, y) else { return 0 };
+        let from = self.cells[start].culture;
+        if from == culture_id { return 0; }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![start]; seen.insert(start);
+        let mut changed = 0;
+        while let Some(u) = stack.pop() {
+            if self.cells[u].is_land() && self.cells[u].culture == from {
+                self.cells[u].culture = culture_id; changed += 1;
+                for &v in &self.cells[u].neighbors.clone() {
+                    if seen.insert(v) { stack.push(v); }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn active_cultures(&self) -> impl Iterator<Item = &Culture> {
+        self.cultures.iter().filter(|c| c.id != 0 && !c.removed)
+    }
+
+    /// Create a kingdom, optionally seeded by painting a disc at (x,y).
+    /// Capital: largest town inside the new territory, if any.
+    pub fn create_state(&mut self, name: String, color: [u8; 3], seed: Option<(f64, f64, f64)>) -> u32 {
+        let id = self.states.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        self.states.push(State { id, name: name.clone(), full_name: name, form_name: "Kingdom".into(), color, capital_burg: 0, removed: false });
+        if let Some((x, y, r)) = seed {
+            self.paint(x, y, r, id);
+            let cap = self.active_burgs().filter(|b| b.state == id)
+                .max_by(|a, b| a.population.partial_cmp(&b.population).unwrap()).map(|b| b.id);
+            if let Some(cap) = cap { self.set_capital(cap); }
+        }
+        id
+    }
+
+    /// Delete a kingdom: territory becomes Neutrals, towns keep existing,
+    /// its capital stops being a capital. Undoable via snapshot.
+    pub fn delete_state(&mut self, id: u32) -> bool {
+        if id == 0 { return false; }
+        let mut any = false;
+        for cell in &mut self.cells {
+            if cell.state == id { cell.state = 0; any = true; }
+        }
+        for b in &mut self.burgs {
+            if b.state == id { b.state = 0; b.capital = false; }
+        }
+        if let Some(s) = self.states.iter_mut().find(|s| s.id == id) {
+            s.removed = true; s.capital_burg = 0; any = true;
+        }
+        any
+    }
+
+    pub fn set_capital(&mut self, burg_id: u32) -> bool {
+        let Some(burg) = self.burgs.iter().find(|b| b.id == burg_id && !b.removed).cloned() else { return false };
+        if burg.state == 0 { return false; }
+        for b in &mut self.burgs {
+            if b.state == burg.state && b.capital { b.capital = false; }
+        }
+        if let Some(b) = self.burgs.iter_mut().find(|b| b.id == burg_id) { b.capital = true; }
+        if let Some(s) = self.states.iter_mut().find(|s| s.id == burg.state) { s.capital_burg = burg_id; }
+        true
+    }
+
+    pub fn state_centroid(&self, id: u32) -> Option<(f64, f64)> {
+        let cells: Vec<&Cell> = self.cells.iter().filter(|c| c.is_land() && c.state == id).collect();
+        if cells.is_empty() { return None; }
+        // Pole of inaccessibility approx: cell farthest from other-kingdom/sea cells.
+        let mut best = None; let mut best_d = -1.0;
+        for c in &cells {
+            let d = self.cells.iter().filter(|o| !o.is_land() || o.state != id)
+                .map(|o| (o.x-c.x).powi(2)+(o.y-c.y).powi(2)).fold(f64::MAX, f64::min);
+            if d > best_d { best_d = d; best = Some((c.x, c.y)); }
+        }
+        best
     }
 
     pub fn summary(&self) -> String {
@@ -804,6 +1036,8 @@ pub struct Snapshot {
     grid_heights: Vec<f64>,
     states: Vec<State>,
     burgs: Vec<Burg>,
+    cultures: Vec<Culture>,
+    cells_culture: Vec<u32>,
 }
 
 fn json_array(line: &str) -> Result<Vec<Value>> {
@@ -849,12 +1083,36 @@ fn parse_burgs(line: &str) -> Result<Vec<Burg>> {
 fn parse_cultures(line: &str) -> Result<Vec<Culture>> {
     Ok(json_array(line)?
         .iter()
-        .filter(|c| !c.is_null())
+        .filter(|c| !c.is_null() && c.is_object())
         .map(|c| Culture {
             id: c["i"].as_u64().unwrap_or(0) as u32,
             name: c["name"].as_str().unwrap_or("").to_string(),
+            color: parse_hex_color(c["color"].as_str().unwrap_or("#c0c0c0")),
+            removed: c["removed"].as_bool().unwrap_or(false),
         })
         .collect())
+}
+
+fn parse_provinces(line: &str) -> Result<Vec<Province>> {
+    Ok(json_array(line)?
+        .iter()
+        .filter(|c| !c.is_null() && c.is_object())
+        .map(|c| Province {
+            id: c["i"].as_u64().unwrap_or(0) as u32,
+            name: c["name"].as_str().unwrap_or("").to_string(),
+            color: parse_hex_color(c["color"].as_str().unwrap_or("#c0c0c0")),
+            state: c["state"].as_u64().unwrap_or(0) as u32,
+            removed: c["removed"].as_bool().unwrap_or(false),
+        })
+        .collect())
+}
+
+fn parse_biomes(line: &str) -> Vec<Biome> {
+    json_array(line).unwrap_or_default().iter().filter(|c| c.is_object()).map(|c| Biome {
+        id: c["i"].as_u64().unwrap_or(0) as u32,
+        name: c["name"].as_str().unwrap_or("").to_string(),
+        color: parse_hex_color(c["color"].as_str().unwrap_or("#c0c0c0")),
+    }).collect()
 }
 
 fn parse_rivers(line: &str) -> Result<Vec<River>> {
