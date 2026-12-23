@@ -1027,15 +1027,19 @@ impl eframe::App for App {
         // Any modal blocks input to everything beneath it: pointer
         // via the scrim below, keyboard (incl. Ctrl+S) gated here,
         // drag & drop ignored. Esc still cancels the topmost modal.
-        if std::env::var_os("FG_OPEN_NAMES").is_some() && self.names_draft.is_none()
-            && self.map.is_some() && self.undo.is_empty() && !self.dirty {
-            self.show_welcome = false;
-            self.open_names();
-        }
-        if std::env::var_os("FG_OPEN_LABELS").is_some() && self.label_draft.is_none()
-            && self.map.is_some() && self.undo.is_empty() && !self.dirty {
-            self.show_welcome = false;
-            self.open_labels();
+        {
+            static HOOKS: std::sync::Once = std::sync::Once::new();
+            let mut open_hook = false;
+            HOOKS.call_once(|| open_hook = true);
+            if open_hook && self.map.is_some() {
+                if std::env::var_os("FG_OPEN_NAMES").is_some() {
+                    self.show_welcome = false;
+                    self.open_names();
+                } else if std::env::var_os("FG_OPEN_LABELS").is_some() {
+                    self.show_welcome = false;
+                    self.open_labels();
+                }
+            }
         }
         if std::env::var_os("FG_OPEN_WORLD").is_some() && self.world_draft.is_none()
             && self.map.is_some() {
@@ -1720,7 +1724,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             ui.label("Seed");
                             let resp = ui.add(egui::DragValue::new(&mut d.seed).range(0..=999_999));
-                            if resp.drag_stopped() || resp.lost_focus() { refresh = true; }
+                            if resp.changed() { refresh = true; }
                             if ui.button("Regenerate").clicked() {
                                 d.seed = d.seed.wrapping_add(1);
                                 refresh = true;
@@ -2115,6 +2119,11 @@ impl App {
                     map.active_states().count(), map.active_burgs().count(),
                     map.active_rivers().count(), map.active_routes().count()))
                     .color(MUTED).size(12.0));
+                ui.horizontal(|ui| {
+                    if ui.small_button("World…").on_hover_text("World climate / coordinates / transform").clicked() { open_world_pending = true; }
+                    if ui.small_button("Label style…").clicked() { open_labels_pending = true; }
+                    if ui.small_button("Generate names…").clicked() { open_names_pending = true; }
+                });
                 if !self.duplicate_cache.is_empty() && !self.duplicates_dismissed {
                     let text = format!("Duplicate names: {}", self.duplicate_cache.join(", "));
                     ui.horizontal(|ui| {
@@ -2981,11 +2990,6 @@ impl App {
                     map.world.lon_w.abs(), if map.world.lon_w >= 0.0 { "E" } else { "W" },
                     map.world.lon_e.abs(), if map.world.lon_e >= 0.0 { "E" } else { "W" },
                     map.world.equator, map.world.precipitation)).color(MUTED).small());
-                if ui.button("World climate / transform…").clicked() { open_world_pending = true; }
-                ui.horizontal(|ui| {
-                    if ui.button("Label style…").clicked() { open_labels_pending = true; }
-                    if ui.button("Generate names…").clicked() { open_names_pending = true; }
-                });
                 ui.label(
                     egui::RichText::new(format!(
                         "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
@@ -3541,15 +3545,19 @@ impl App {
         }
 
 
-        if self.layers.relief {
+        if self.layers.relief && self.layers.terrain {
             // Cached derived icons (height/biome/burg/river hash).
             let key = {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
                 let mut h = DefaultHasher::new();
                 (map.width.to_bits(), map.height.to_bits(), map.cells.len()).hash(&mut h);
-                for c in &map.cells {
-                    (c.biome, c.burg, c.river_owner, c.height.to_bits()).hash(&mut h);
+                for (i, c) in map.cells.iter().enumerate() {
+                    (c.biome, c.burg, c.river_owner, c.height.to_bits(),
+                     map.cell_temp(i).to_bits()).hash(&mut h);
+                }
+                for b in &map.biomes {
+                    (b.id, b.icons_density.to_bits(), b.icons.len()).hash(&mut h);
                 }
                 h.finish()
             };
@@ -3567,7 +3575,7 @@ impl App {
                         painter.line_segment([
                             center + Vec2::new(a.0 as f32 * size, a.1 as f32 * size),
                             center + Vec2::new(b.0 as f32 * size, b.1 as f32 * size),
-                        ], Stroke::new(1.1, ink));
+                        ], Stroke::new((zoom * 1.7).clamp(0.7, 2.2), ink));
                     }
                     for (c, rad) in &discs {
                         painter.circle_filled(
@@ -3896,12 +3904,15 @@ impl App {
                     let r = egui::Rect::from_center_size(pos, Vec2::new(w, 13.0));
                     if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
                         let pos = pos + Vec2::new(0.0, -8.0);
-                        for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
-                            painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &route.name,
-                                garamond(13.0), Color32::from_rgb(246, 241, 226));
+                        let g = self.layers.label_style.route;
+                        if g.halo {
+                            for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
+                                painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &route.name,
+                                    garamond(13.0 * g.scale as f32), c32(g.halo_color));
+                            }
                         }
                         painter.text(pos, egui::Align2::CENTER_CENTER, &route.name,
-                            garamond(13.0), Color32::from_rgb(96, 66, 38));
+                            garamond(13.0 * g.scale as f32), c32(g.color));
                         placed.push(r);
                     }
                 }

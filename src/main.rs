@@ -80,7 +80,7 @@ fn main() -> ExitCode {
             match map::MapData::load(&PathBuf::from(path))
                 .map_err(|e| e.to_string())
                 .and_then(|m| {
-                    render::render_png(&m, render::Layers::default(), 0.75, &PathBuf::from(out))
+                    render::render_png(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l }, 0.75, &PathBuf::from(out))
                         .map_err(|e| e.to_string())
                 }) {
                 Ok(()) => {
@@ -100,7 +100,7 @@ fn main() -> ExitCode {
                     let t = std::time::Instant::now();
                     let n = 20;
                     for _ in 0..n {
-                        let img = render::render_image(&m, render::Layers::default(), 0.75, true);
+                        let img = render::render_image(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l }, 0.75, true);
                         std::hint::black_box(img.width());
                     }
                     println!("atlas render: {:.1} ms/frame avg over {n} ({} cells)",
@@ -350,7 +350,13 @@ fn main() -> ExitCode {
 
         Some("--generate-names") => {
             let Some(inp) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
-            let seed: u64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(15);
+            let seed: u64 = match args.get(2) {
+                None => 15,
+                Some(v) => match v.parse() {
+                    Ok(n) => n,
+                    Err(_) => { eprintln!("error: seed must be a number"); return ExitCode::FAILURE; }
+                },
+            };
             match map::MapData::load(&PathBuf::from(inp)) {
                 Ok(m) => {
                     let proposals = m.propose_names(seed,

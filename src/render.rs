@@ -362,7 +362,11 @@ pub fn relief_icons(map: &MapData) -> Vec<ReliefIcon> {
             // Density -> keep probability: forest 120 -> ~0.29,
             // wetland 250 -> 0.38 cap, desert 27 -> ~0.06.
             // Sparser than Azgaar's scatter so labels stay readable.
-            let keep = (biome.icons_density / 420.0).clamp(0.03, 0.38);
+            let density = if biome.icons_density.is_finite() { biome.icons_density } else { 0.0 };
+            // Areal density: cells/area scales as 1/spacing^2
+            // (ARE spacing 11.76 is the reference).
+            let area_factor = (map.spacing / 11.76).powi(2).clamp(0.15, 3.0);
+            let keep = ((density / 420.0) * area_factor).clamp(0.0, 0.65);
             let total: f64 = biome.icons.iter().map(|(_, w)| w.max(0.0)).sum();
             if total <= 0.0 { continue; }
             let mut pick = hash01(idx, 0xB10E) * total;
@@ -383,8 +387,10 @@ pub fn relief_icons(map: &MapData) -> Vec<ReliefIcon> {
             (kind, size, keep)
         };
         if roll > keep { continue; }
-        let jx = (hash01(idx, 0x1177) - 0.5) * map.spacing * 0.55;
-        let jy = (hash01(idx, 0x2277) - 0.5) * map.spacing * 0.55;
+        // Small jitter + size cap so coastal icons stay on land.
+        let jx = (hash01(idx, 0x1177) - 0.5) * map.spacing * 0.36;
+        let jy = (hash01(idx, 0x2277) - 0.5) * map.spacing * 0.36;
+        let size = (size * (map.spacing / 11.76).clamp(0.45, 2.2)).min(map.spacing * 1.7);
         out.push(ReliefIcon {
             x: cell.x + jx, y: cell.y + jy, size, kind,
             variant: 1 + (cell_hash(idx, 0x9A11) % 3) as u32,

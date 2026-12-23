@@ -287,6 +287,11 @@ pub struct MapData {
     /// Per-group label style, parsed from / saved to the Azgaar
     /// style record (labels.groups.*.attrs).
     pub label_style: crate::render::LabelStyle,
+    label_style_orig: crate::render::LabelStyle,
+    /// Original font-size % of burg subgroups (city/village/…), so
+    /// a town-scale edit preserves their ratios instead of
+    /// flattening them to hard-coded baselines.
+    label_subgroup_pct: Vec<(String, f64)>,
     label_style_dirty: bool,
     pub world: WorldSettings,
     world_dirty: bool,
@@ -528,6 +533,7 @@ impl MapData {
         let distance_scale = settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
         let distance_unit = settings.pointer("/units/distance/unit").and_then(|v| v.as_str()).unwrap_or("km").to_string();
         let label_style = parse_label_style(lines.get(grid_line + 42).map(|s| s.as_str()));
+        let label_subgroup_pct = parse_label_subgroup_pct(lines.get(grid_line + 42).map(|s| s.as_str()));
         let raw_states = json_array(at(8)?)?;
         let raw_burgs = json_array(at(9)?)?;
         let states = parse_states(at(8)?)?;
@@ -657,6 +663,8 @@ impl MapData {
             distance_scale,
             distance_unit,
             label_style,
+            label_style_orig: label_style,
+            label_subgroup_pct,
             label_style_dirty: false,
             world: world.clone(),
             world_dirty: false,
@@ -980,51 +988,80 @@ impl MapData {
         // maps keep their exact style bytes.
         if self.label_style_dirty {
             let idx = self.grid_line + 42;
-            if idx >= lines.len() {
-                return Err(MapError::Format("save aborted: style record missing".into()));
-            }
+            if lines.len() <= idx { lines.resize(idx + 1, String::new()); }
             let mut style: Value = serde_json::from_str(&lines[idx])
-                .map_err(|_| MapError::Format("save aborted: style record unparseable".into()))?;
-            if style.pointer("/labels/groups").is_none() {
-                return Err(MapError::Format("save aborted: style record has no label groups".into()));
+                .unwrap_or_else(|_| Value::Object(Default::default()));
+            if !style.is_object() { style = Value::Object(Default::default()); }
+            if !style["labels"].is_object() { style["labels"] = serde_json::json!({}); }
+            if !style["labels"]["groups"].is_object() {
+                style["labels"]["groups"] = serde_json::json!({});
             }
             let ls = self.label_style;
-            // (Azgaar group, baseline font-size %, our group style,
-            //  burg labels keep their translate offset)
-            let groups: [(&str, f64, crate::render::LabelGroupStyle, bool); 11] = [
-                ("state", 13.0, ls.kingdom, false),
-                ("capital", 9.0, ls.capital, true),
-                ("city", 6.0, ls.town, true),
-                ("town", 5.0, ls.town, true),
-                ("village", 4.0, ls.town, true),
-                ("hamlet", 2.0, ls.town, true),
-                ("fort", 3.0, ls.town, true),
-                ("monastery", 2.0, ls.town, true),
-                ("caravanserai", 2.0, ls.town, true),
-                ("trading_post", 2.0, ls.town, true),
-                ("river", 1.6, ls.river, false),
-            ];
-            let route_group = ("route", 1.6, ls.route, false);
-            for (group, base, g, burg) in groups.into_iter().chain([route_group]) {
-                let attrs = &mut style["labels"]["groups"][group]["attrs"];
-                if !attrs.is_object() { continue; } // group absent in this file
-                let pct = base * g.scale;
-                attrs["font-size"] = Value::String(
-                    if (pct.fract()).abs() < 0.001 { format!("{}%", pct as i64) }
-                    else { format!("{:.1}%", pct) });
-                attrs["fill"] = Value::String(format!("#{:02x}{:02x}{:02x}",
-                    g.color[0], g.color[1], g.color[2]));
-                let shadow = if g.halo {
-                    format!("text-shadow: #{:02x}{:02x}{:02x} 0px 0px 4px",
-                        g.halo_color[0], g.halo_color[1], g.halo_color[2])
-                } else { String::new() };
-                let translate = if burg { "transform: translate(0em, 0.85em)" } else { "" };
-                attrs["style"] = Value::String(match (shadow.is_empty(), translate.is_empty()) {
-                    (false, false) => format!("{shadow}; {translate}"),
-                    (false, true) => format!("{shadow};"),
-                    (true, false) => translate.to_string(),
-                    (true, true) => String::new(),
-                });
+            let orig = self.label_style_orig;
+            let fmt_pct = |pct: f64| -> Value {
+                Value::String(if (pct.fract()).abs() < 0.001 {
+                    format!("{}%", pct as i64)
+                } else {
+                    format!("{}%", format!("{pct:.2}").trim_end_matches('0').trim_end_matches('.'))
+                })
+            };
+            // Only changed fields of changed groups are written;
+            // other CSS declarations and untouched groups survive.
+            let write_group = |groups: &mut serde_json::Map<String, Value>,
+                               group: &str, pct: Option<f64>,
+                               g: crate::render::LabelGroupStyle,
+                               o: crate::render::LabelGroupStyle,
+                               create: bool| {
+                if create && !groups.contains_key(group) {
+                    groups.insert(group.to_string(), serde_json::json!({"attrs": {}}));
+                }
+                let Some(attrs) = groups.get_mut(group)
+                    .and_then(|v| v.get_mut("attrs"))
+                    .and_then(|v| v.as_object_mut()) else { return };
+                if let Some(pct) = pct {
+                    attrs.insert("font-size".into(), fmt_pct(pct));
+                }
+                if g.color != o.color {
+                    attrs.insert("fill".into(), Value::String(format!(
+                        "#{:02x}{:02x}{:02x}", g.color[0], g.color[1], g.color[2])));
+                }
+                if g.halo != o.halo || (g.halo && g.halo_color != o.halo_color) {
+                    let existing = attrs.get("style").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut decls: Vec<String> = existing.split(';')
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty()
+                            && !d.to_lowercase().starts_with("text-shadow"))
+                        .collect();
+                    if g.halo {
+                        decls.insert(0, format!(
+                            "text-shadow: #{:02x}{:02x}{:02x} 0px 0px 4px",
+                            g.halo_color[0], g.halo_color[1], g.halo_color[2]));
+                    }
+                    attrs.insert("style".into(), Value::String(
+                        if decls.is_empty() { String::new() }
+                        else { format!("{};", decls.join("; ")) }));
+                }
+            };
+            let groups = style["labels"]["groups"].as_object_mut().unwrap();
+            for (group, base, g, o) in [
+                ("state", 13.0, ls.kingdom, orig.kingdom),
+                ("capital", 9.0, ls.capital, orig.capital),
+                ("town", 5.0, ls.town, orig.town),
+                ("river", 1.6, ls.river, orig.river),
+                ("route", 1.6, ls.route, orig.route),
+            ] {
+                if g == o { continue; }
+                let pct = (g.scale != o.scale).then_some(base * g.scale);
+                write_group(groups, group, pct, g, o, true);
+            }
+            // Burg subgroups follow town style, preserving each
+            // subgroup's original size ratio; absent groups stay absent.
+            if ls.town != orig.town {
+                for (group, orig_pct) in &self.label_subgroup_pct {
+                    let pct = (ls.town.scale != orig.town.scale && orig.town.scale > 0.0)
+                        .then_some(orig_pct * ls.town.scale / orig.town.scale);
+                    write_group(groups, group, pct, ls.town, orig.town, false);
+                }
             }
             lines[idx] = style.to_string();
         }
@@ -2591,7 +2628,7 @@ impl MapData {
         let style = style.clamped();
         if style == self.label_style { return false; }
         self.label_style = style;
-        self.label_style_dirty = true;
+        self.label_style_dirty = style != self.label_style_orig;
         true
     }
 
@@ -2976,7 +3013,11 @@ impl MapData {
         let n = name.trim();
         if n.is_empty() { return true; }
         let lower = n.to_lowercase();
-        if lower.starts_with("new ") || lower.starts_with("unnamed") { return true; }
+        // "New Water" / "New Orleans" are real names; only exact
+        // editor defaults count.
+        let base = lower.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
+        if matches!(base, "new town" | "new city" | "new kingdom" | "new culture"
+            | "new river" | "new state" | "unnamed") { return true; }
         let letters: Vec<char> = n.chars().collect();
         match kind {
             "kingdom" | "culture" => {
@@ -3045,9 +3086,13 @@ impl MapData {
                        taken: &mut std::collections::HashSet<String>| {
             for attempt in 0..200u64 {
                 let cand = generate_name(seed, kind, id, attempt, flavour);
-                let key = format!("{kind}:{scope}:{}", cand.to_lowercase());
+                let _ = scope; let key = cand.to_lowercase(); // unique across kinds too
                 if cand.eq_ignore_ascii_case(old) || taken.contains(&key) { continue; }
                 if self.name_taken(kind, &cand, id) { continue; }
+                // Towns must not collide with any staying town,
+                // not just same-kingdom ones.
+                if kind == "town" && self.active_burgs()
+                    .any(|b| b.id != id && b.name.eq_ignore_ascii_case(&cand)) { continue; }
                 taken.insert(key);
                 out.push(NameProposal { kind: kind.to_string(), id,
                     old: old.to_string(), new: cand, flavour: flavour.to_string() });
@@ -3099,37 +3144,61 @@ impl MapData {
     pub fn apply_name_proposals(&mut self, proposals: &[NameProposal]) -> usize {
         let mut applied = 0;
         for p in proposals {
-            match p.kind.as_str() {
-                "kingdom" => if let Some(st) = self.states.iter_mut()
-                    .find(|s| s.id == p.id && !s.removed && s.name == p.old) {
-                    if st.full_name == st.name {
-                        st.full_name = p.new.clone();
-                    } else if let Some(prefix) = st.full_name.clone().strip_suffix(&st.name.clone()) {
-                        st.full_name = format!("{prefix}{}", p.new);
+            if p.new.trim().is_empty() || p.new == p.old { continue; }
+            // Duplicate guard: never create a same-kind duplicate.
+            let dup = match p.kind.as_str() {
+                "kingdom" => self.active_states().any(|x| x.id != p.id && x.name == p.new),
+                "town" => self.active_burgs().any(|x| x.id != p.id && x.name == p.new),
+                "culture" => self.active_cultures().any(|x| x.id != p.id && x.name == p.new),
+                _ => false, // rivers repeat names in Azgaar
+            };
+            if dup { continue; }
+            let done = match p.kind.as_str() {
+                "kingdom" => match self.states.iter_mut().find(|x| x.id == p.id && !x.removed) {
+                    Some(x) if x.name == p.old => {
+                        if x.full_name == p.old || x.full_name.is_empty() {
+                            x.full_name = if x.form_name.is_empty() {
+                                p.new.clone()
+                            } else {
+                                format!("{} of {}", x.form_name, p.new)
+                            };
+                        } else if let Some(prefix) = x.full_name.strip_suffix(&p.old) {
+                            if prefix.ends_with(' ') {
+                                x.full_name = format!("{prefix}{}", p.new);
+                            }
+                        }
+                        x.name = p.new.clone();
+                        true
                     }
-                    st.name = p.new.clone();
-                    applied += 1;
+                    _ => false,
                 },
-                "town" => if let Some(b) = self.burgs.iter_mut()
-                    .find(|b| b.id == p.id && !b.removed && b.name == p.old) {
-                    b.name = p.new.clone();
-                    applied += 1;
+                "town" => match self.burgs.iter_mut().find(|x| x.id == p.id && !x.removed) {
+                    Some(x) if x.name == p.old => { x.name = p.new.clone(); true }
+                    _ => false,
                 },
-                "culture" => if let Some(c) = self.cultures.iter_mut()
-                    .find(|c| c.id == p.id && !c.removed && c.name == p.old) {
-                    c.name = p.new.clone();
-                    applied += 1;
+                "culture" => match self.cultures.iter_mut().find(|x| x.id == p.id && !x.removed) {
+                    Some(x) if x.name == p.old => {
+                        x.name = p.new.clone();
+                        // Refresh Azgaar culture code from new initials.
+                        let letters: Vec<char> = p.new.chars().filter(|c| c.is_alphabetic()).collect();
+                        if letters.len() >= 2 {
+                            x.code = format!("{}{}", letters[0], letters[1]).to_uppercase();
+                        }
+                        true
+                    }
+                    _ => false,
                 },
-                "river" => if let Some(r) = self.rivers.iter_mut()
-                    .find(|r| r.id == p.id && !r.removed && r.name == p.old) {
-                    r.name = p.new.clone();
-                    applied += 1;
+                "river" => match self.rivers.iter_mut().find(|x| x.id == p.id && !x.removed) {
+                    Some(x) if x.name == p.old => { x.name = p.new.clone(); true }
+                    _ => false,
                 },
-                _ => {}
-            }
+                _ => false,
+            };
+            if done { applied += 1; }
         }
         applied
     }
+
 
     pub fn name_taken(&self, kind: &str, name: &str, exclude_id: u32) -> bool {
         let norm = name.trim().to_lowercase();
@@ -3284,6 +3353,7 @@ impl MapData {
     pub fn export_svg(&self) -> String {
         let mut layers = crate::render::Layers::default();
         layers.legend = true;
+        layers.label_style = self.label_style;
         self.export_svg_layers(layers)
     }
 
@@ -3348,7 +3418,7 @@ impl MapData {
                 }
             }
         }
-        if layers.relief {
+        if layers.relief && layers.terrain {
             for icon in crate::render::relief_icons(self) {
                 let ink = icon.kind.ink();
                 let (segs, discs) = crate::render::relief_glyph(icon.kind, icon.variant);
@@ -4554,6 +4624,21 @@ fn parse_label_style(line: Option<&str>) -> crate::render::LabelStyle {
     out
 }
 
+fn parse_label_subgroup_pct(line: Option<&str>) -> Vec<(String, f64)> {
+    let Some(line) = line else { return Vec::new() };
+    let Ok(style) = serde_json::from_str::<serde_json::Value>(line) else { return Vec::new() };
+    ["city", "village", "hamlet", "fort", "monastery", "caravanserai", "trading_post"]
+        .iter()
+        .filter_map(|g| {
+            let fs = style.pointer(&format!("/labels/groups/{g}/attrs/font-size"))?;
+            let pct = fs.as_str()
+                .and_then(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok())
+                .or_else(|| fs.as_f64())?;
+            (pct > 0.0).then_some((g.to_string(), pct))
+        })
+        .collect()
+}
+
 fn parse_states(line: &str) -> Result<Vec<State>> {
     Ok(json_array(line)?
         .iter()
@@ -5594,6 +5679,7 @@ mod tests {
         let map = MapData::load(&path).unwrap();
         let mut layers = crate::render::Layers::default();
         layers.legend = true;
+        layers.label_style = self.label_style;
         let full = map.export_svg_layers(layers);
         assert!(full.contains(">A<") || full.contains("A</text>"), "kingdom legend/label present");
         layers.rivers = false;
@@ -5722,5 +5808,29 @@ mod tests {
         l_on.relief = false;
         let off = crate::render::render_image(&map, l_on, 0.5, true);
         assert_ne!(on.as_raw(), off.as_raw());
+
+        // Critic fixes: seed overflow, duplicate apply, fullName suffix.
+        let big = map.propose_names(u64::MAX, &["kingdom", "town"], true);
+        assert_eq!(big.len(), 108);
+        let mut map3 = MapData::load(&path).unwrap();
+        let a_id = map3.active_states().find(|x| x.name == "A").unwrap().id;
+        map3.states.iter_mut().find(|x| x.id == a_id).unwrap().full_name = "Empire of A".into();
+        let dup_prop = vec![
+            NameProposal { kind: "kingdom".into(), id: a_id, old: "A".into(), new: "B".into(), flavour: "Northern".into() },
+            NameProposal { kind: "kingdom".into(), id: a_id, old: "A".into(), new: "Aldenmere".into(), flavour: "Northern".into() },
+        ];
+        assert_eq!(map3.apply_name_proposals(&dup_prop), 1, "duplicate B refused, Aldenmere applied");
+        let a = map3.states.iter().find(|x| x.id == a_id).unwrap();
+        assert_eq!(a.name, "Aldenmere");
+        assert_eq!(a.full_name, "Empire of Aldenmere");
+        // Style record injection: synthetic map has no style record.
+        let mut syn = MapData::parse(&synthetic()).unwrap();
+        let mut ls2 = syn.label_style;
+        ls2.kingdom.scale = 1.4;
+        assert!(syn.set_label_style(ls2));
+        let out2 = std::env::temp_dir().join("fantasy-generator-style-inject.map");
+        syn.save(&out2).unwrap();
+        let re3 = MapData::load(&out2).unwrap();
+        assert!((re3.label_style.kingdom.scale - 1.4).abs() < 0.02);
     }
 }
