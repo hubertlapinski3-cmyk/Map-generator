@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.26, pass 26 — decorative icon placement tool with FG sidecar + globe seam/readout fixes; passes 24–25 polished Earth globe, scale bars everywhere, original hand-drawn icon set):
+Working now (v0.27, pass 27 — real-world size compare + climate situating; pass 26 decorative icon placement with FG sidecar + globe seam/readout fixes):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)

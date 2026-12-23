@@ -966,3 +966,82 @@ pub fn river_width(discharge: f64, azgaar_width: f64, length: f64) -> f64 {
     // Azgaar's own mouth width (ARE: 0.03..0.22) as a floor.
     by_discharge.max((azgaar_width * 9.0).clamp(0.0, 2.6))
 }
+
+/// Atlas PNG with a true-scale real-world outline overlaid at
+/// `opacity` (pass 27, CLI --compare). Centre = map centre.
+pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
+    -> Option<RgbImage>
+{
+    let region = crate::earth::region(slug)?;
+    let scale = 0.75;
+    let mut layers = Layers::default();
+    layers.label_style = map.label_style;
+    layers.palette = map.palette;
+    let atlas = render_image(map, layers, scale, true);
+    let margin = 46.0 * scale.max(0.6);
+    let top = 74.0 * scale.max(0.6);
+    let km = map.distance_scale.max(0.01);
+    let (cx, cy) = (map.width / 2.0, map.height / 2.0);
+    // Expanded canvas so a continent larger than the map is
+    // fully visible around it (Europe vs ARE).
+    // Overlay bbox in atlas coords (asymmetric around centre).
+    let (mut bx0, mut bx1, mut by0, mut by1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for poly in crate::earth::region_km(region) {
+        for &(x, y) in &poly {
+            let px = margin + (cx + x / km) * scale;
+            let py = top + (cy - y / km) * scale;
+            bx0 = bx0.min(px); bx1 = bx1.max(px);
+            by0 = by0.min(py); by1 = by1.max(py);
+        }
+    }
+    let pad = 40.0;
+    let x0 = bx0.min(0.0) - pad;
+    let y0 = by0.min(0.0) - pad;
+    let w = ((bx1.max(atlas.width() as f64) + pad) - x0).ceil() as u32;
+    let h = ((by1.max(atlas.height() as f64) + pad) - y0).ceil() as u32;
+    let (ox, oy) = (-x0, -y0);
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0xE8, 0xE2, 0xD2]));
+    image::imageops::overlay(&mut img, &atlas, ox as i64, oy as i64);
+    let pt = |x: f64, y: f64| (ox + margin + x * scale, oy + top + y * scale);
+    for poly in crate::earth::region_km(region) {
+        let pts: Vec<(f64, f64)> = poly.iter()
+            .map(|&(x, y)| pt(cx + x / km, cy - y / km)).collect();
+        // 50% fill: blend inside the polygon bbox.
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(x, y) in &pts {
+            x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+        }
+        let inside = |x: f64, y: f64| {
+            let mut c = false;
+            let mut j = pts.len() - 1;
+            for i in 0..pts.len() {
+                let (xi, yi) = pts[i];
+                let (xj, yj) = pts[j];
+                if (yi > y) != (yj > y)
+                    && x < (xj - xi) * (y - yi) / (yj - yi) + xi { c = !c; }
+                j = i;
+            }
+            c
+        };
+        for y in (y0.max(0.0) as u32)..=(y1.min(img.height() as f64 - 1.0) as u32) {
+            for x in (x0.max(0.0) as u32)..=(x1.min(img.width() as f64 - 1.0) as u32) {
+                if inside(x as f64, y as f64) {
+                    let p = img.get_pixel_mut(x, y);
+                    *p = Rgb(blend(p.0, [230, 90, 60], opacity));
+                }
+            }
+        }
+        for w in pts.windows(2) {
+            line_w(&mut img, w[0], w[1], [160, 40, 20], 1.2);
+        }
+    }
+    if are_over {
+        for cell in map.cells.iter().filter(|c| c.is_land()) {
+            if cell.polygon.len() < 3 { continue; }
+            let poly: Vec<(f64, f64)> = cell.polygon.iter()
+                .map(|&(x, y)| pt(x, y)).collect();
+            fill_polygon(&mut img, &poly, [240, 232, 210]);
+        }
+    }
+    Some(img)
+}

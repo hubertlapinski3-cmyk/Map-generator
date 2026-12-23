@@ -52,12 +52,13 @@ pub struct View3d {
     pub towns: bool,
     pub labels: bool,
     pub section_y: f64, // 0..1 fraction of map height
+    pub climate_zones: bool, // globe coloured by latitude biome belt
 }
 impl Default for View3d {
     fn default() -> Self {
         View3d { mode: Mode3d::Atlas, yaw: -0.5, pitch: 0.95, zoom: 1.0,
             pan: (0.0, 0.0), exaggeration: 26.0, light_azimuth: 315.0,
-            light_elevation: 45.0, colour: ColourMode::Terrain,
+            light_elevation: 45.0, colour: ColourMode::Terrain, climate_zones: false,
             rivers: true, routes: true, towns: true, labels: true,
             section_y: 0.5 }
     }
@@ -477,7 +478,15 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
                 let light = [-0.45, -0.55, 0.70];
                 let d = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]).clamp(-1.0, 1.0);
                 let f = 0.55 + 0.55 * d.max(0.0) + 0.18 * nz;
-                let col = [0, 1, 2].map(|k| (ocean[k] as f64 * f).clamp(0.0, 255.0) as u8);
+                let base = if view.climate_zones {
+                    // Latitude of this disc point (north up):
+                    // screen y down, so lat = asin(-y/r).
+                    let centre_lat = (map.world.lat_n + map.world.lat_s) / 2.0;
+                    let lat = centre_lat
+                        + (-(rm * am.sin())).clamp(-1.0, 1.0).asin().to_degrees();
+                    blend(crate::earth::biome_color(lat), ocean, 0.35)
+                } else { ocean };
+                let col = [0, 1, 2].map(|k| (base[k] as f64 * f).clamp(0.0, 255.0) as u8);
                 if ring == 0 {
                     tris.push(Tri { pts: [c, pt(r1, a0), pt(r1, a1)], depth: -1e8, color: col });
                 } else {

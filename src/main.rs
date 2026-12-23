@@ -9,6 +9,7 @@
 mod app;
 mod icons;
 mod delaunay_js;
+mod earth;
 mod labels;
 mod map;
 mod render;
@@ -45,6 +46,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
     eprintln!("  fantasy-generator --render3d <file.map> <out.png> <atlas|true|globe> [palette-index]  3D snapshot PNG");
     eprintln!("  fantasy-generator --palette-sheet <file.map> <out.png>  ARE in every topography palette");
+    eprintln!("  fantasy-generator --compare <file.map> <out.png> <europe|usa|africa|south-america|australia|greenland|uk|india> [are-over]  true-scale 50% overlay");
     eprintln!("  fantasy-generator --icons <file.map> <out.png>  hand-drawn icon contact sheet (original line work)");
     eprintln!("  fantasy-generator --make-pass17-test <in.map> <out.map>  Wellington palette scheme (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass18-test <in.map> <out.map>  Wellington exact palette, no Ancient sepia/blur (Azgaar reload test)");
@@ -84,7 +86,7 @@ fn main() -> ExitCode {
             | "--export-geojson" | "--export-json" | "--make-pass13-test"
             | "--make-pass12-test" | "--make-pass14-test" | "--make-pass16-test"
             | "--make-pass15-test" | "--generate-names" | "--transform"
-            | "--render3d" | "--palette-sheet" | "--icons" | "--make-pass17-test"
+            | "--render3d" | "--palette-sheet" | "--icons" | "--compare" | "--make-pass17-test"
             | "--make-pass18-test" | "--crop" | "--resample"
             | "--make-pass19-test" | "--new-from-heightmap")) {
         eprintln!("error: unknown option {flag}");
@@ -169,8 +171,7 @@ fn main() -> ExitCode {
                         render::relief_icons_with(&m, layers.relief_density, layers.relief_size).len() });
                     for mode in [view3d::Mode3d::Atlas, view3d::Mode3d::TrueScale,
                                  view3d::Mode3d::Globe] {
-                        let zoom = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(1.0);
-                    let view = view3d::View3d { mode, zoom, ..Default::default() };
+                        let view = view3d::View3d { mode, ..Default::default() };
                         bench(&format!("3d scene {}", mode.label()), 20, || {
                             view3d::build_scene(&m, layers, &view, 1200.0, 900.0).tris.len() });
                         bench(&format!("3d png {}", mode.label()), 10, || {
@@ -643,8 +644,10 @@ fn main() -> ExitCode {
             let (Some(path), Some(out), Some(mode_s)) = (args.get(1), args.get(2), args.get(3)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
-            let Some(mode) = view3d::Mode3d::from_str(mode_s) else {
-                eprintln!("error: mode must be atlas|true|globe");
+            let climate = mode_s == "climate";
+            let Some(mode) = view3d::Mode3d::from_str(
+                if climate { "globe" } else { mode_s }) else {
+                eprintln!("error: mode must be atlas|true|globe|climate");
                 return ExitCode::FAILURE;
             };
             match map::MapData::load(&PathBuf::from(path)) {
@@ -655,13 +658,29 @@ fn main() -> ExitCode {
                     layers.relief_density = m.relief_density;
                     layers.relief_size = m.relief_size;
                     let zoom = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(1.0);
-                    let view = view3d::View3d { mode, zoom, ..Default::default() };
+                    let view = view3d::View3d { mode, zoom, climate_zones: climate, ..Default::default() };
                     let img = view3d::render_scene_png(&m, layers, &view, 1200, 900);
                     match img.save(out) {
                         Ok(()) => { println!("wrote {out} ({})", mode.label()); ExitCode::SUCCESS }
                         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
                     }
                 }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--compare") => {
+            let (Some(path), Some(out), Some(slug)) = (args.get(1), args.get(2), args.get(3)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            match map::MapData::load(&PathBuf::from(path)) {
+                Ok(m) => match render::render_compare(&m, slug, 0.5,
+                    args.get(4).map(|v| v == "are-over").unwrap_or(false)) {
+                    Some(img) => match img.save(out) {
+                        Ok(()) => { println!("wrote {out} (compare {slug}, true scale, 50%)"); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                    },
+                    None => { eprintln!("error: unknown region {slug}"); ExitCode::FAILURE }
+                },
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
         }

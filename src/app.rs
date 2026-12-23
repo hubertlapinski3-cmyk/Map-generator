@@ -205,6 +205,16 @@ pub struct App {
     decor_size: f32,
     selected_decor: Option<u32>,
     decor_resize_undo_taken: bool,
+    /// Real-world compare (pass 27): overlay region slug, centre
+    /// in map coords (draggable), outline-over vs ARE-over,
+    /// opacity (default 50%), climate-situate centre latitude.
+    compare_on: bool,
+    compare_slug: String,
+    compare_centre: (f64, f64),
+    compare_are_over: bool,
+    compare_opacity: f32,
+    climate_lat: f32,
+    fit_compare_pending: bool,
     modal_prev_key: Option<&'static str>,
     modal_focus_pending: bool,
 }
@@ -420,6 +430,16 @@ impl App {
             decor_size: 44.0,
             selected_decor: None,
             decor_resize_undo_taken: false,
+            compare_on: std::env::var("FG_COMPARE").is_ok()
+                || std::env::var("FG_CLIMATE").is_ok(),
+            compare_slug: std::env::var("FG_COMPARE").ok()
+                .filter(|v| crate::earth::region(v).is_some())
+                .unwrap_or_else(|| "europe".into()),
+            compare_centre: (480.0, 720.0),
+            compare_are_over: false,
+            compare_opacity: 0.5,
+            climate_lat: 46.0,
+            fit_compare_pending: std::env::var("FG_COMPARE").is_ok(),
             modal_prev_key: None,
             modal_focus_pending: false,
         };
@@ -439,6 +459,12 @@ impl App {
                 ];
             }
             app.selected_decor = Some(1);
+        }
+        if std::env::var("FG_CLIMATE").is_ok() {
+            app.view3d_on = true;
+            app.view3d.mode = Mode3d::Globe;
+            app.view3d.climate_zones = true;
+            app.climate_lat = 0.0;
         }
         if std::env::var("FG_MEASURE").is_ok() {
             app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
@@ -1847,6 +1873,11 @@ impl App {
                             });
                         });
                     }
+                    if ui.selectable_label(self.compare_on, "Compare")
+                        .on_hover_text("Real-world size overlay + climate situating")
+                        .clicked() {
+                        self.compare_on = !self.compare_on;
+                    }
                     if ui.selectable_label(self.view3d_on, "3D")
                         .on_hover_text("3D visualisation: atlas / true scale / globe")
                         .clicked() {
@@ -2640,11 +2671,16 @@ impl App {
         let avail = ui.available_height();
         // Dedicated palette/3D panel above the fold in 3D mode
         // (pass 18); layers shrink to make room.
-        let panel3d_h = if self.view3d_on {
+        let mut panel3d_h = if self.view3d_on {
             let before = ui.available_height();
             self.palette_3d_panel(ui);
             (before - ui.available_height()).max(0.0)
         } else { 0.0 };
+        if self.compare_on {
+            let before = ui.available_height();
+            self.compare_panel(ui);
+            panel3d_h += (before - ui.available_height()).max(0.0);
+        }
         let layers_h = ((avail - panel3d_h) * 0.38).clamp(80.0, 240.0);
         let mut open_world_pending = false;
         let mut open_labels_pending = false;
@@ -3922,6 +3958,146 @@ impl App {
         });
     }
 
+
+    /// Real-world compare + climate situate panel (pass 27).
+    fn compare_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::earth;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(egui::RichText::new("REAL-WORLD COMPARE").color(MUTED).size(12.0).strong());
+        ui.horizontal_wrapped(|ui| {
+            for r in earth::REGIONS {
+                if ui.selectable_label(self.compare_slug == r.slug, r.name).clicked() {
+                    self.compare_slug = r.slug.into();
+                    self.fit_compare_pending = true;
+                    if let Some(map) = &self.map {
+                        self.compare_centre = (map.width / 2.0, map.height / 2.0);
+                    }
+                    self.view3d_on = false;
+                }
+            }
+        });
+        if let (Some(r), Some(map)) = (earth::region(&self.compare_slug), &self.map) {
+            let (rw, rh) = earth::region_extent_km(r);
+            let km = map.distance_scale.max(0.01);
+            let (mw, mh) = (map.width * km, map.height * km);
+            // Land area from Voronoi polygon areas (pack cells
+            // are non-uniform; cell-count fraction overstates).
+            let land_km2: f64 = map.cells.iter().filter(|c| c.is_land())
+                .map(|c| {
+                    let p = &c.polygon;
+                    let a: f64 = (0..p.len()).map(|i| {
+                        let (x0, y0) = p[i];
+                        let (x1, y1) = p[(i + 1) % p.len()];
+                        x0 * y1 - x1 * y0
+                    }).sum::<f64>().abs() / 2.0;
+                    a * km * km
+                }).sum();
+            ui.label(egui::RichText::new(format!(
+                "{} {:.0}×{:.0} km · {:.2}M km² land\n{} {:.0}×{:.0} km · ~{:.2}M km² land ({:.0}% of {})",
+                r.name, rw, rh, r.area_km2 / 1e6,
+                map.name, mw, mh, land_km2 / 1e6,
+                land_km2 / r.area_km2 * 100.0, r.name)).size(12.0));
+            ui.label(egui::RichText::new(
+                "True scale · drag outline to move · outlines simplified after Natural Earth (public domain)")
+                .color(MUTED).size(11.0));
+        }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.compare_are_over, false, "Outline over map");
+            ui.selectable_value(&mut self.compare_are_over, true, "Map over outline");
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.compare_opacity, 0.1..=0.9)
+                .show_value(false));
+            ui.label(format!("{:.0}% transparent", (1.0 - self.compare_opacity) * 100.0));
+            if ui.button("Centre").clicked() {
+                if let Some(map) = &self.map {
+                    self.compare_centre = (map.width / 2.0, map.height / 2.0);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("CLIMATE SITUATE").color(MUTED).size(12.0).strong());
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.climate_lat, -75.0..=75.0)
+                .show_value(false));
+            ui.label(format!("centre {:.0}°{}", self.climate_lat.abs(),
+                if self.climate_lat < 0.0 { "S" } else { "N" }));
+        });
+        if let Some(map) = &self.map {
+            let span = (map.world.lat_n - map.world.lat_s).abs().max(1.0);
+            let (north, centre, south) = (self.climate_lat as f64 + span / 2.0,
+                self.climate_lat as f64, self.climate_lat as f64 - span / 2.0);
+            for (label, lat) in [("north", north), ("centre", centre), ("south", south)] {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 10.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, c32(earth::biome_color(lat)));
+                    ui.label(egui::RichText::new(format!(
+                        "{} {:.0}° · ~{:.0}°C · {}", label, lat,
+                        earth::zonal_temp_c(lat), earth::biome_belt(lat))).size(12.0));
+                });
+            }
+            ui.label(egui::RichText::new("Reference nature by latitude:").color(MUTED).size(11.0));
+            for (label, lat) in earth::CLIMATE_REFS {
+                ui.label(egui::RichText::new(format!(
+                    "  {} {:.0}° · ~{:.0}°C · {}", label, lat,
+                    earth::zonal_temp_c(*lat), earth::biome_belt(*lat)))
+                    .color(MUTED).size(11.0));
+            }
+            ui.label(egui::RichText::new(
+                "Zonal averages — altitude, currents and rainfall move real places around these belts.")
+                .color(MUTED).size(11.0));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.view3d.climate_zones, "Globe climate zones")
+                .on_hover_text("Colour the Earth globe by latitude biome belt").clicked() {
+                self.view3d.climate_zones = !self.view3d.climate_zones;
+                if self.view3d.climate_zones {
+                    self.view3d_on = true;
+                    self.view3d.mode = Mode3d::Globe;
+                }
+                self.scene3d_cache = None;
+            }
+            for (label, lat) in [("Equatorial", 7.0f32), ("Desert belt", 23.0),
+                                 ("Temperate", 46.0), ("Boreal", 60.0)] {
+                if ui.button(label).on_hover_text(
+                    "Set centre latitude + apply to the map climate frame").clicked() {
+                    self.climate_lat = lat;
+                    self.apply_climate_preset(lat as f64);
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    /// Climate preset: shift the map lat frame so its centre sits
+    /// at `centre_lat`, recompute temperature/precip + biomes
+    /// (undoable, via the same path as the World modal).
+    fn apply_climate_preset(&mut self, centre_lat: f64) {
+        if let Some(map) = &mut self.map {
+            let mut w = map.world.clone();
+            let span = (w.lat_n - w.lat_s).abs().max(1.0);
+            w.lat_n = (centre_lat + span / 2.0).clamp(-89.0, 89.0);
+            w.lat_s = (centre_lat - span / 2.0).clamp(-89.0, 89.0);
+            if !w.valid() {
+                self.status = "Climate preset refused (latitude out of range)".into();
+                return;
+            }
+            let snap = map.snapshot();
+            match map.set_world(w, true, true) {
+                Some((changed, lo, hi)) => {
+                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                    mark_dirty!(self);
+                    self.terrain_cache = None;
+                    self.scene3d_cache = None;
+                    self.relief_cache = None;
+                    self.status = format!(
+                        "Climate preset centre {centre_lat:.0}° applied · temp {lo:.0}–{hi:.0}°C · {changed} biome cells (undo available)");
+                }
+                None => self.status = "Climate preset refused".into(),
+            }
+        }
+    }
+
     /// Dedicated topography-palette + 3D controls, fixed at the
     /// inspector top in 3D mode so nothing hides below the fold.
     fn palette_3d_panel(&mut self, ui: &mut egui::Ui) {
@@ -4112,7 +4288,7 @@ impl App {
                           v.section_y, rect.width() as f64, rect.height() as f64] {
                     f.to_bits().hash(&mut hasher);
                 }
-                (v.rivers, v.routes, v.towns, v.labels, grid_key).hash(&mut hasher);
+                (v.rivers, v.routes, v.towns, v.labels, v.climate_zones, grid_key).hash(&mut hasher);
                 map.name.hash(&mut hasher);
                 hasher.finish()
             };
@@ -4227,6 +4403,36 @@ impl App {
             [24, 34, 46], 0.45)));
         painter.set_clip_rect(rect);
 
+        if self.fit_compare_pending {
+            if let (Some(map), Some(region)) = (&self.map,
+                crate::earth::region(&self.compare_slug)) {
+                let km = map.distance_scale.max(0.01);
+                let (rw, rh) = crate::earth::region_extent_km(region);
+                let (ow, oh) = ((rw / km) as f32, (rh / km) as f32);
+                let (mw, mh) = (map.width as f32, map.height as f32);
+                self.zoom = ((rect.width() / ow.max(mw))
+                    .min(rect.height() / oh.max(mh)) * 0.94).clamp(0.02, 5.0);
+                // Centre the overlay bbox (asymmetric around
+                // its anchor), not just the anchor point.
+                let (mut bx0, mut bx1, mut by0, mut by1) =
+                    (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+                // Main polygon only (Alaska would shift the fit).
+                if let Some(poly) = crate::earth::region_km(region)
+                    .into_iter().max_by_key(|p| p.len()) {
+                    for &(x, y) in &poly {
+                        bx0 = bx0.min(x); bx1 = bx1.max(x);
+                        by0 = by0.min(y); by1 = by1.max(y);
+                    }
+                }
+                let bcx = self.compare_centre.0 + (bx0 + bx1) / 2.0 / km;
+                let bcy = self.compare_centre.1 - (by0 + by1) / 2.0 / km;
+                self.offset = Vec2::new(
+                    rect.width() / 2.0 - bcx as f32 * self.zoom,
+                    rect.height() / 2.0 - bcy as f32 * self.zoom);
+            }
+            self.fit_compare_pending = false;
+            self.fit_pending = false;
+        }
         if self.fit_pending {
             if let Some(map) = &self.map {
                 let zx = rect.width() / map.width as f32;
@@ -4254,7 +4460,25 @@ impl App {
         let space_pan = ui.input(|i| i.pointer.middle_down())
             || (ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input()
                 && ui.ctx().memory(|m| m.focused().is_none()));
-        let panning = self.tool == Tool::Select || space_pan;
+        // Compare overlay drag (pass 27): drag starting inside
+        // the outline bbox moves the outline, not the map.
+        let compare_drag = self.compare_on && !self.view3d_on
+            && response.dragged()
+            && ui.input(|i| i.pointer.press_origin()).map(|sp| {
+                let mx = ((sp.x - rect.min.x - self.offset.x) / self.zoom) as f64;
+                let my = ((sp.y - rect.min.y - self.offset.y) / self.zoom) as f64;
+                let (cx, cy) = self.compare_centre;
+                let km = self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.11).max(0.01);
+                let (rw, rh) = crate::earth::region(&self.compare_slug)
+                    .map(|r| crate::earth::region_extent_km(r)).unwrap_or((0.0, 0.0));
+                (mx - cx).abs() <= rw / km / 2.0 && (my - cy).abs() <= rh / km / 2.0
+            }).unwrap_or(false);
+        if compare_drag {
+            let d = response.drag_delta();
+            self.compare_centre.0 += (d.x / self.zoom) as f64;
+            self.compare_centre.1 += (d.y / self.zoom) as f64;
+        }
+        let panning = (self.tool == Tool::Select || space_pan) && !compare_drag;
         if response.dragged() && panning {
             self.offset += response.drag_delta();
         }
@@ -4950,6 +5174,62 @@ impl App {
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
+        // Real-world compare overlay (pass 27): true-scale
+        // outline, 50% transparent by default, over the map or
+        // under a redrawn land silhouette.
+        if self.compare_on {
+            if let Some(region) = crate::earth::region(&self.compare_slug) {
+                let km = map.distance_scale.max(0.01);
+                let (cx, cy) = self.compare_centre;
+                let alpha = (self.compare_opacity * 255.0) as u8;
+                let fill = Color32::from_rgba_unmultiplied(230, 90, 60, alpha);
+                let edge = Color32::from_rgba_unmultiplied(255, 220, 200, 235);
+                for poly in crate::earth::region_km(region) {
+                    let pts: Vec<Pos2> = poly.iter()
+                        .map(|&(x, y)| to_screen(cx + x / km, cy - y / km))
+                        .collect();
+                    let mut mesh = egui::Mesh::default();
+                    for tri in crate::earth::triangulate(&poly) {
+                        let base = mesh.vertices.len() as u32;
+                        for &i in &tri {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: pts[i], uv: egui::epaint::WHITE_UV, color: fill });
+                        }
+                        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                    let mut closed = pts.clone();
+                    if let Some(&first) = pts.first() { closed.push(first); }
+                    painter.add(egui::Shape::line(closed,
+                        egui::Stroke::new(1.8, edge)));
+                }
+                if self.compare_are_over {
+                    // Map over outline: land silhouette redrawn
+                    // near-opaque so ARE reads on top.
+                    let mut mesh = egui::Mesh::default();
+                    for cell in map.cells.iter().filter(|c| c.is_land()) {
+                        if cell.polygon.len() < 3 { continue; }
+                        let base = mesh.vertices.len() as u32;
+                        for &(x, y) in &cell.polygon {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: to_screen(x, y), uv: egui::epaint::WHITE_UV,
+                                color: Color32::from_rgba_unmultiplied(240, 232, 210, 215) });
+                        }
+                        for i in 1..cell.polygon.len() - 1 {
+                            mesh.indices.extend_from_slice(
+                                &[base, base + i as u32, base + i as u32 + 1]);
+                        }
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+                let (rw, rh) = crate::earth::region_extent_km(region);
+                painter.text(to_screen(cx, cy - rh / km / 2.0) + egui::vec2(0.0, -10.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("{} · {:.0}×{:.0} km · true scale", region.name, rw, rh),
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(255, 230, 210));
+            }
+        }
         let mut placed: Vec<egui::Rect> = Vec::new();
         if self.layers.decor {
             for icon in &map.decor {
@@ -5116,7 +5396,7 @@ impl App {
             }
         }
 
-        if self.layers.towns {
+        if self.layers.towns && !(self.compare_on && zoom < 0.25) {
             let mut burgs: Vec<_> = map.active_burgs().collect();
             burgs.sort_by(|a, b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
             for burg in burgs {
