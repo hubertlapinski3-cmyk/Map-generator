@@ -113,12 +113,14 @@ pub struct Layers {
     pub provinces: bool,
     pub hillshade: bool,
     pub contours: bool,
+    pub grid: bool,
+    pub legend: bool,
     pub kingdom_alpha: f64,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, kingdom_alpha: 0.32 }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, kingdom_alpha: 0.32 }
     }
 }
 
@@ -340,6 +342,36 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
                 disc(&mut img, x, y, 2.4*scale.max(0.7), [250,247,238]);
                 disc(&mut img, x, y, 1.5*scale.max(0.7), [45,40,34]);
             }
+        }
+    }
+    if layers.grid {
+        // 100-unit graticule in map coordinates.
+        let step = 100.0;
+        let mut gx = step;
+        while gx < map.width {
+            line_w(&mut img, pt(gx, 0.0), pt(gx, map.height), [120, 130, 140], 0.5);
+            gx += step;
+        }
+        let mut gy = step;
+        while gy < map.height {
+            line_w(&mut img, pt(0.0, gy), pt(map.width, gy), [120, 130, 140], 0.5);
+            gy += step;
+        }
+    }
+    if layers.legend && atlas {
+        // Kingdom swatches along the bottom margin (names via atlas labels
+        // would need text layout; swatch order = kingdom list order).
+        let y = top + map.height * scale + 14.0 * scale.max(0.6);
+        let mut x = margin;
+        for s in map.active_states() {
+            for dy in 0..12 { for dx in 0..12 {
+                let (px, py) = ((x + dx as f64) as u32, (y + dy as f64) as u32);
+                if px < img.width() && py < img.height() {
+                    img.put_pixel(px, py, Rgb(s.color));
+                }
+            } }
+            x += 20.0;
+            if x > margin + map.width * scale - 20.0 { break; }
         }
     }
     if atlas {

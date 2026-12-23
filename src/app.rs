@@ -2,7 +2,8 @@
 //! dark modern chrome, atlas canvas, left tool rail, right inspector,
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
-use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot};
+use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot,
+    BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, shared_edge, Layers, GUI_HALO};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
@@ -405,9 +406,7 @@ impl App {
         let mut changed = false;
         match kind.as_str() {
             "kingdom" => if let Some(x) = map.states.iter_mut().find(|x| x.id == id) {
-                if x.full_name == x.name || x.full_name.ends_with(&x.name) {
-                    x.full_name = x.full_name.replace(&x.name.clone(), &name);
-                }
+                if x.full_name == x.name { x.full_name = name.clone(); } else if let Some(prefix) = x.full_name.strip_suffix(&x.name.clone()) { x.full_name = format!("{prefix}{name}"); }
                 changed = x.name != name; x.name = name;
             },
             "town" => if let Some(x) = map.burgs.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
@@ -460,6 +459,22 @@ impl App {
                     Err(e) => format!("export error: {e}"),
                 };
             }
+        }
+    }
+
+    fn export_text(&mut self, kind: &str) {
+        let Some(map) = &self.map else { return };
+        let (ext, label, body) = match kind {
+            "svg" => ("svg", "SVG atlas", map.export_svg()),
+            "geojson" => ("geojson", "GeoJSON", map.export_geojson()),
+            _ => ("json", "JSON summary", map.export_json()),
+        };
+        if let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext])
+            .set_file_name(format!("{}-atlas.{ext}", map.name)).save_file() {
+            self.status = match std::fs::write(&p, body) {
+                Ok(()) => format!("Exported {label} {}", p.display()),
+                Err(e) => format!("export error: {e}"),
+            };
         }
     }
 
@@ -998,6 +1013,9 @@ impl eframe::App for App {
                         if ui.button("Save  (Ctrl+S)").clicked() { self.save(); ui.close(); }
                         if ui.button("Save as…  (Ctrl+Shift+S)").clicked() { self.save_as(); ui.close(); }
                         if ui.button("Export atlas PNG  (Ctrl+E)").clicked() { self.export_png(); ui.close(); }
+                        if ui.button("Export atlas SVG…").clicked() { self.export_text("svg"); ui.close(); }
+                        if ui.button("Export GeoJSON…").clicked() { self.export_text("geojson"); ui.close(); }
+                        if ui.button("Export JSON summary…").clicked() { self.export_text("json"); ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("Welcome / sample card").clicked() { self.show_welcome = true; ui.close(); }
@@ -1530,7 +1548,7 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = (avail * 0.42).clamp(90.0, 252.0);
+        let layers_h = (avail * 0.46).clamp(90.0, 282.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1747,8 +1765,10 @@ impl App {
                                 }
                                 if let Some(s) = map.states.iter_mut().find(|s| s.id == sid) {
                                     // Keep "Kingdom of X" full names in sync.
-                                    if s.full_name == s.name || s.full_name.ends_with(&s.name) {
-                                        s.full_name = s.full_name.replace(&s.name.clone(), &name);
+                                    if s.full_name == s.name {
+                                        s.full_name = name.clone();
+                                    } else if let Some(prefix) = s.full_name.strip_suffix(&s.name.clone()) {
+                                        s.full_name = format!("{prefix}{name}");
                                     }
                                     s.name = name;
                                 }
@@ -1813,6 +1833,55 @@ impl App {
                             self.dirty = true;
                         }
                     }
+                }
+
+                // Kingdom form / type / expansionism (Azgaar state editor)
+                if let Some(st) = map.states.iter().find(|x| x.id == self.paint_state && !x.removed).cloned() {
+                    ui.horizontal(|ui| {
+                        ui.label("Form:");
+                        let mut chosen: Option<&str> = None;
+                        egui::ComboBox::from_id_salt("state-form").width(150.0)
+                            .selected_text(format!("{} ({})", st.form_name, st.form))
+                            .show_ui(ui, |ui| {
+                                for (cat, names) in STATE_FORMS {
+                                    ui.label(egui::RichText::new(cat).color(MUTED).small());
+                                    for n in names {
+                                        if ui.selectable_label(st.form_name == *n, *n).clicked() { chosen = Some(n); }
+                                    }
+                                }
+                            });
+                        if let Some(f) = chosen {
+                            let snap = map.snapshot();
+                            if map.set_state_form(st.id, f) {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.dirty = true;
+                                self.status = format!("{} is now a {f}", st.name);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Type:");
+                        let mut kind = st.kind.clone();
+                        egui::ComboBox::from_id_salt("state-type").width(110.0)
+                            .selected_text(kind.clone()).show_ui(ui, |ui| {
+                                for t in CULTURE_TYPES {
+                                    ui.selectable_value(&mut kind, t.to_string(), t);
+                                }
+                            });
+                        let mut exp = st.expansionism;
+                        let resp = ui.add(egui::DragValue::new(&mut exp).speed(0.1)
+                            .range(0.0..=99.0).prefix("expansion "));
+                        if kind != st.kind || resp.drag_stopped() || resp.lost_focus() {
+                            if kind != st.kind || (exp - st.expansionism).abs() > f64::EPSILON {
+                                let snap = map.snapshot();
+                                if map.set_state_props(st.id, &kind, exp) {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new(format!("Full name: {}", st.full_name)).color(MUTED).small());
                 }
 
                 // Provinces + biomes
@@ -2029,6 +2098,31 @@ impl App {
                     }
                 }
 
+                if let Some(cu) = map.cultures.iter().find(|x| x.id == self.paint_culture && !x.removed).cloned() {
+                    ui.horizontal(|ui| {
+                        ui.label("Type:");
+                        let mut kind = cu.kind.clone();
+                        egui::ComboBox::from_id_salt("culture-type").width(110.0)
+                            .selected_text(kind.clone()).show_ui(ui, |ui| {
+                                for t in CULTURE_TYPES {
+                                    ui.selectable_value(&mut kind, t.to_string(), t);
+                                }
+                            });
+                        let mut exp = cu.expansionism;
+                        let resp = ui.add(egui::DragValue::new(&mut exp).speed(0.1)
+                            .range(0.0..=99.0).prefix("expansion "));
+                        if kind != cu.kind || resp.drag_stopped() || resp.lost_focus() {
+                            if kind != cu.kind || (exp - cu.expansionism).abs() > f64::EPSILON {
+                                let snap = map.snapshot();
+                                if map.set_culture_props(cu.id, &kind, exp, &cu.code) {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                }
+
                 // Rivers / routes (select on canvas with River/Route tool)
                 section(ui, "RIVERS & ROUTES");
                 ui.label(egui::RichText::new("River tool (R) / Route tool (U): click on the map to select.").color(MUTED).small());
@@ -2056,6 +2150,23 @@ impl App {
                                 self.status = format!("River name refused (duplicate or empty) — restored '{name}'");
                             }
                             RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
+                        }
+                        if let Some(rv) = map.rivers.iter().find(|r| r.id == id).cloned() {
+                            ui.horizontal(|ui| {
+                                ui.label("Group:");
+                                let mut g = rv.group.clone();
+                                egui::ComboBox::from_id_salt("river-group").width(110.0)
+                                    .selected_text(g.clone()).show_ui(ui, |ui| {
+                                        for t in RIVER_GROUPS { ui.selectable_value(&mut g, t.to_string(), t); }
+                                    });
+                                if g != rv.group {
+                                    let snap = map.snapshot();
+                                    if map.set_river_group(id, &g) {
+                                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                        self.dirty = true;
+                                    }
+                                }
+                            });
                         }
                         if ui.button("Delete river").clicked() { delete = true; }
                     }
@@ -2096,6 +2207,21 @@ impl App {
                             }
                             RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
+                        ui.horizontal(|ui| {
+                            ui.label("Group:");
+                            let mut g = group.clone();
+                            egui::ComboBox::from_id_salt("route-group").width(110.0)
+                                .selected_text(g.clone()).show_ui(ui, |ui| {
+                                    for t in ROUTE_GROUPS { ui.selectable_value(&mut g, t.to_string(), t); }
+                                });
+                            if g != group {
+                                let snap = map.snapshot();
+                                if map.set_route_group(id, &g) {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.dirty = true;
+                                }
+                            }
+                        });
                         if ui.button("Delete route").clicked() { delete = true; }
                     }
                     if delete {
@@ -2165,6 +2291,23 @@ impl App {
                             }
                             self.dirty = true;
                         }
+                        if !b.capital {
+                            ui.horizontal(|ui| {
+                                ui.label("Group:");
+                                let mut g = if b.group.is_empty() { "town".to_string() } else { b.group.clone() };
+                                let before = g.clone();
+                                egui::ComboBox::from_id_salt("burg-group").width(110.0)
+                                    .selected_text(g.clone()).show_ui(ui, |ui| {
+                                        for t in BURG_GROUPS.iter().skip(1) {
+                                            ui.selectable_value(&mut g, t.to_string(), *t);
+                                        }
+                                    });
+                                if g != before {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                    b.group = g; self.dirty = true;
+                                }
+                            });
+                        }
                         if !b.capital && ui.button("Make capital of its kingdom").clicked() {
                             make_capital = true;
                         }
@@ -2192,6 +2335,42 @@ impl App {
                         }
                     }
                 }
+                section(ui, "MAP SETTINGS");
+                ui.horizontal(|ui| {
+                    ui.label("Scale:");
+                    let mut scale = map.distance_scale;
+                    let resp = ui.add(egui::DragValue::new(&mut scale).speed(0.01)
+                        .range(0.01..=1000.0).suffix(format!(" {} / unit", map.distance_unit)));
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        if (scale - map.distance_scale).abs() > f64::EPSILON {
+                            let snap = map.snapshot();
+                            let unit = map.distance_unit.clone();
+                            if map.set_distance(scale, &unit) {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.dirty = true;
+                                self.status = format!("Scale set: 1 unit = {scale} {unit}");
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Unit:");
+                    let mut unit = map.distance_unit.clone();
+                    let resp = ui.add(egui::TextEdit::singleline(&mut unit).desired_width(70.0));
+                    if resp.lost_focus() && unit.trim() != map.distance_unit {
+                        let snap = map.snapshot();
+                        let scale = map.distance_scale;
+                        if map.set_distance(scale, &unit) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.dirty = true;
+                        } else { self.status = "Unit refused (empty or too long)".into(); }
+                    }
+                });
+                ui.label(egui::RichText::new(format!(
+                    "Canvas {:.0}×{:.0} · {:.0}×{:.0} {}",
+                    map.width, map.height,
+                    map.width * map.distance_scale, map.height * map.distance_scale,
+                    map.distance_unit)).color(MUTED).small());
                 ui.label(
                     egui::RichText::new(format!(
                         "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
@@ -2222,20 +2401,22 @@ impl App {
                 }
             }
             let mut changed = false;
-            ui.columns(2, |cols| {
+            ui.columns(3, |cols| {
                 for c in cols.iter_mut() { c.spacing_mut().item_spacing.y = 2.0; }
                 changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
                 changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
                 changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
                 changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
-                changed |= cols[0].checkbox(&mut self.layers.cultures, "Cultures").changed();
-                changed |= cols[0].checkbox(&mut self.layers.biomes, "Biomes").changed();
+                changed |= cols[0].checkbox(&mut self.layers.grid, "Grid").changed();
+                changed |= cols[1].checkbox(&mut self.layers.cultures, "Cultures").changed();
+                changed |= cols[1].checkbox(&mut self.layers.biomes, "Biomes").changed();
                 changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
                 changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
-                changed |= cols[1].checkbox(&mut self.layers.towns, "Towns").changed();
-                changed |= cols[1].checkbox(&mut self.layers.labels, "Labels").changed();
-                changed |= cols[1].checkbox(&mut self.layers.contours, "Contours").changed();
-                changed |= cols[1].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
+                changed |= cols[1].checkbox(&mut self.layers.legend, "Legend").changed();
+                changed |= cols[2].checkbox(&mut self.layers.towns, "Towns").changed();
+                changed |= cols[2].checkbox(&mut self.layers.labels, "Labels").changed();
+                changed |= cols[2].checkbox(&mut self.layers.contours, "Contours").changed();
+                changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
             });
             // Wash priority is exclusive; say so instead of surprising.
             let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
@@ -3038,9 +3219,7 @@ impl App {
                         LabelTarget::State(id) => map.states.iter_mut().find(|st| st.id == id && !st.removed)
                             .map(|st| {
                                 let c = st.name != name;
-                                if st.full_name == st.name || st.full_name.ends_with(&st.name) {
-                                    st.full_name = st.full_name.replace(&st.name.clone(), &name);
-                                }
+                                if st.full_name == st.name { st.full_name = name.clone(); } else if let Some(prefix) = st.full_name.strip_suffix(&st.name.clone()) { st.full_name = format!("{prefix}{name}"); }
                                 st.name = name.clone(); c
                             }).unwrap_or(false),
                     };
@@ -3075,6 +3254,37 @@ impl App {
             }
         }
 
+        if self.layers.grid {
+            let step = 100.0f32;
+            let mut gx = step;
+            while (gx as f64) < map.width {
+                painter.line_segment([to_screen(gx as f64, 0.0), to_screen(gx as f64, map.height)],
+                    Stroke::new(0.7, Color32::from_rgba_unmultiplied(90, 100, 110, 110)));
+                gx += step;
+            }
+            let mut gy = step;
+            while (gy as f64) < map.height {
+                painter.line_segment([to_screen(0.0, gy as f64), to_screen(map.width, gy as f64)],
+                    Stroke::new(0.7, Color32::from_rgba_unmultiplied(90, 100, 110, 110)));
+                gy += step;
+            }
+        }
+        if self.layers.legend {
+            let states: Vec<_> = map.active_states().cloned().collect();
+            let row_h = 18.0;
+            let box_h = 12.0 + row_h * states.len() as f32;
+            let origin = Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0);
+            painter.rect_filled(egui::Rect::from_min_size(origin, Vec2::new(150.0, box_h)),
+                6.0, Color32::from_rgba_unmultiplied(16, 18, 22, 205));
+            for (i, st) in states.iter().enumerate() {
+                let y = origin.y + 8.0 + i as f32 * row_h;
+                painter.rect_filled(egui::Rect::from_min_size(
+                    Pos2::new(origin.x + 8.0, y), Vec2::splat(12.0)), 3.0, c32(st.color));
+                painter.text(Pos2::new(origin.x + 26.0, y + 6.0),
+                    egui::Align2::LEFT_CENTER, &st.full_name,
+                    egui::FontId::proportional(12.0), TEXT);
+            }
+        }
         // Compass + scale + zoom pill
         let compass = Pos2::new(rect.max.x - 28.0, rect.min.y + 36.0);
         painter.circle_stroke(compass, 16.0, Stroke::new(1.0, Color32::from_gray(80)));

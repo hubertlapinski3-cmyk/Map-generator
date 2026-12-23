@@ -52,6 +52,9 @@ pub struct State {
     pub form_name: String,
     pub color: [u8; 3],
     pub capital_burg: u32,
+    pub form: String,
+    pub kind: String,
+    pub expansionism: f64,
     pub removed: bool,
     /// Azgaar stores notes as a `note` field on the entity itself.
     pub note: String,
@@ -68,6 +71,7 @@ pub struct Burg {
     pub culture: u32,
     pub capital: bool,
     pub population: f64,
+    pub group: String,
     pub removed: bool,
     pub note: String,
 }
@@ -84,6 +88,8 @@ pub struct River {
     /// Azgaar discharge (m3/s-ish) and mouth width; drive render width.
     pub discharge: f64,
     pub width: f64,
+    pub group: String,
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,8 +106,29 @@ pub struct Culture {
     pub id: u32,
     pub name: String,
     pub color: [u8; 3],
+    pub kind: String,
+    pub expansionism: f64,
+    pub code: String,
     pub removed: bool,
 }
+
+/// Azgaar culture/state types (data/culture-types.ts).
+pub const CULTURE_TYPES: [&str; 7] =
+    ["Generic", "Hunting", "Highland", "River", "Lake", "Naval", "Nomadic"];
+/// Azgaar STATE_FORMS (model/political/states-generator.ts), category -> formNames.
+pub const STATE_FORMS: [(&str, &[&str]); 5] = [
+    ("Monarchy", &["Beylik","Chiefdom","Despotate","Dominion","Duchy","Emirate","Empire","Horde","Grand Duchy","Heptarchy","Khaganate","Khanate","Kingdom","Marches","Paramount Chiefdom","Principality","Satrapy","Shogunate","Sultanate","Tsardom","Tribe","Ulus","Viceroyalty"]),
+    ("Republic", &["Chancellery","City-state","Diarchy","Federation","Free City","Junta","Most Serene Republic","Oligarchy","Protectorate","Republic","Tetrarchy","Trade Company","Tribal Council","Triumvirate"]),
+    ("Union", &["Clans Union","Confederacy","Confederation","Conglomerate","Commonwealth","League","Union","United Hordes","United Kingdom","United Provinces","United Republic","United States","United Tribes"]),
+    ("Theocracy", &["Bishopric","Brotherhood","Caliphate","Diocese","Divine Duchy","Divine Grand Duchy","Divine Principality","Divine Kingdom","Divine Empire","Eparchy","Exarchate","Holy State","Imamah","Patriarchate","See","Shamanate","Thearchy","Theocracy","Priesthood"]),
+    ("Anarchy", &["Commune","Community","Council","Free Territory","Tribes"]),
+];
+pub fn state_form_category(form_name: &str) -> Option<&'static str> {
+    STATE_FORMS.iter().find(|(_, names)| names.contains(&form_name)).map(|(c, _)| *c)
+}
+pub const BURG_GROUPS: [&str; 9] = ["capital", "city", "town", "village", "hamlet", "fort", "monastery", "caravanserai", "trading_post"];
+pub const ROUTE_GROUPS: [&str; 3] = ["roads", "trails", "searoutes"];
+pub const RIVER_GROUPS: [&str; 3] = ["regular", "frozen", "lava"];
 
 #[derive(Clone, Debug, Default)]
 pub struct Province {
@@ -181,6 +208,8 @@ pub struct MapData {
     states_line: usize,
     burgs_line: usize,
 }
+
+fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 
 fn parse_hex_color(s: &str) -> [u8; 3] {
     let h = s.trim_start_matches('#');
@@ -609,6 +638,10 @@ impl MapData {
         }
         for b in &mut self.burgs {
             if b.state == 0 { b.capital = false; }
+            // Group mirrors capital status in memory too, so exports
+            // and the GUI combo never lie between edit and save.
+            if b.capital { b.group = "capital".into(); }
+            else if b.group == "capital" || b.group.is_empty() { b.group = "town".into(); }
         }
     }
     /// Referential-integrity check used before writing a save.
@@ -691,10 +724,17 @@ impl MapData {
         // Editable title persists as lore.name in settings record.
         if lines.len() > 1 {
             if let Ok(mut settings) = serde_json::from_str::<Value>(&lines[1]) {
+                let mut dirty = false;
                 if settings.pointer("/lore/name").and_then(|v| v.as_str()) != Some(self.name.as_str()) {
-                    settings["lore"]["name"] = Value::String(self.name.clone());
-                    lines[1] = settings.to_string();
+                    settings["lore"]["name"] = Value::String(self.name.clone()); dirty = true;
                 }
+                if settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()) != Some(self.distance_scale)
+                    || settings.pointer("/units/distance/unit").and_then(|v| v.as_str()) != Some(self.distance_unit.as_str()) {
+                    settings["units"]["distance"]["scale"] = Value::from(self.distance_scale);
+                    settings["units"]["distance"]["unit"] = Value::String(self.distance_unit.clone());
+                    dirty = true;
+                }
+                if dirty { lines[1] = settings.to_string(); }
             }
         }
         // Pack burg array: cell -> burg id (0 = none).
@@ -791,6 +831,11 @@ impl MapData {
                         .map(|p| Value::from(p.id)).collect());
                     if let Some(obj) = entry.as_object_mut() { obj.remove("label"); }
                     entry["formName"] = Value::String(if s.form_name.is_empty() { "Kingdom".into() } else { s.form_name.clone() });
+                    entry["form"] = Value::String(if s.form.is_empty() {
+                        state_form_category(&s.form_name).unwrap_or("Monarchy").into()
+                    } else { s.form.clone() });
+                    entry["type"] = Value::String(if s.kind.is_empty() { "Generic".into() } else { s.kind.clone() });
+                    entry["expansionism"] = Value::from(s.expansionism.clamp(0.0, 99.0));
                     let urban: f64 = self.active_burgs().filter(|b| b.state == s.id).map(|b| b.population).sum();
                     let rural: f64 = self.cells.iter().filter(|c| c.is_land() && c.state == s.id).map(|c| c.population).sum();
                     entry["urban"] = Value::from((urban * 1000.0).round() / 1000.0);
@@ -835,7 +880,7 @@ impl MapData {
                     "i": b.id, "name": b.name, "cell": b.cell, "x": b.x, "y": b.y,
                     "state": b.state, "culture": b.culture,
                     "capital": if b.capital {1} else {0},
-"population": b.population, "group": if b.capital {"capital"} else {"town"},
+"population": b.population, "group": if b.capital {"capital"} else if b.group.is_empty() {"town"} else {b.group.as_str()},
                     "note": b.note,
                     "feature": self.cells.get(b.cell).map(|c| c.feature).unwrap_or(0),
                     "type": "Generic", "citadel": 0, "walls": 0, "shanty": 0, "temple": 0
@@ -849,13 +894,9 @@ impl MapData {
                 slot["capital"] = Value::from(if b.capital { 1 } else { 0 });
                 slot["population"] = Value::from(b.population);
                 slot["culture"] = Value::from(b.culture);
-                // Preserve original group (city/village/fort/...) unless
-                // capital status actually changed.
-                let old_group = slot["group"].as_str().unwrap_or("town").to_string();
-                let group = if b.capital { "capital".to_string() }
-                    else if old_group == "capital" { "town".to_string() }
-                    else { old_group };
-                slot["group"] = Value::String(group);
+                slot["group"] = Value::String(if b.capital { "capital".into() }
+                    else if b.group.is_empty() || b.group == "capital" { "town".into() }
+                    else { b.group.clone() });
                 if let Some(c) = self.cells.get(b.cell) { slot["feature"] = Value::from(c.feature); }
                 if let Some(obj) = slot.as_object_mut() { obj.remove("label"); }
                 if b.note.trim().is_empty() {
@@ -871,10 +912,14 @@ impl MapData {
         for entry in raw_cultures.iter_mut() {
             if let Some(id) = entry["i"].as_u64() {
                 if let Some(c) = self.cultures.iter().find(|c| c.id as u64 == id) {
+                    if c.id == 0 { continue; } // Wildlands sentinel untouched
                     entry["name"] = Value::String(c.name.clone());
                     entry["color"] = Value::String(format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]));
                     let cells = self.cells.iter().filter(|x| x.is_land() && x.culture == c.id).count();
                     entry["cells"] = Value::from(cells);
+                    entry["type"] = Value::String(if c.kind.is_empty() { "Generic".into() } else { c.kind.clone() });
+                    entry["expansionism"] = Value::from(c.expansionism.clamp(0.0, 99.0));
+                    entry["code"] = Value::String(c.code.clone());
                 }
             }
         }
@@ -967,6 +1012,8 @@ impl MapData {
                 if removed_rivers.contains(&(id as u32)) { continue; }
                 if let Some(r) = self.rivers.iter().find(|r| r.id as u64 == id) {
                     entry["name"] = Value::String(r.name.clone());
+                    if !r.group.is_empty() { entry["group"] = Value::String(r.group.clone()); }
+                    if !r.kind.is_empty() { entry["type"] = Value::String(r.kind.clone()); }
                     if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
                 }
             }
@@ -981,6 +1028,7 @@ impl MapData {
                 if removed_routes.contains(&(id as u32)) { continue; }
                 if let Some(r) = self.routes.iter().find(|r| r.id as u64 == id) {
                     entry["name"] = Value::String(r.name.clone());
+                    if !r.group.is_empty() { entry["group"] = Value::String(r.group.clone()); }
                     if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
                 }
             }
@@ -1180,6 +1228,7 @@ impl MapData {
             culture,
             capital: false,
             population: 1.0,
+            group: "town".into(),
             removed: false,
             note: String::new(),
         });
@@ -1326,6 +1375,8 @@ impl MapData {
             cells_province: self.cells.iter().map(|c| c.province).collect(),
             cells_biome: self.cells.iter().map(|c| c.biome).collect(),
             provinces: self.provinces.clone(),
+            distance_scale: self.distance_scale,
+            distance_unit: self.distance_unit.clone(),
         }
     }
 
@@ -1344,6 +1395,8 @@ impl MapData {
         self.rivers = snap.rivers.clone();
         self.routes = snap.routes.clone();
         self.provinces = snap.provinces.clone();
+        self.distance_scale = snap.distance_scale;
+        self.distance_unit = snap.distance_unit.clone();
     }
 
 
@@ -1466,7 +1519,7 @@ impl MapData {
     pub fn create_state(&mut self, name: String, color: [u8; 3], seed: Option<(f64, f64, f64)>) -> u32 {
         if self.name_taken("kingdom", &name, 0) { return 0; }
         let id = self.states.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-        self.states.push(State { id, name: name.clone(), full_name: name, form_name: "Kingdom".into(), color, capital_burg: 0, removed: false, note: String::new() });
+        self.states.push(State { id, name: name.clone(), full_name: name, form_name: "Kingdom".into(), color, capital_burg: 0, form: "Monarchy".into(), kind: "Generic".into(), expansionism: 1.0, removed: false, note: String::new() });
         if let Some((x, y, r)) = seed {
             self.paint(x, y, r, id);
             let cap = self.active_burgs().filter(|b| b.state == id)
@@ -1705,6 +1758,321 @@ impl MapData {
         // Rivers/routes excluded: Azgaar legitimately repeats segment
         // names (ARE itself has Arpi x2), so flagging them is noise.
         out
+    }
+
+    /// Set a kingdom's formName (Kingdom/Empire/Republic/...); the
+    /// government category and a derived fullName follow, Azgaar-style.
+    /// A custom fullName that is neither the name nor "<form> of <name>"
+    /// is left alone.
+    pub fn set_state_form(&mut self, id: u32, form_name: &str) -> bool {
+        let Some(cat) = state_form_category(form_name) else { return false };
+        if id == 0 { return false; }
+        let Some(s) = self.states.iter_mut().find(|s| s.id == id && !s.removed) else { return false };
+        if s.form_name == form_name { return false; }
+        let old = s.form_name.clone();
+        s.form_name = form_name.to_string();
+        s.form = cat.to_string();
+        if s.full_name == s.name || s.full_name == format!("{old} of {}", s.name) {
+            s.full_name = if form_name == "Kingdom" && s.name.len() == 1 {
+                s.name.clone() // ARE convention: single-letter kingdoms stay bare
+            } else {
+                format!("{form_name} of {}", s.name)
+            };
+        }
+        true
+    }
+
+    pub fn set_state_props(&mut self, id: u32, kind: &str, expansionism: f64) -> bool {
+        if id == 0 || !CULTURE_TYPES.contains(&kind) || !expansionism.is_finite() { return false; }
+        let Some(s) = self.states.iter_mut().find(|s| s.id == id && !s.removed) else { return false };
+        s.kind = kind.to_string();
+        s.expansionism = expansionism.clamp(0.0, 99.0);
+        true
+    }
+
+    pub fn set_culture_props(&mut self, id: u32, kind: &str, expansionism: f64, code: &str) -> bool {
+        if id == 0 || !CULTURE_TYPES.contains(&kind) || !expansionism.is_finite() { return false; }
+        let Some(c) = self.cultures.iter_mut().find(|c| c.id == id && !c.removed) else { return false };
+        c.kind = kind.to_string();
+        c.expansionism = expansionism.clamp(0.0, 99.0);
+        c.code = code.trim().chars().take(8).collect();
+        true
+    }
+
+    /// Burg group (city/town/village/fort/monastery). Capitals stay
+    /// "capital" — Azgaar derives icon/label class from it.
+    pub fn set_burg_group(&mut self, id: u32, group: &str) -> bool {
+        if !BURG_GROUPS.contains(&group) { return false; }
+        let Some(b) = self.burgs.iter_mut().find(|b| b.id == id && !b.removed) else { return false };
+        if b.capital && group != "capital" { return false; }
+        if !b.capital && group == "capital" { return false; }
+        b.group = group.to_string();
+        true
+    }
+
+    pub fn set_route_group(&mut self, id: u32, group: &str) -> bool {
+        if !ROUTE_GROUPS.contains(&group) { return false; }
+        let Some(r) = self.routes.iter_mut().find(|r| r.id == id && !r.removed) else { return false };
+        r.group = group.to_string();
+        true
+    }
+
+    pub fn set_river_group(&mut self, id: u32, group: &str) -> bool {
+        if !RIVER_GROUPS.contains(&group) { return false; }
+        let Some(r) = self.rivers.iter_mut().find(|r| r.id == id && !r.removed) else { return false };
+        r.group = group.to_string();
+        true
+    }
+
+    /// Distance scale (map units -> real units) + unit label, saved to
+    /// settings units.distance exactly where Azgaar reads it.
+    pub fn set_distance(&mut self, scale: f64, unit: &str) -> bool {
+        if !scale.is_finite() || scale <= 0.0 || scale > 1000.0 { return false; }
+        let unit = unit.trim();
+        if unit.is_empty() || unit.len() > 16 { return false; }
+        self.distance_scale = scale;
+        self.distance_unit = unit.to_string();
+        true
+    }
+
+    fn esc(s: &str) -> String {
+        s.chars().filter(|c| !c.is_control() || *c == '\t')
+            .collect::<String>()
+            .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    /// Vector atlas: terrain cells, kingdom wash + borders, rivers,
+    /// routes, towns, kingdom/capital labels, title, scale bar, legend.
+    /// Coordinates are map units; print-ready at any size.
+    pub fn export_svg(&self) -> String {
+        let (w, h) = (self.width, self.height);
+        // Legend layout first so the canvas grows instead of dropping
+        // kingdoms: wrap entries into rows under the panel.
+        let mut legend: Vec<(f64, f64, &State)> = Vec::new();
+        {
+            let (mut lx, mut row) = (40.0f64, 0usize);
+            for s in self.active_states() {
+                let ew = 24.0 + 7.0 * s.full_name.chars().count() as f64;
+                if lx + ew > w + 40.0 && lx > 40.0 { lx = 40.0; row += 1; }
+                legend.push((lx, row as f64, s));
+                lx += ew;
+            }
+        }
+        let legend_rows = legend.iter().map(|e| e.1).fold(0.0, f64::max) + 1.0;
+        let extra = 96.0 + legend_rows * 18.0 + 34.0;
+        let mut o = String::with_capacity(1 << 20);
+        o.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+            w + 80.0, h + extra, w + 80.0, h + extra));
+        o.push_str(&format!("<rect width=\"100%\" height=\"100%\" fill=\"#f3eddc\"/>\n"));
+        o.push_str(&format!(
+            "<text x=\"{}\" y=\"42\" text-anchor=\"middle\" font-family=\"Cinzel,serif\" font-size=\"30\" letter-spacing=\"6\" fill=\"#2b261e\">{}</text>\n",
+            (w + 80.0) / 2.0, Self::esc(&self.name.to_uppercase())));
+        o.push_str("<g transform=\"translate(40,64)\">\n");
+        o.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"#b9e1ff\"/>\n"));
+        for (i, cell) in self.cells.iter().enumerate() {
+            if cell.polygon.len() < 3 { continue; }
+            let c = crate::render::cell_color(self, i, crate::render::Layers::default());
+            let pts: Vec<String> = cell.polygon.iter()
+                .map(|p| format!("{:.1},{:.1}", p.0, p.1)).collect();
+            o.push_str(&format!("<polygon points=\"{}\" fill=\"#{:02x}{:02x}{:02x}\"/>\n",
+                pts.join(" "), c[0], c[1], c[2]));
+        }
+        // Borders + coast as shared edges.
+        for (i, cell) in self.cells.iter().enumerate() {
+            for &n in &cell.neighbors {
+                if n <= i { continue; }
+                let other = &self.cells[n];
+                let coast = cell.is_land() != other.is_land();
+                let border = cell.is_land() && other.is_land()
+                    && cell.state != 0 && other.state != 0 && cell.state != other.state;
+                if !coast && !border { continue; }
+                if let Some((a, b)) = crate::render::shared_edge(cell, other) {
+                    let (stroke, sw) = if coast { ("#465a69", 1.1) } else { ("#342c24", 1.2) };
+                    o.push_str(&format!(
+                        "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>\n",
+                        a.0, a.1, b.0, b.1));
+                }
+            }
+        }
+        for route in self.active_routes() {
+            let sea = route.group == "searoutes";
+            let pts: Vec<String> = route.points.iter()
+                .map(|p| format!("{:.1},{:.1}", p.0, p.1)).collect();
+            o.push_str(&format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\" stroke-dasharray=\"4 3\"/>\n",
+                pts.join(" "), if sea { "#506eaa" } else { "#7a5430" }));
+        }
+        for river in self.active_rivers() {
+            let raw: Vec<(f64, f64)> = river.cells.iter()
+                .filter_map(|&c| self.cells.get(c)).map(|c| (c.x, c.y)).collect();
+            let pts = crate::render::chaikin(&raw, 2);
+            if pts.len() < 2 { continue; }
+            let sw = crate::render::river_width(river.discharge, river.width, river.length);
+            let p: Vec<String> = pts.iter().map(|q| format!("{:.1},{:.1}", q.0, q.1)).collect();
+            o.push_str(&format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"#3466ba\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>\n",
+                p.join(" "), sw * 1.6));
+        }
+        for s in self.active_states() {
+            if let Some((x, y)) = self.state_centroid(s.id) {
+                o.push_str(&format!(
+                    "<text x=\"{x:.0}\" y=\"{y:.0}\" text-anchor=\"middle\" font-family=\"Cinzel,serif\" font-size=\"17\" letter-spacing=\"3\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.6\">{}</text>\n",
+                    Self::esc(&s.name.to_uppercase())));
+            }
+        }
+        for b in self.active_burgs() {
+            let r = if b.capital { 3.4 } else { 1.7 };
+            o.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r}\" fill=\"#faf7ee\" stroke=\"#2b261e\" stroke-width=\"1.2\"/>\n",
+                b.x, b.y));
+            if b.capital {
+                o.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"12\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.5\">{}</text>\n",
+                    b.x, b.y - 7.0, Self::esc(&b.name)));
+            }
+        }
+        o.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#2b261e\" stroke-width=\"1.5\"/>\n"));
+        o.push_str("</g>\n");
+        // Legend (all kingdoms, wrapped) + scale bar under the panel.
+        let ly0 = h + 92.0;
+        for (lx, row, s) in &legend {
+            let ly = ly0 + row * 18.0;
+            o.push_str(&format!(
+                "<rect x=\"{lx:.0}\" y=\"{:.0}\" width=\"12\" height=\"12\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"#2b261e\"/>\n",
+                ly - 10.0, s.color[0], s.color[1], s.color[2]));
+            o.push_str(&format!(
+                "<text x=\"{:.0}\" y=\"{ly:.0}\" font-family=\"Georgia,serif\" font-size=\"12\" fill=\"#2b261e\">{}</text>\n",
+                lx + 16.0, Self::esc(&s.full_name)));
+        }
+        let ly = ly0 + (legend_rows - 1.0) * 18.0;
+        // Nice-number scale bar that fits the panel at any scale.
+        let target = 160.0 * self.distance_scale;
+        let nice = [1.0,2.0,5.0,10.0,20.0,25.0,50.0,100.0,200.0,250.0,500.0,1000.0,2000.0,5000.0,10000.0,20000.0,50000.0,100000.0]
+            .into_iter().min_by(|a,b| (a-target).abs().partial_cmp(&(b-target).abs()).unwrap()).unwrap();
+        let bar_units = nice / self.distance_scale.max(0.000_001);
+        let bx = 40.0 + w - bar_units;
+        o.push_str(&format!(
+            "<g stroke=\"#2b261e\"><rect x=\"{bx:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"5\" fill=\"#2b261e\"/><rect x=\"{:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"5\" fill=\"#faf7ee\"/></g>\n",
+            ly + 14.0, bar_units / 2.0, bx + bar_units / 2.0, ly + 14.0, bar_units / 2.0));
+        o.push_str(&format!(
+            "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"11\" fill=\"#2b261e\">{} {}</text>\n",
+            bx + bar_units / 2.0, ly + 32.0, nice as i64, Self::esc(&self.distance_unit)));
+        o.push_str("</svg>\n");
+        o
+    }
+
+    /// GeoJSON FeatureCollection in map-unit coordinates (y flipped so
+    /// north is up in GIS tools): per-cell polygons grouped per
+    /// kingdom as MultiPolygon (not dissolved), towns as Points, rivers/routes as
+    /// LineStrings. Properties carry the editor fields.
+    pub fn export_geojson(&self) -> String {
+        let mut features: Vec<Value> = Vec::new();
+        for s in self.active_states() {
+            let polys: Vec<Value> = self.cells.iter()
+                .filter(|c| c.is_land() && c.state == s.id && c.polygon.len() >= 3)
+                .map(|c| {
+                    // Reverse after y-flip: RFC 7946 exterior rings are
+                    // counter-clockwise.
+                    let mut ring: Vec<Value> = c.polygon.iter().rev()
+                        .map(|p| serde_json::json!([round2(p.0), round2(self.height - p.1)])).collect();
+                    if let Some(first) = ring.first().cloned() { ring.push(first); }
+                    Value::Array(vec![Value::Array(ring)])
+                }).collect();
+            let capital = self.burgs.iter().find(|b| b.id == s.capital_burg)
+                .map(|b| b.name.clone()).unwrap_or_default();
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {"type": "MultiPolygon", "coordinates": polys},
+                "properties": {"kind": "kingdom", "id": s.id, "name": s.name,
+                    "fullName": s.full_name, "formName": s.form_name, "form": s.form,
+                    "type": s.kind, "capital": capital,
+                    "color": format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2])}
+            }));
+        }
+        for b in self.active_burgs() {
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [round2(b.x), round2(self.height - b.y)]},
+                "properties": {"kind": "town", "id": b.id, "name": b.name,
+                    "capital": b.capital, "group": b.group, "population": b.population,
+                    "state": self.states.iter().find(|s| s.id == b.state).map(|s| s.name.clone()).unwrap_or_default()}
+            }));
+        }
+        for r in self.active_rivers() {
+            let coords: Vec<Value> = r.cells.iter().filter_map(|&c| self.cells.get(c))
+                .map(|c| serde_json::json!([round2(c.x), round2(self.height - c.y)])).collect();
+            if coords.len() < 2 { continue; }
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": coords},
+                "properties": {"kind": "river", "id": r.id, "name": r.name,
+                    "group": r.group, "length": r.length, "discharge": r.discharge}
+            }));
+        }
+        for r in self.active_routes() {
+            let coords: Vec<Value> = r.points.iter()
+                .map(|p| serde_json::json!([round2(p.0), round2(self.height - p.1)])).collect();
+            if coords.len() < 2 { continue; }
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": coords},
+                "properties": {"kind": "route", "id": r.id, "name": r.name, "group": r.group}
+            }));
+        }
+        serde_json::json!({"type": "FeatureCollection", "name": self.name,
+            "fantasyGenerator": {"units": "map units, y flipped (north up)",
+                "distanceScale": self.distance_scale, "distanceUnit": self.distance_unit},
+            "features": features}).to_string()
+    }
+
+    /// Plain JSON world summary: every editable entity, no geometry
+    /// beyond town/centroid positions. For story notes / other tools.
+    pub fn export_json(&self) -> String {
+        let stats = self.state_stats();
+        serde_json::json!({
+            "name": self.name, "version": self.version, "seed": self.seed,
+            "canvas": [self.width, self.height],
+            "distance": {"scale": self.distance_scale, "unit": self.distance_unit},
+            "kingdoms": self.active_states().map(|s| {
+                let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
+                serde_json::json!({"id": s.id, "name": s.name, "fullName": s.full_name,
+                    "formName": s.form_name, "form": s.form, "type": s.kind,
+                    "expansionism": s.expansionism,
+                    "color": format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]),
+                    "capital": self.burgs.iter().find(|b| b.id == s.capital_burg).map(|b| b.name.clone()),
+                    "cells": cells, "towns": towns, "components": self.state_components(s.id),
+                    "note": s.note})
+            }).collect::<Vec<_>>(),
+            "towns": self.active_burgs().map(|b| serde_json::json!({
+                "id": b.id, "name": b.name, "capital": b.capital, "group": b.group,
+                "population": b.population, "x": round2(b.x), "y": round2(b.y),
+                "kingdom": self.states.iter().find(|s| s.id == b.state).map(|s| s.name.clone()),
+                "culture": self.cultures.iter().find(|c| c.id == b.culture).map(|c| c.name.clone()),
+                "note": b.note})).collect::<Vec<_>>(),
+            "cultures": self.active_cultures().map(|c| serde_json::json!({
+                "id": c.id, "name": c.name, "type": c.kind, "code": c.code,
+                "expansionism": c.expansionism,
+                "cells": self.cells.iter().filter(|x| x.is_land() && x.culture == c.id).count()})
+            ).collect::<Vec<_>>(),
+            "provinces": self.active_provinces().map(|p| serde_json::json!({
+                "id": p.id, "name": p.name,
+                "kingdom": self.states.iter().find(|s| s.id == p.state).map(|s| s.name.clone()),
+                "cells": self.cells.iter().filter(|x| x.is_land() && x.province == p.id).count()})
+            ).collect::<Vec<_>>(),
+            "rivers": self.active_rivers().map(|r| serde_json::json!({
+                "id": r.id, "name": r.name, "group": r.group, "length": r.length,
+                "discharge": r.discharge, "parent": r.parent, "basin": r.basin})
+            ).collect::<Vec<_>>(),
+            "routes": self.active_routes().map(|r| serde_json::json!({
+                "id": r.id, "name": r.name, "group": r.group,
+                "points": r.points.len()})).collect::<Vec<_>>(),
+            "biomes": self.biomes.iter().filter(|b| b.id != 0).map(|b| serde_json::json!({
+                "id": b.id, "name": b.name,
+                "landCells": self.cells.iter().filter(|x| x.is_land() && x.biome == b.id).count()})
+            ).collect::<Vec<_>>(),
+        }).to_string()
     }
 
     pub fn summary(&self) -> String {
@@ -2448,6 +2816,8 @@ pub struct Snapshot {
     cells_province: Vec<u32>,
     cells_biome: Vec<u32>,
     provinces: Vec<Province>,
+    distance_scale: f64,
+    distance_unit: String,
 }
 
 fn json_array(line: &str) -> Result<Vec<Value>> {
@@ -2466,6 +2836,9 @@ fn parse_states(line: &str) -> Result<Vec<State>> {
             form_name: s["formName"].as_str().unwrap_or("").to_string(),
             color: parse_hex_color(s["color"].as_str().unwrap_or("#a0a0a0")),
             capital_burg: s["capital"].as_u64().unwrap_or(0) as u32,
+            form: s["form"].as_str().unwrap_or("").to_string(),
+            kind: s["type"].as_str().unwrap_or("Generic").to_string(),
+            expansionism: s["expansionism"].as_f64().unwrap_or(1.0),
             removed: s["removed"].as_bool().unwrap_or(false),
             note: s["note"].as_str().unwrap_or("").to_string(),
         })
@@ -2486,6 +2859,7 @@ fn parse_burgs(line: &str) -> Result<Vec<Burg>> {
             culture: b["culture"].as_u64().unwrap_or(0) as u32,
             capital: b["capital"].as_u64().unwrap_or(0) == 1,
             population: b["population"].as_f64().unwrap_or(0.0),
+            group: b["group"].as_str().unwrap_or("town").to_string(),
             removed: b["removed"].as_bool().unwrap_or(false),
             note: b["note"].as_str().unwrap_or("").to_string(),
         })
@@ -2500,6 +2874,9 @@ fn parse_cultures(line: &str) -> Result<Vec<Culture>> {
             id: c["i"].as_u64().unwrap_or(0) as u32,
             name: c["name"].as_str().unwrap_or("").to_string(),
             color: parse_hex_color(c["color"].as_str().unwrap_or("#c0c0c0")),
+            kind: c["type"].as_str().unwrap_or("Generic").to_string(),
+            expansionism: c["expansionism"].as_f64().unwrap_or(1.0),
+            code: c["code"].as_str().unwrap_or("").to_string(),
             removed: c["removed"].as_bool().unwrap_or(false),
         })
         .collect())
@@ -2544,6 +2921,8 @@ fn parse_rivers(line: &str) -> Result<Vec<River>> {
             removed: r["removed"].as_bool().unwrap_or(false),
             discharge: r["discharge"].as_f64().unwrap_or(0.0),
             width: r["width"].as_f64().unwrap_or(0.0),
+            group: r["group"].as_str().unwrap_or("regular").to_string(),
+            kind: r["type"].as_str().unwrap_or("River").to_string(),
         })
         .collect())
 }
@@ -2693,6 +3072,66 @@ mod tests {
         let orig = std::fs::read_to_string(&path).unwrap();
         let saved = std::fs::read_to_string(&out).unwrap();
         assert_eq!(orig.lines().count(), saved.lines().count());
+    }
+
+
+    #[test]
+    fn pass12_props_and_exports_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let sid = map.active_states().next().unwrap().id;
+        assert!(map.set_state_form(sid, "Republic"));
+        assert!(!map.set_state_form(sid, "Banana"));
+        let st = map.states.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!((st.form_name.as_str(), st.form.as_str()), ("Republic", "Republic"));
+        assert!(st.full_name.starts_with("Republic of "));
+        assert!(map.set_state_props(sid, "Naval", 4.5));
+        assert!(!map.set_state_props(sid, "Banana", 1.0));
+        let cid = map.active_cultures().next().unwrap().id;
+        assert!(map.set_culture_props(cid, "Highland", 2.5, "XX"));
+        let cap = map.capitals()[0].id;
+        assert!(!map.set_burg_group(cap, "fort"), "capital group locked");
+        let town = map.active_burgs().find(|b| !b.capital).unwrap().id;
+        assert!(map.set_burg_group(town, "fort"));
+        assert!(!map.set_burg_group(town, "capital"));
+        let rid = map.active_routes().next().unwrap().id;
+        assert!(map.set_route_group(rid, "trails"));
+        let wid = map.active_rivers().next().unwrap().id;
+        assert!(map.set_river_group(wid, "frozen"));
+        assert!(map.set_distance(1.25, "km"));
+        assert!(!map.set_distance(0.0, "km"));
+        assert!(!map.set_distance(1.0, "  "));
+        // Undo snapshot restores scale + props.
+        let snap = map.snapshot();
+        assert!(map.set_distance(2.0, "mi"));
+        map.restore(&snap);
+        assert_eq!(map.distance_scale, 1.25);
+        assert_eq!(map.distance_unit, "km");
+        let out = std::env::temp_dir().join("fantasy-generator-pass12.map");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        let st = re.states.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!((st.form_name.as_str(), st.kind.as_str()), ("Republic", "Naval"));
+        assert_eq!(st.expansionism, 4.5);
+        let cu = re.cultures.iter().find(|c| c.id == cid).unwrap();
+        assert_eq!((cu.kind.as_str(), cu.code.as_str()), ("Highland", "XX"));
+        assert_eq!(re.burgs.iter().find(|b| b.id == town).unwrap().group, "fort");
+        assert_eq!(re.routes.iter().find(|r| r.id == rid).unwrap().group, "trails");
+        assert_eq!(re.rivers.iter().find(|r| r.id == wid).unwrap().group, "frozen");
+        assert_eq!(re.distance_scale, 1.25);
+        // Exports parse and carry the entities.
+        let svg = re.export_svg();
+        assert!(svg.starts_with("<svg") && svg.contains("ARE") && svg.contains("km</text>"));
+        let gj: Value = serde_json::from_str(&re.export_geojson()).unwrap();
+        let feats = gj["features"].as_array().unwrap();
+        assert_eq!(feats.iter().filter(|f| f["properties"]["kind"] == "kingdom").count(), 10);
+        assert_eq!(feats.iter().filter(|f| f["properties"]["kind"] == "town").count(), 98);
+        assert!(feats.iter().any(|f| f["properties"]["kind"] == "river"));
+        assert!(feats.iter().any(|f| f["properties"]["kind"] == "route"));
+        let js: Value = serde_json::from_str(&re.export_json()).unwrap();
+        assert_eq!(js["kingdoms"].as_array().unwrap().len(), 10);
+        assert_eq!(js["towns"].as_array().unwrap().len(), 98);
+        assert_eq!(js["distance"]["scale"], 1.25);
     }
 
     #[test]

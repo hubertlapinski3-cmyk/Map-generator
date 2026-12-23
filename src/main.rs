@@ -30,6 +30,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --heightmap <in.png> <out.png>  quantize doodle to 15-colour Azgaar heightmap");
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
     eprintln!("  fantasy-generator --make-pass5-test <in.map> <out.map>  province+notes+biome+delete-province (Azgaar reload test)");
+    eprintln!("  fantasy-generator --export-svg|--export-geojson|--export-json <in.map> <out>  vector/GIS/summary export");
+    eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
@@ -227,6 +229,60 @@ fn main() -> ExitCode {
                 m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
                 Ok(format!("province FG-Pass5 Province painted {prov_cells} cells in kingdom {}, notes on kingdom+{}, biome painted {biome_cells} cells, doomed province {doomed_cells} cells deleted={deleted}, saved {out}",
                     m.states.iter().find(|s| s.id == state).map(|s| s.name.clone()).unwrap_or_default(), capital.name))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some(cmd @ ("--export-svg" | "--export-geojson" | "--export-json")) => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let body = match cmd {
+                    "--export-svg" => m.export_svg(),
+                    "--export-geojson" => m.export_geojson(),
+                    _ => m.export_json(),
+                };
+                std::fs::write(out, &body).map_err(|e| e.to_string())?;
+                Ok(format!("wrote {out} ({} bytes)", body.len()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--make-pass12-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let sid = m.active_states().next().map(|s| s.id).ok_or("no kingdom")?;
+                if !m.set_state_form(sid, "Empire") { return Err("set_state_form failed".into()); }
+                if !m.set_state_props(sid, "Naval", 4.5) { return Err("set_state_props failed".into()); }
+                let cid = m.active_cultures().next().map(|c| c.id).ok_or("no culture")?;
+                let code = m.cultures.iter().find(|c| c.id == cid).map(|c| c.code.clone()).unwrap_or_default();
+                if !m.set_culture_props(cid, "Highland", 2.5, &code) { return Err("set_culture_props failed".into()); }
+                let bid = m.active_burgs().find(|b| !b.capital).map(|b| b.id).ok_or("no town")?;
+                if !m.set_burg_group(bid, "fort") { return Err("set_burg_group failed".into()); }
+                let rid = m.active_routes().next().map(|r| r.id).ok_or("no route")?;
+                if !m.set_route_group(rid, "trails") { return Err("set_route_group failed".into()); }
+                let wid = m.active_rivers().next().map(|r| r.id).ok_or("no river")?;
+                if !m.set_river_group(wid, "frozen") { return Err("set_river_group failed".into()); }
+                if !m.set_distance(1.25, "km") { return Err("set_distance failed".into()); }
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let st = re.states.iter().find(|s| s.id == sid).unwrap();
+                if st.form_name != "Empire" || st.form != "Monarchy" || st.kind != "Naval"
+                    || (st.expansionism - 4.5).abs() > 1e-9
+                    || re.burgs.iter().find(|b| b.id == bid).map(|b| b.group.as_str()) != Some("fort")
+                    || re.routes.iter().find(|r| r.id == rid).map(|r| r.group.as_str()) != Some("trails")
+                    || re.rivers.iter().find(|r| r.id == wid).map(|r| r.group.as_str()) != Some("frozen")
+                    || (re.distance_scale - 1.25).abs() > 1e-9 {
+                    return Err("pass12 reload mismatch".into());
+                }
+                Ok(format!("kingdom {} -> Empire/Monarchy/Naval/4.5 fullName '{}', culture {} Highland/2.5, town {bid} fort, route {rid} trails, river {wid} frozen, scale 1.25 km/unit; saved {out} (reload-verified)",
+                    st.name, st.full_name,
+                    re.cultures.iter().find(|c| c.id == cid).map(|c| c.name.clone()).unwrap_or_default()))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

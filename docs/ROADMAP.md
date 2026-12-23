@@ -1,45 +1,60 @@
 # FantasyGenerator roadmap
 
 Editor first, generator later. Mac/Windows desktop, pure Rust + egui.
-Azgaar `.map` load **and** save compatibility is a hard requirement.
+Azgaar `.map` load **and** save compatibility is a hard requirement,
+verified by reloading edited files in Azgaar v1.163.2 (paint/rename/
+delete, provinces+notes, biome, blank scaffold; pass-12 props pending).
 Skip forever: religions, markers, military, emblems, events/wars.
 
-## Phase 1 — Editor MVP (first draft; critic pass applied, shell still provisional vs DESIGN §5)
+## Azgaar tool audit (pass 12, vs Azgaar source controllers/)
 
-- [x] Load Azgaar `.map` (ARE A–J + original), exact pack-cell geometry
-- [~] Render (crisp Voronoi cells; labels-in-PNG and atlas furniture still weak): Islamabad terrain, kingdoms, borders, rivers,
-      routes, towns, labels, scale, compass; pan/zoom; layer toggles
-- [x] Paint kingdoms brush with undo/redo
-- [x] Rename kingdoms/towns, add/move/delete towns
-- [x] Kingdom colour by exact hex input
-- [x] Height paint brush
-- [x] Cultures view
-- [~] Save `.map` round-trip preserving unknown lines, aggregates recomputed, self-checked; Azgaar reload not yet verified
-- [x] Export PNG; ARE built-in sample; CI mac/windows/linux
+Map/country-creation tools only. Status is honest: ✅ done,
+🟡 partial, ❌ not built, 🚫 skipped by Hubert's spec.
 
-## Phase 2 — Editor depth
+| Azgaar area | FantasyGenerator | Notes |
+|---|---|---|
+| Heightmap editor (paint, image converter) | 🟡 | Height brush (coastline locked), 15-colour doodle import + apply + blank scaffold. No erase-to-ocean / resample / transform |
+| Biomes editor + paint | ✅ | Paint/erase, Azgaar-verified. No biome-rules regeneration |
+| Lakes / coastline / features overview | 🟡 | Lakes render + river-delete cleanup; no lake editor, no feature rename |
+| World editor (climate, coordinates) | ❌ | Climate/coords preserved, not editable |
+| States overview + state editor | 🟡 | Create/delete/paint/fill, rename, colour hex, capital, note, **form/formName/fullName, type, expansionism** (pass 12). No diplomacy/economy/alert editing (economy ≈ events-adjacent, low value) |
+| Provinces editor | ✅ | Create/paint/erase/delete/rename/hex, Azgaar-verified |
+| Burgs editor + burg groups | 🟡 | Add/move/delete/rename/population/capital/note, **group city/town/village/fort/monastery** (pass 12). No citadel/walls/temple flags, no group style editor |
+| Cultures editor | 🟡 | Paint/fill/rename/hex, **type + expansionism + code** (pass 12). No create/delete culture, no ancestry/development |
+| Rivers editor | 🟡 | Select/rename/delete (cascade), **group regular/frozen/lava** (pass 12), discharge width. No add river, no widthFactor edit |
+| Routes editor | 🟡 | Select/rename/delete, **group roads/trails/searoutes** (pass 12). No add route / point editing |
+| Notes editor | ✅ | Kingdom + town notes, Azgaar-verified |
+| Units editor (distance scale) | 🟡 | **Scale + unit editable, saved to settings** (pass 12). No area/height/population units |
+| Style editor / presets | 🟡 | Fixed Islamabad atlas + dark editor, layer toggles incl. **grid + legend** (pass 12), kingdom wash. No per-layer style editing |
+| Labels | 🟡 | Collision-aware kingdom/capital/town labels, inline rename. No label groups/paths |
+| Measure / cell info | 🟡 | Measure in real units; hover readout. No elevation profile |
+| Transform / submap / wrap tools | ❌ | Deliberately not yet: resampling breaks pack indices; needs its own pass |
+| Export PNG / SVG / GeoJSON / JSON | ✅ | Atlas PNG; **SVG vector atlas, GeoJSON, JSON summary** (pass 12), GUI + CLI. No tiles/print tiling |
+| Save/load .map, autosave, recent | ✅ | Atomic save, round-trip self-check, unknown lines preserved |
+| Religions / markers / military / emblems / wars / chronicle | 🚫 | Hubert: skip |
+| Generator (climate→rivers→cultures→states) | ❌ | Later, per spec. Heightmap scaffold is the seed |
 
-- [ ] Voronoi polygon rendering (crisp cell borders, not discs)
-- [ ] Cinzel serif label font embedded; label collision handling
-- [ ] Native file dialogs; recent files; autosave + save confirmation
-- [x] Province editing, culture painting, biome painting
-- [~] River editing (delete + rename done, width by discharge; add still open)
-- [ ] Route editing (roads/sea routes, main-route pruning)
-- [ ] State creation/deletion, capital reassignment, diplomacy view
-- [ ] SVG export; atlas print export with title/scale/compass furniture
+## Done so far (passes 1–12)
 
-## Phase 3 — Generator
+- [x] Exact pack geometry (JS Delaunator port, ARE outlines byte-exact)
+- [x] Editor shell: docked panels, grouped verb tools, segmented views,
+      search, inspector, layers, welcome modal, shortcuts
+- [x] Paint/fill kingdoms, provinces, cultures, biomes, height
+- [x] Towns, capitals, notes, rivers/routes rename+delete
+- [x] Heightmap import (≤15 colours) + blank-world scaffold
+- [x] Atlas PNG + SVG + GeoJSON + JSON export
+- [x] Azgaar reload verification for edit classes through pass 11 (pass 12 pending)
 
-- [~] Heightmap import (≤15-colour quantize + coastline-locked apply + scaffold export done; doodle trace / new-map generation still open)
-- [ ] Climate (latitude bands, precipitation) + biomes
-- [ ] Rivers from drainage simulation (trunk rivers, tributaries)
-- [ ] Cultures by terrain/climate logic
-- [ ] Settlements by 1300s rules (crossings, harbours, spacing)
-- [ ] States, routes, placeholder naming schemes
-- [ ] Own save format alongside `.map` compatibility
+## Next candidates (in value order)
 
-## Phase 4 — Polish
+- [ ] Add river / add route (point editing) — biggest editor gap
+- [ ] Create/delete culture; burg citadel/walls flags
+- [ ] World settings: climate + coordinates editing
+- [ ] Transform/resample map (own careful pass)
+- [ ] Generator phase: rivers from drainage, then cultures/settlements/states
+- [ ] Signed Mac/Windows installers (needs push + CI first)
 
-- [ ] Signed Mac/Windows installers, auto-update
-- [ ] Performance: GPU canvas for large maps
-- [ ] Accessibility, keyboard-first tools, localisation
+## Blocked
+
+- Push to GitHub: Map-generator not selected in the Muse GitHub App,
+  so CI (mac/windows/linux) has never run; Mac/Windows runtime unverified.
