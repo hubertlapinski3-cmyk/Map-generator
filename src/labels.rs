@@ -2,14 +2,20 @@
 //! halo text, collision declutter, title cartouche, scale bar, compass.
 use crate::map::MapData;
 use crate::render::Layers;
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 use image::{Rgb, RgbImage};
 
 const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
 const INK: [u8;3] = [43,38,30];
 const HALO: [u8;3] = [246,241,226];
 
-fn font() -> Option<FontRef<'static>> { FontRef::try_from_slice(CINZEL).ok() }
+fn font() -> Option<FontRef<'static>> {
+    // Bundled Cinzel is a variable font defaulting to Regular (400);
+    // atlas labels want Bold.
+    let mut f = FontRef::try_from_slice(CINZEL).ok()?;
+    f.set_variation(b"wght", 700.0);
+    Some(f)
+}
 
 pub fn text_width(f: &FontRef, text: &str, px: f32, tracking: f32) -> f32 {
     let sf = f.as_scaled(PxScale::from(px));
@@ -27,7 +33,7 @@ fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: 
         if let Some(outlined) = f.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             let passes: &[(i32,i32,[u8;3])] = if halo {
-                &[(-2,0,HALO),(2,0,HALO),(0,-2,HALO),(0,2,HALO),(-1,-1,HALO),(1,1,HALO),(-1,1,HALO),(1,-1,HALO),(0,0,color)]
+                &[(-1,0,HALO),(1,0,HALO),(0,-1,HALO),(0,1,HALO),(0,0,color),(0,0,color)]
             } else { &[(0,0,color)] };
             for &(dx,dy,col) in passes {
                 outlined.draw(|gx, gy, cov| {
@@ -113,8 +119,14 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         let (sx,sy) = pt(b.x,b.y);
         let px = if b.capital { (23.0*scale.max(0.55)) as f32 } else { (16.0*scale.max(0.55)) as f32 };
         let w = text_width(&f,&b.name,px,0.5) as f64;
-        let (lx,ly) = (sx + w/2.0 + 9.0, sy);
-        if collides(&placed,lx,ly,w,px as f64) && !b.capital { continue; }
+        let mut lx = sx + w/2.0 + 9.0;
+        let ly = sy;
+        if collides(&placed,lx,ly,w,px as f64) {
+            // Try left of the dot before giving up / overdrawing.
+            let left = sx - w/2.0 - 9.0;
+            if !collides(&placed,left,ly,w,px as f64) { lx = left; }
+            else if !b.capital { continue; }
+        }
         draw_text(img,&f,&b.name,lx,ly,px,0.5,INK,true);
         placed.push(Placed{x:lx,y:ly,w,h:px as f64});
     }

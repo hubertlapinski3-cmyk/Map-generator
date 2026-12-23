@@ -17,6 +17,7 @@ const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x36);
 const ACCENT: Color32 = Color32::from_rgb(0xC8, 0xA2, 0x4A);
 const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
 const MUTED: Color32 = Color32::from_rgb(0x9A, 0x97, 0x8F);
+#[allow(dead_code)]
 const DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
 const OK: Color32 = Color32::from_rgb(0x7B, 0xA0, 0x5B);
 
@@ -72,6 +73,10 @@ pub struct App {
     confirm_delete_kingdom: Option<u32>,
     confirm_close: bool,
     allow_close: bool,
+    pending_open: Option<Option<PathBuf>>, // Some(None)=sample
+    pending_recovery: Option<(PathBuf, PathBuf)>,
+    last_canvas: egui::Rect,
+    text_undo_armed: bool,
     recent: Vec<PathBuf>,
     last_autosave: Instant,
     saved_at: Option<String>,
@@ -130,6 +135,10 @@ impl App {
             confirm_delete_kingdom: None,
             confirm_close: false,
             allow_close: false,
+            pending_open: None,
+            pending_recovery: None,
+            last_canvas: egui::Rect::NOTHING,
+            text_undo_armed: false,
             recent: load_recent(),
             last_autosave: Instant::now(),
             saved_at: None,
@@ -176,6 +185,13 @@ impl App {
         }
     }
 
+    fn request_open(&mut self, target: Option<PathBuf>) {
+        if self.dirty {
+            self.pending_open = Some(target);
+        } else {
+            match target.clone() { Some(p) => self.open(p), None => self.load_sample() }
+        }
+    }
     fn open(&mut self, path: PathBuf) {
         // Recovery: autosave newer than the file?
         let auto = path.with_extension("autosave.map");
@@ -186,7 +202,13 @@ impl App {
             (Ok(a), Ok(b)) => a > b,
             _ => false,
         };
-        let load_path = if newer { auto.clone() } else { path.clone() };
+        if newer {
+            // Never silently resurrect autosaved (possibly discarded) work.
+            self.pending_recovery = Some((path, auto));
+            return;
+        }
+        let load_path = path.clone();
+        let newer = false;
         match MapData::load(&load_path) {
             Ok(map) => {
                 self.status = if newer {
@@ -229,7 +251,7 @@ impl App {
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    self.saved_at = Some(format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60));
+                    self.saved_at = Some(format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60));
                     self.status = format!("Saved {} (round-trip verified)", path.display());
                     let _ = std::fs::remove_file(path.with_extension("autosave.map"));
                 }
@@ -248,7 +270,7 @@ impl App {
     fn save_as(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .add_filter("Azgaar map", &["map"])
-            .set_file_name("ARE.map")
+            .set_file_name(format!("{}.map", self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "map".into())))
             .save_file()
         {
             self.save_to(p);
@@ -257,7 +279,7 @@ impl App {
 
     fn open_dialog(&mut self) {
         if let Some(p) = rfd::FileDialog::new().add_filter("Azgaar map", &["map"]).pick_file() {
-            self.open(p);
+            self.request_open(Some(p));
         }
     }
 
@@ -314,8 +336,9 @@ impl App {
 
     fn apply_preset(&mut self, preset: Preset) {
         self.preset = preset;
+        let alpha = self.layers.kingdom_alpha;
         let l = &mut self.layers;
-        *l = Layers { labels: true, towns: true, ..Layers::default() };
+        *l = Layers { labels: true, towns: true, kingdom_alpha: alpha, ..Layers::default() };
         match preset {
             Preset::Political => {}
             Preset::Physical => {
@@ -354,6 +377,14 @@ impl App {
     }
 }
 
+fn push_snapshot_raw(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, snap: Snapshot) {
+    undo.push(snap);
+    if undo.len() > 80 { undo.remove(0); }
+    redo.clear();
+}
+fn push_snapshot(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, map: &MapData) {
+    push_snapshot_raw(undo, redo, map.snapshot());
+}
 fn c32(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
@@ -418,7 +449,7 @@ impl eframe::App for App {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
         });
         if let Some(p) = dropped.into_iter().next() {
-            self.open(p);
+            self.request_open(Some(p));
         }
 
         // Autosave every 60s when dirty.
@@ -454,17 +485,18 @@ impl eframe::App for App {
                 i.key_pressed(egui::Key::Tab),
             )
         });
-        if keys.0 { self.do_undo(); }
-        if keys.1 { self.do_redo(); }
+        if keys.0 && !typing { self.do_undo(); }
+        if keys.1 && !typing { self.do_redo(); }
         if keys.2 { self.save(); }
-        if keys.3 { self.save_as(); }
-        if keys.4 { self.open_dialog(); }
-        if keys.5 { self.export_png(); }
-        if keys.6 { self.search_focus = true; }
-        if keys.7 { self.fit_pending = true; }
+        if keys.3 && !typing { self.save_as(); }
+        if keys.4 && !typing { self.open_dialog(); }
+        if keys.5 && !typing { self.export_png(); }
+        if keys.6 && !typing { self.search_focus = true; }
+        if keys.7 && !typing { self.fit_pending = true; }
         if keys.8 {
             self.show_help = false;
             self.measure.clear();
+            self.search.clear();
         }
         if keys.9 && !typing {
             self.show_chrome = !self.show_chrome;
@@ -522,7 +554,7 @@ impl eframe::App for App {
                 ui.horizontal_centered(|ui| {
                     ui.menu_button("☰", |ui| {
                         if ui.button("Open .map…  (Ctrl+O)").clicked() { self.open_dialog(); ui.close(); }
-                        if ui.button("Open ARE sample").clicked() { self.load_sample(); ui.close(); }
+                        if ui.button("Open ARE sample").clicked() { self.request_open(None); ui.close(); }
                         if ui.button("Save  (Ctrl+S)").clicked() { self.save(); ui.close(); }
                         if ui.button("Save as…  (Ctrl+Shift+S)").clicked() { self.save_as(); ui.close(); }
                         if ui.button("Export atlas PNG  (Ctrl+E)").clicked() { self.export_png(); ui.close(); }
@@ -531,7 +563,7 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new("RECENT").color(MUTED).small());
                             for p in self.recent.clone() {
                                 if ui.button(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).clicked() {
-                                    self.open(p);
+                                    self.request_open(Some(p));
                                     ui.close();
                                 }
                             }
@@ -670,6 +702,11 @@ impl eframe::App for App {
                             map.delete_state(id);
                         }
                         self.dirty = true;
+                        if self.paint_state == id {
+                            self.paint_state = self.map.as_ref()
+                                .and_then(|m| m.active_states().next().map(|s| s.id)).unwrap_or(0);
+                            self.sync_hex();
+                        }
                         self.confirm_delete_kingdom = None;
                         self.status = "Kingdom deleted (undo available)".into();
                     }
@@ -685,17 +722,73 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         self.save();
-                        self.allow_close = true;
-                        self.confirm_close = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if !self.dirty {
+                            self.allow_close = true;
+                            self.confirm_close = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.status = "Save did not complete — still open".into();
+                        }
                     }
                     if ui.button("Discard").clicked() {
+                        if let Some(path) = &self.path {
+                            let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                        }
                         self.allow_close = true;
                         self.confirm_close = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirm_close = false;
+                    }
+                });
+            });
+        }
+        if let Some(target) = self.pending_open.clone() {
+            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label("Save current map before opening another?");
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        self.save();
+                        if !self.dirty {
+                            self.pending_open = None;
+                            match target.clone() { Some(p) => self.open(p), None => self.load_sample() }
+                        }
+                    }
+                    if ui.button("Discard").clicked() {
+                        if let Some(path) = &self.path {
+                            let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                        }
+                        self.dirty = false;
+                        self.pending_open = None;
+                        match target.clone() { Some(p) => self.open(p), None => self.load_sample() }
+                    }
+                    if ui.button("Cancel").clicked() { self.pending_open = None; }
+                });
+            });
+        }
+        if let Some((path, auto)) = self.pending_recovery.clone() {
+            egui::Window::new("Recovery autosave found").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label(format!("An autosave newer than {} exists.", path.display()));
+                ui.horizontal(|ui| {
+                    if ui.button("Restore autosave").clicked() {
+                        self.pending_recovery = None;
+                        // Load autosave content but keep saving to the real file.
+                        match MapData::load(&auto) {
+                            Ok(map) => {
+                                self.map = Some(map);
+                                self.path = Some(path.clone());
+                                self.after_load();
+                                self.dirty = true;
+                                self.status = "Autosave restored — Save to keep it".into();
+                            }
+                            Err(e) => self.status = format!("recovery error: {e}"),
+                        }
+                    }
+                    if ui.button("Discard autosave").clicked() {
+                        let _ = std::fs::remove_file(&auto);
+                        self.pending_recovery = None;
+                        self.open(path);
                     }
                 });
             });
@@ -728,7 +821,8 @@ impl App {
                     }
                 }
                 if let Some((x, y)) = jump {
-                    let rect = ui.ctx().input(|i| i.viewport_rect());
+                    let rect = if self.last_canvas.is_positive() { self.last_canvas }
+                        else { ui.ctx().input(|i| i.viewport_rect()) };
                     self.jump_to(x, y, rect);
                     self.search.clear();
                 }
@@ -795,8 +889,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.new_kingdom_name).hint_text("New kingdom name").desired_width(150.0));
                     if ui.button("+ Create").clicked() {
-                        self.undo.push(map.snapshot());
-                        self.redo.clear();
+                        push_snapshot(&mut self.undo, &mut self.redo, map);
                         let name = if self.new_kingdom_name.trim().is_empty() {
                             "New Kingdom".to_string()
                         } else {
@@ -804,20 +897,30 @@ impl App {
                         };
                         let palette = [[0xC2,0xA5,0xCF],[0x8F,0xC8,0x9B],[0xE0,0xB0,0x7A],[0x7A,0xB5,0xD6],[0xD6,0x7A,0x9B]];
                         let color = palette[(map.states.len()) % palette.len()];
-                        let centre = (map.width / 2.0, map.height / 2.0, self.brush as f64);
-                        self.paint_state = map.create_state(name, color, Some(centre));
+                        // Empty kingdom: seeding a disc would steal land
+                        // (and maybe a capital) as a side effect.
+                        self.paint_state = map.create_state(name, color, None);
                         self.tool = Tool::Kingdom;
                         self.dirty = true;
-                        self.status = "Kingdom created at map centre — paint its real territory".into();
+                        self.status = "Kingdom created empty — paint its territory".into();
                         self.hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                     }
                 });
                 ui.label("Selected kingdom name:");
-                if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
-                    let resp = ui.text_edit_singleline(&mut s.name);
-                    if resp.changed() {
-                        s.full_name = s.name.clone();
-                        self.dirty = true;
+                {
+                    let snap = map.snapshot();
+                    if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
+                        let resp = ui.text_edit_singleline(&mut s.name);
+                        if resp.gained_focus() { self.text_undo_armed = true; }
+                        if resp.changed() {
+                            if self.text_undo_armed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.text_undo_armed = false;
+                            }
+                            // Keep "Kingdom of X" style full names in sync
+                            // only when they embed the old name.
+                            self.dirty = true;
+                        }
                     }
                 }
                 ui.label("Colour (hex, exact):");
@@ -828,10 +931,10 @@ impl App {
                     }
                     ui.add(egui::TextEdit::singleline(&mut self.hex_text).desired_width(90.0));
                     if ui.button("Apply").clicked() {
-                        self.undo.push(map.snapshot());
-                        self.redo.clear();
+                        let snap = map.snapshot();
                         let ok = map.set_state_color_hex(self.paint_state, &self.hex_text.clone());
-                        self.dirty = ok;
+                        if ok { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
+                        self.dirty |= ok;
                         self.status = if ok {
                             format!("Colour set to {}", self.hex_text)
                         } else {
@@ -859,10 +962,19 @@ impl App {
                         }
                     });
                 }
-                if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
-                    ui.label("Culture name:");
-                    if ui.text_edit_singleline(&mut c.name).changed() {
-                        self.dirty = true;
+                {
+                    let snap = map.snapshot();
+                    if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
+                        ui.label("Culture name:");
+                        let resp = ui.text_edit_singleline(&mut c.name);
+                        if resp.gained_focus() { self.text_undo_armed = true; }
+                        if resp.changed() {
+                            if self.text_undo_armed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.text_undo_armed = false;
+                            }
+                            self.dirty = true;
+                        }
                     }
                 }
 
@@ -876,14 +988,25 @@ impl App {
                 if let Some(id) = self.selected_burg {
                     let mut make_capital = false;
                     let mut delete = false;
+                    let snap = map.snapshot();
                     if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
                         ui.label(format!("Selected: {}{}", b.name, if b.capital { " (capital)" } else { "" }));
-                        if ui.text_edit_singleline(&mut b.name).changed() {
+                        let resp = ui.text_edit_singleline(&mut b.name);
+                        if resp.gained_focus() { self.text_undo_armed = true; }
+                        if resp.changed() {
+                            if self.text_undo_armed {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                self.text_undo_armed = false;
+                            }
                             self.dirty = true;
                         }
                         ui.horizontal(|ui| {
                             ui.label("Population (k):");
-                            if ui.add(egui::DragValue::new(&mut b.population).speed(0.1).range(0.0..=500.0)).changed() {
+                            let resp = ui.add(egui::DragValue::new(&mut b.population).speed(0.1).range(0.0..=500.0));
+                            if resp.drag_started() {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                            }
+                            if resp.changed() {
                                 self.dirty = true;
                             }
                         });
@@ -895,17 +1018,17 @@ impl App {
                         }
                     }
                     if make_capital {
-                        self.undo.push(map.snapshot());
-                        self.redo.clear();
+                        let snap = map.snapshot();
                         if map.set_capital(id) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.dirty = true;
                             self.status = "Capital reassigned".into();
                         }
                     }
                     if delete {
-                        self.undo.push(map.snapshot());
-                        self.redo.clear();
+                        let snap = map.snapshot();
                         if map.delete_burg(id) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.selected_burg = None;
                             self.dirty = true;
                             self.status = "Town deleted (undo available)".into();
@@ -956,6 +1079,7 @@ impl App {
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
+        self.last_canvas = rect;
         painter.rect_filled(rect, 0.0, c32(WATER[0]));
 
         if self.fit_pending {
@@ -987,7 +1111,7 @@ impl App {
         if response.dragged() && panning {
             self.offset += response.drag_delta();
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
             self.stroke_snapshot_taken = false;
             self.last_paint_pos = None;
         }
@@ -1043,7 +1167,7 @@ impl App {
                             changed += match self.tool {
                                 Tool::Kingdom => map.paint(px, py, self.brush as f64, self.paint_state),
                                 Tool::Culture => map.paint_culture(px, py, self.brush as f64, self.paint_culture),
-                                _ => map.paint_height(px, py, self.brush as f64, self.height_delta as f64 / steps as f64),
+                                _ => map.paint_height(px, py, self.brush as f64, self.height_delta as f64 * ui.input(|i| i.stable_dt) as f64 / steps as f64),
                             };
                         }
                         self.last_paint_pos = Some((mx, my));
@@ -1057,16 +1181,17 @@ impl App {
                 }
                 Tool::Fill => {
                     if response.clicked() {
-                        self.undo.push(map.snapshot());
-                        self.redo.clear();
+                        let snap = map.snapshot();
                         let changed = map.fill_state(mx, my, self.paint_state);
-                        self.dirty = changed > 0;
-                        self.status = format!("Filled {changed} cells");
+                        if changed > 0 { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
+                        self.dirty |= changed > 0;
+                        self.status = if changed > 0 { format!("Filled {changed} cells") }
+                            else { "Fill: click land in another kingdom".into() };
                     }
                 }
                 Tool::Eyedropper => {
                     if response.clicked() {
-                        if let Some(ci) = map.nearest_land_cell(mx, my) {
+                        if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
                             let (state, culture) = (map.cells[ci].state, map.cells[ci].culture);
                             if state != 0 {
                                 self.paint_state = state;
@@ -1097,15 +1222,17 @@ impl App {
                         match nearest {
                             Some((id, d)) if d <= threshold => self.selected_burg = Some(id),
                             _ => {
-                                self.undo.push(map.snapshot());
-                                self.redo.clear();
+                                let snap = map.snapshot();
                                 let name = if self.new_town_name.trim().is_empty() {
                                     "Newtown".to_string()
                                 } else {
                                     self.new_town_name.trim().to_string()
                                 };
                                 self.selected_burg = map.add_burg(mx, my, name);
-                                self.dirty = self.selected_burg.is_some();
+                                if self.selected_burg.is_some() {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                }
+                                self.dirty |= self.selected_burg.is_some();
                                 self.status = if self.selected_burg.is_some() {
                                     "Town added".into()
                                 } else {
@@ -1114,7 +1241,17 @@ impl App {
                             }
                         }
                     } else if response.dragged() {
-                        if let Some(id) = self.selected_burg {
+                        if let Some(id) = self.selected_burg.filter(|id| {
+                            // No teleporting: drag must start on the town.
+                            let start = ui.input(|i| i.pointer.press_origin());
+                            match (start, map.burgs.iter().find(|b| b.id == *id)) {
+                                (Some(sp), Some(b)) => {
+                                    let (sx, sy) = to_map(sp);
+                                    (b.x - sx).powi(2) + (b.y - sy).powi(2) <= (18.0 / zoom as f64).powi(2)
+                                }
+                                _ => false,
+                            }
+                        }) {
                             if !self.stroke_snapshot_taken {
                                 self.undo.push(map.snapshot());
                                 self.redo.clear();
@@ -1128,7 +1265,7 @@ impl App {
                 }
                 Tool::Select => {
                     if response.clicked() {
-                        if let Some(ci) = map.nearest_land_cell(mx, my) {
+                        if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
                             let state = map.cells[ci].state;
                             if state != 0 {
                                 self.paint_state = state;

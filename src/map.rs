@@ -525,9 +525,64 @@ impl MapData {
         components
     }
 
+
+    pub fn state_is_active(&self, id: u32) -> bool {
+        id == 0 || self.states.iter().any(|s| s.id == id && !s.removed)
+    }
+    pub fn culture_is_active(&self, id: u32) -> bool {
+        id == 0 || self.cultures.iter().any(|c| c.id == id && !c.removed)
+    }
+    /// Invariant: every active kingdom with towns has exactly one capital,
+    /// and it sits in that kingdom. Called after every territory/burg edit.
+    pub fn reconcile_capitals(&mut self) {
+        self.sync_burg_states();
+        let state_ids: Vec<u32> = self.active_states().map(|s| s.id).collect();
+        for sid in state_ids {
+            let towns: Vec<(u32, f64, bool)> = self.burgs.iter()
+                .filter(|b| b.id != 0 && !b.removed && b.state == sid)
+                .map(|b| (b.id, b.population, b.capital)).collect();
+            if towns.is_empty() {
+                if let Some(s) = self.states.iter_mut().find(|s| s.id == sid) { s.capital_burg = 0; }
+                continue;
+            }
+            let claimed = self.states.iter().find(|s| s.id == sid).map(|s| s.capital_burg).unwrap_or(0);
+            let keep = towns.iter().find(|(id, _, cap)| *cap && *id == claimed)
+                .or_else(|| towns.iter().filter(|(_, _, cap)| *cap)
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()))
+                .or_else(|| towns.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()))
+                .map(|(id, _, _)| *id).unwrap_or(0);
+            for b in &mut self.burgs {
+                if b.state == sid && b.id != 0 && !b.removed { b.capital = b.id == keep; }
+            }
+            if let Some(s) = self.states.iter_mut().find(|s| s.id == sid) { s.capital_burg = keep; }
+        }
+        for b in &mut self.burgs {
+            if b.state == 0 { b.capital = false; }
+        }
+    }
+    /// Referential-integrity check used before writing a save.
+    pub fn integrity_error(&self) -> Option<String> {
+        for c in &self.cells {
+            if !self.state_is_active(c.state) { return Some(format!("cell points at removed kingdom {}", c.state)); }
+            if !self.culture_is_active(c.culture) { return Some(format!("cell points at removed culture {}", c.culture)); }
+        }
+        for b in self.active_burgs() {
+            if !self.state_is_active(b.state) { return Some(format!("town {} in removed kingdom", b.name)); }
+            if b.cell >= self.cells.len() { return Some(format!("town {} cell out of range", b.name)); }
+        }
+        for s in self.active_states() {
+            let caps: Vec<_> = self.active_burgs().filter(|b| b.state == s.id && b.capital).collect();
+            let towns = self.active_burgs().filter(|b| b.state == s.id).count();
+            if towns > 0 && caps.len() != 1 { return Some(format!("kingdom {} has {} capitals", s.name, caps.len())); }
+            if caps.len() == 1 && s.capital_burg != caps[0].id { return Some(format!("kingdom {} capital mismatch", s.name)); }
+        }
+        None
+    }
+
     /// Paint land cells within `radius` (map units) of (x, y) into a state.
     /// Returns how many cells changed.
     pub fn paint(&mut self, x: f64, y: f64, radius: f64, state_id: u32) -> usize {
+        if !self.state_is_active(state_id) { return 0; }
         let mut changed = 0;
         for cell in &mut self.cells {
             if cell.is_land()
@@ -538,25 +593,16 @@ impl MapData {
                 changed += 1;
             }
         }
-        if changed > 0 {
-            // Towns follow the territory they now sit in.
-            let cell_state: Vec<u32> = self.cells.iter().map(|c| c.state).collect();
-            for burg in &mut self.burgs {
-                if burg.id != 0 && !burg.removed {
-                    if let Some(&s) = cell_state.get(burg.cell) {
-                        if s != 0 {
-                            burg.state = s;
-                        }
-                    }
-                }
-            }
-        }
+        if changed > 0 { self.reconcile_capitals(); }
         changed
     }
 
     /// Save back to `.map`, rewriting only the state array and the
     /// states/burgs JSON (names, burg state) inside the original lines.
     pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(e) = self.integrity_error() {
+            return Err(MapError::Format(format!("save aborted: {e}")));
+        }
         let mut lines = self.lines.clone();
         // Pack burg array: cell -> burg id (0 = none).
         let burg_line = self.state_line - 8;
@@ -583,21 +629,27 @@ impl MapData {
             .join(",");
 
         let mut raw_states = self.raw_states.clone();
-        let template = raw_states.iter().find(|e| e.is_object() && e["i"].as_u64().unwrap_or(0) != 0).cloned();
         let max_sid = self.states.iter().map(|s| s.id).max().unwrap_or(0) as usize;
         while raw_states.len() <= max_sid {
-            let mut t = template.clone().unwrap_or_else(|| serde_json::json!({}));
             let nid = raw_states.len();
-            t["i"] = Value::from(nid);
-            t["diplomacy"] = Value::Array(vec![Value::String("Neutral".into()); max_sid + 1]);
-            t["military"] = Value::Array(vec![]);
-            t["provinces"] = Value::Array(vec![]);
-            t["alert"] = Value::from(0);
-            raw_states.push(t);
+            // Built from scratch: cloning a sibling would copy its coat of
+            // arms, economy, meaning and tags into the new kingdom.
+            raw_states.push(serde_json::json!({
+                "i": nid, "name": "", "fullName": "", "formName": "Kingdom", "form": "Kingdom",
+                "color": "#888888", "capital": 0, "center": 0, "culture": 0,
+                "expansionism": 1, "type": "Generic", "coa": {}, "tags": [],
+                "diplomacy": vec!["Neutral"; max_sid + 1],
+                "military": [], "provinces": [], "alert": 0,
+                "neighbors": [], "urban": 0, "rural": 0, "burgs": 0, "area": 0, "cells": 0
+            }));
         }
         for entry in raw_states.iter_mut() {
             if let Some(id) = entry["i"].as_u64() {
                 if let Some(s) = self.states.iter().find(|s| s.id as u64 == id) {
+                    if s.id == 0 {
+                        // Neutrals sentinel: preserve original record as-is.
+                        continue;
+                    }
                     entry["name"] = Value::String(s.name.clone());
                     entry["fullName"] = Value::String(s.full_name.clone());
                     entry["color"] = Value::String(format!(
@@ -682,7 +734,14 @@ impl MapData {
                 slot["capital"] = Value::from(if b.capital { 1 } else { 0 });
                 slot["population"] = Value::from(b.population);
                 slot["culture"] = Value::from(b.culture);
-                slot["group"] = Value::String(if b.capital { "capital".into() } else { "town".into() });
+                // Preserve original group (city/village/fort/...) unless
+                // capital status actually changed.
+                let old_group = slot["group"].as_str().unwrap_or("town").to_string();
+                let group = if b.capital { "capital".to_string() }
+                    else if old_group == "capital" { "town".to_string() }
+                    else { old_group };
+                slot["group"] = Value::String(group);
+                if let Some(c) = self.cells.get(b.cell) { slot["feature"] = Value::from(c.feature); }
                 if let Some(obj) = slot.as_object_mut() { obj.remove("label"); }
                 if b.removed {
                     slot["removed"] = Value::Bool(true);
@@ -708,6 +767,8 @@ impl MapData {
         let check = MapData::parse(&text)?;
         if check.cells.len() != self.cells.len()
             || check.active_burgs().count() != self.active_burgs().count()
+            || check.active_states().count() != self.active_states().count()
+            || check.integrity_error().is_some()
         {
             return Err(MapError::Format(
                 "save aborted: round-trip check failed".into(),
@@ -766,18 +827,17 @@ impl MapData {
             let c = &self.cells[cell];
             (c.x, c.y, c.state, c.culture)
         };
+        let mut moved = false;
         if let Some(b) = self.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
             b.cell = cell;
             b.x = cx;
             b.y = cy;
-            if state != 0 {
-                b.state = state;
-            }
+            b.state = state;
             b.culture = culture;
-            true
-        } else {
-            false
+            moved = true;
         }
+        if moved { self.reconcile_capitals(); }
+        moved
     }
 
     pub fn delete_burg(&mut self, id: u32) -> bool {
@@ -818,11 +878,14 @@ impl MapData {
                 } else {
                     (0.0, SEA_LEVEL - 0.1)
                 };
-                cell.height = (cell.height + delta).clamp(lo, hi);
-                if let Some(gh) = self.grid_heights.get_mut(cell.grid) {
-                    *gh = cell.height;
+                let new_h = (cell.height + delta).clamp(lo, hi);
+                if (new_h - cell.height).abs() > f64::EPSILON {
+                    cell.height = new_h;
+                    if let Some(gh) = self.grid_heights.get_mut(cell.grid) {
+                        *gh = cell.height;
+                    }
+                    changed += 1;
                 }
-                changed += 1;
             }
         }
         changed
@@ -880,7 +943,10 @@ impl MapData {
 
     /// Flood-fill the connected same-kingdom land component at (x,y).
     pub fn fill_state(&mut self, x: f64, y: f64, state_id: u32) -> usize {
-        let Some(start) = self.nearest_land_cell(x, y) else { return 0 };
+        if !self.state_is_active(state_id) { return 0; }
+        // Click must land on land itself: filling from mid-ocean would
+        // hand a whole coastal kingdom to the paint target.
+        let Some(start) = self.cell_at(x, y).filter(|&i| self.cells[i].is_land()) else { return 0 };
         let from = self.cells[start].state;
         if from == state_id { return 0; }
         let mut seen = std::collections::HashSet::new();
@@ -894,11 +960,12 @@ impl MapData {
                 }
             }
         }
-        if changed > 0 { self.sync_burg_states(); }
+        if changed > 0 { self.reconcile_capitals(); }
         changed
     }
 
     pub fn paint_culture(&mut self, x: f64, y: f64, radius: f64, culture_id: u32) -> usize {
+        if !self.culture_is_active(culture_id) { return 0; }
         let mut changed = 0;
         for cell in &mut self.cells {
             if cell.is_land() && cell.culture != culture_id
@@ -906,11 +973,20 @@ impl MapData {
                 cell.culture = culture_id; changed += 1;
             }
         }
+        if changed > 0 {
+            let cc: Vec<u32> = self.cells.iter().map(|c| c.culture).collect();
+            for b in &mut self.burgs {
+                if b.id != 0 && !b.removed {
+                    if let Some(&cu) = cc.get(b.cell) { b.culture = cu; }
+                }
+            }
+        }
         changed
     }
 
     pub fn fill_culture(&mut self, x: f64, y: f64, culture_id: u32) -> usize {
-        let Some(start) = self.nearest_land_cell(x, y) else { return 0 };
+        if !self.culture_is_active(culture_id) { return 0; }
+        let Some(start) = self.cell_at(x, y).filter(|&i| self.cells[i].is_land()) else { return 0 };
         let from = self.cells[start].culture;
         if from == culture_id { return 0; }
         let mut seen = std::collections::HashSet::new();
@@ -970,16 +1046,21 @@ impl MapData {
         }
         if let Some(b) = self.burgs.iter_mut().find(|b| b.id == burg_id) { b.capital = true; }
         if let Some(s) = self.states.iter_mut().find(|s| s.id == burg.state) { s.capital_burg = burg_id; }
+        self.reconcile_capitals();
         true
     }
 
     pub fn state_centroid(&self, id: u32) -> Option<(f64, f64)> {
         let cells: Vec<&Cell> = self.cells.iter().filter(|c| c.is_land() && c.state == id).collect();
         if cells.is_empty() { return None; }
-        // Pole of inaccessibility approx: cell farthest from other-kingdom/sea cells.
+        // Pole of inaccessibility approx, sampled so per-frame label
+        // placement stays cheap on large kingdoms.
+        let boundary: Vec<&Cell> = self.cells.iter()
+            .filter(|o| !o.is_land() || o.state != id).step_by(3).collect();
+        let stride = (cells.len() / 220).max(1);
         let mut best = None; let mut best_d = -1.0;
-        for c in &cells {
-            let d = self.cells.iter().filter(|o| !o.is_land() || o.state != id)
+        for c in cells.iter().step_by(stride) {
+            let d = boundary.iter()
                 .map(|o| (o.x-c.x).powi(2)+(o.y-c.y).powi(2)).fold(f64::MAX, f64::min);
             if d > best_d { best_d = d; best = Some((c.x, c.y)); }
         }
@@ -1338,5 +1419,33 @@ mod tests {
         for s in map.active_states() {
             assert_eq!(map.state_components(s.id), 1, "state {} fragmented", s.name);
         }
+    }
+
+    #[test]
+    fn critic_regressions() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        // Burg groups preserved on no-op save.
+        let out = std::env::temp_dir().join("fantasy-generator-groups.map");
+        map.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("\"group\":\"city\"") || text.contains("\"group\": \"city\""),
+            "city burg group must survive a no-op save");
+        // Fill from mid-ocean is a no-op.
+        let a = map.active_states().find(|s| s.name == "A").unwrap().id;
+        assert_eq!(map.fill_state(20.0, 20.0, a), 0);
+        // Painting a capital into another kingdom keeps exactly one
+        // capital per kingdom with towns.
+        let aa = map.capitals().into_iter().find(|b| b.name == "Aa").unwrap().clone();
+        let b_id = map.active_states().find(|s| s.name == "B").unwrap().id;
+        assert!(map.paint(aa.x, aa.y, 12.0, b_id) > 0);
+        assert!(map.integrity_error().is_none(), "{:?}", map.integrity_error());
+        // Painting into a deleted kingdom is refused.
+        assert!(map.delete_state(b_id));
+        assert_eq!(map.paint(aa.x, aa.y, 30.0, b_id), 0);
+        assert!(map.integrity_error().is_none());
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert!(re.integrity_error().is_none());
     }
 }
