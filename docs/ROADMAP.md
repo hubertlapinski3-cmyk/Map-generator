@@ -22,15 +22,15 @@ Skip forever: religions, markers, military, emblems, events/wars.
 - [ ] Voronoi polygon rendering (crisp cell borders, not discs)
 - [ ] Cinzel serif label font embedded; label collision handling
 - [ ] Native file dialogs; recent files; autosave + save confirmation
-- [ ] Province editing, culture painting, biome painting
-- [ ] River editing (add/delete, width by discharge)
+- [x] Province editing, culture painting, biome painting
+- [~] River editing (delete + rename done, width by discharge; add still open)
 - [ ] Route editing (roads/sea routes, main-route pruning)
 - [ ] State creation/deletion, capital reassignment, diplomacy view
 - [ ] SVG export; atlas print export with title/scale/compass furniture
 
 ## Phase 3 — Generator
 
-- [ ] Heightmap import (doodle trace, ≤15 colours, basin design)
+- [~] Heightmap import (≤15-colour quantize + coastline-locked apply + scaffold export done; doodle trace / new-map generation still open)
 - [ ] Climate (latitude bands, precipitation) + biomes
 - [ ] Rivers from drainage simulation (trunk rivers, tributaries)
 - [ ] Cultures by terrain/climate logic

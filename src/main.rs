@@ -18,6 +18,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --render <file.map> <out.png>  render a PNG headlessly");
     eprintln!("  fantasy-generator --bench <file.map>         time atlas render");
     eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
+    eprintln!("  fantasy-generator --heightmap <in.png> <out.png>  quantize doodle to 15-colour Azgaar heightmap");
+    eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
 }
 
 /// FG_WINDOW=900x650 overrides the startup size (screenshot testing).
@@ -137,6 +139,27 @@ fn main() -> ExitCode {
                 Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
+        }
+        Some("--heightmap") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else { print_usage(); return ExitCode::FAILURE; };
+            match map::HeightmapImage::load(&PathBuf::from(inp))
+                .and_then(|hm| { let s = hm.summary(); hm.save_quantized_png(&PathBuf::from(out)).map(|_| s) }) {
+                Ok(s) => { println!("{s}\nwrote {out} (15 greys, Azgaar Image Converter ready)"); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--apply-heightmap") => {
+            let (Some(inp), Some(png), Some(out)) = (args.get(1), args.get(2), args.get(3)) else { print_usage(); return ExitCode::FAILURE; };
+            if inp == out { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let strength: f64 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let hm = map::HeightmapImage::load(&PathBuf::from(png)).map_err(|e| e.to_string())?;
+                let (changed, clamped) = m.apply_heightmap(&hm, strength);
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("{}; applied to {} grid points ({clamped} coastline crossings clamped), saved {out}", hm.summary(), changed))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }
         Some("--help" | "-h") => {
             print_usage();

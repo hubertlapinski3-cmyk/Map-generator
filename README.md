@@ -33,14 +33,25 @@ Working now:
   (water `#B9E1FF #DCF0FF #F5FAFA`, land `#AAC378 #E6CD9B #C89B69
   #C3733C #AA4B00 #A0321E`)
 - egui shell per docs/DESIGN.md §5: left tool rail (Select/Kingdom/
-  Culture/Height/Towns/Fill/Pick/Measure/Label/River/Route), right
+  Culture/Height/Towns/Fill/Pick/Measure/Label/River/Route/Province/
+  Biome), right
   inspector (tool cards scroll, Layers fixed), layer
   presets (Political/Physical/Height/Culture/Land), search, status bar,
   keyboard shortcuts + help, Tab hides chrome, fit-on-open
 - Editing: kingdom paint/fill/create/delete, culture paint + hex/swatch
-  colours, river/route select+rename+delete, label tool, height
-  brush (coastline locked), towns add/move/delete, population edit,
-  capital reassignment, exact-hex kingdom/culture colours, global undo
+  colours, province paint/create/delete (inside its kingdom only),
+  biome paint (land only), river/route select+rename+delete (river
+  width by Azgaar discharge), label tool, height brush (coastline
+  locked), towns add/move/delete, population edit, capital
+  reassignment, kingdom/town notes (Azgaar `note` field), search over
+  towns/kingdoms/cultures/provinces/rivers/routes/notes, global undo
+- Heightmap import: any PNG quantized to the 15 doodle bands
+  (4 ocean + 11 land) with preview + band histogram; apply onto the
+  current map with the coastline locked, or export the 15-grey PNG
+  for Azgaar's Image Converter (new-map scaffold). CLI:
+  `--heightmap in.png out.png`, `--apply-heightmap in.map in.png out.map`
+- Welcome card on launch (sample ARE stats, Start painting / Open /
+  Heightmap), RapidGems-dark floating cards throughout
 - Files: native open/save dialogs, drag-drop `.map`, recent files,
   60s recovery autosave, dirty-close guard, save-in-place (Ctrl+S)
 - Atlas PNG export with Cinzel kingdom/title + EB Garamond town labels
