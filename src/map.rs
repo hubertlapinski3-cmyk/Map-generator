@@ -357,6 +357,57 @@ pub struct MapData {
 
 fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 
+/// Unique temp path beside `path` (pid + counter + nanos):
+/// concurrent saves/exports in one process never share a temp.
+pub(crate) fn unique_temp_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let name = path.file_name().map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    path.with_file_name(format!(".{name}.fg-tmp-{}-{n}-{nanos}{suffix}",
+        std::process::id()))
+}
+/// fsync a file then rename over `path`, then fsync the parent
+/// directory (unix) so the rename itself survives a crash.
+pub(crate) fn rename_fsync(tmp: &std::path::Path, path: &std::path::Path)
+    -> std::io::Result<()> {
+    std::fs::File::open(tmp)?.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+/// Atomic durable write: unique temp (create_new, retry on the
+/// vanishingly unlikely collision), write + fsync, rename,
+/// parent-dir fsync. A crash never truncates the good file.
+pub(crate) fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8])
+    -> std::io::Result<()> {
+    use std::io::Write;
+    for _ in 0..16 {
+        let tmp = unique_temp_path(path, "");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                let r = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                return match r.and_then(|()| rename_fsync(&tmp, path)) {
+                    Ok(()) => Ok(()),
+                    Err(e) => { let _ = std::fs::remove_file(&tmp); Err(e) }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file"))
+}
+
 fn parse_hex_color(s: &str) -> [u8; 3] {
     let h = s.trim_start_matches('#');
     if h.len() == 6 {
@@ -1926,7 +1977,20 @@ impl MapData {
             || check.provinces.iter().filter(|p| p.id != 0 && !p.removed).count()
                 != self.provinces.iter().filter(|p| p.id != 0 && !p.removed).count()
             || check.cells.iter().zip(&self.cells).any(|(a, b)|
-                a.province != b.province || a.biome != b.biome)
+                a.province != b.province || a.biome != b.biome
+                || a.state != b.state || a.burg != b.burg)
+            || check.name != self.name
+            || check.burgs.iter().any(|b| self.burgs.iter().find(|o| o.id == b.id)
+                .map(|o| o.name != b.name || o.removed != b.removed
+                    || o.state != b.state || o.capital != b.capital
+                    || o.group != b.group || o.cell != b.cell).unwrap_or(true))
+            || check.states.iter().any(|st| self.states.iter().find(|o| o.id == st.id)
+                // Removed states save as blank tombstones (Azgaar
+                // format): name/colour/capital only compare live.
+                .map(|o| o.removed != st.removed || (!st.removed
+                    && (o.name != st.name || o.full_name != st.full_name
+                        || o.color != st.color
+                        || o.capital_burg != st.capital_burg))).unwrap_or(true))
             || check.burgs.iter().any(|b| self.burgs.iter().find(|o| o.id == b.id)
                 .map(|o| o.note.trim() != b.note.trim()).unwrap_or(false))
             || check.states.iter().any(|st| self.states.iter().find(|o| o.id == st.id)
@@ -1965,14 +2029,49 @@ impl MapData {
                 !(r_ok && links_ok)
             }
         {
-            return Err(MapError::Format(
-                "save aborted: round-trip check failed".into(),
-            ));
+            // Name the mismatching fields: a bare "round-trip
+            // failed" is undebuggable for users and tests alike.
+            let mut why: Vec<String> = Vec::new();
+            if check.name != self.name { why.push(format!("map name {:?}!={:?}", check.name, self.name)); }
+            for (i, (a, b)) in check.cells.iter().zip(&self.cells).enumerate() {
+                if a.state != b.state { why.push(format!("cell {i} state {}!={}", a.state, b.state)); break; }
+            }
+            for (i, (a, b)) in check.cells.iter().zip(&self.cells).enumerate() {
+                if a.burg != b.burg { why.push(format!("cell {i} burg {}!={}", a.burg, b.burg)); break; }
+            }
+            for b in &check.burgs {
+                match self.burgs.iter().find(|o| o.id == b.id) {
+                    None => { why.push(format!("burg {} unknown", b.id)); break; }
+                    Some(o) if o.name != b.name || o.removed != b.removed
+                        || o.state != b.state || o.capital != b.capital
+                        || o.group != b.group || o.cell != b.cell => {
+                        why.push(format!("burg {} {:?}/{}/st{}/cap{}/{}/cell{} != {:?}/{}/st{}/cap{}/{}/cell{}",
+                            b.id, b.name, b.removed, b.state, b.capital, b.group, b.cell,
+                            o.name, o.removed, o.state, o.capital, o.group, o.cell)); break;
+                    }
+                    _ => {}
+                }
+            }
+            for st in &check.states {
+                match self.states.iter().find(|o| o.id == st.id) {
+                    None => { why.push(format!("state {} unknown", st.id)); break; }
+                    Some(o) if o.removed != st.removed || (!st.removed
+                        && (o.name != st.name || o.full_name != st.full_name
+                            || o.color != st.color
+                            || o.capital_burg != st.capital_burg)) => {
+                        why.push(format!("state {} {:?}/{:?}/{:?}/{}/cap{} != {:?}/{:?}/{:?}/{}/cap{}",
+                            st.id, st.name, st.full_name, st.color, st.removed, st.capital_burg,
+                            o.name, o.full_name, o.color, o.removed, o.capital_burg)); break;
+                    }
+                    _ => {}
+                }
+            }
+            if why.is_empty() { why.push("counts/records".into()); }
+            return Err(MapError::Format(format!(
+                "save aborted: round-trip check failed ({})", why.join("; "))));
         }
-        // Atomic write via temp file + rename.
-        let tmp = path.with_extension("map.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        // Atomic durable write: unique temp + fsync + rename.
+        write_atomic_bytes(path, text.as_bytes())?;
         Ok(())
     }
 
@@ -1987,6 +2086,15 @@ impl MapData {
                 da.partial_cmp(&db).unwrap()
             })
             .map(|(i, _)| i)
+    }
+
+    /// cell.burg mirrors active burgs (last on a cell wins,
+    /// exactly as the save burg array is rebuilt).
+    pub fn sync_cell_burgs(&mut self) {
+        for c in &mut self.cells { c.burg = 0; }
+        for b in self.burgs.iter().filter(|b| !b.removed && b.id != 0) {
+            if let Some(c) = self.cells.get_mut(b.cell) { c.burg = b.id; }
+        }
     }
 
     pub fn add_burg(&mut self, x: f64, y: f64, name: String) -> Option<u32> {
@@ -2014,6 +2122,7 @@ impl MapData {
             removed: false,
             note: String::new(),
         });
+        self.sync_cell_burgs();
         Some(id)
     }
 
@@ -2043,7 +2152,7 @@ impl MapData {
             b.culture = culture;
             moved = true;
         }
-        if moved { self.reconcile_capitals(); }
+        if moved { self.sync_cell_burgs(); self.reconcile_capitals(); }
         moved
     }
 
@@ -2054,6 +2163,8 @@ impl MapData {
         if let Some(b) = self.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
             b.removed = true;
             b.capital = false;
+            if b.group == "capital" { b.group = "town".into(); }
+            self.sync_cell_burgs();
             true
         } else {
             false
@@ -3949,6 +4060,7 @@ impl MapData {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            name: self.name.clone(),
             cells_state: self.cells.iter().map(|c| c.state).collect(),
             cells_height: self.cells.iter().map(|c| c.height).collect(),
             grid_heights: self.grid_heights.clone(),
@@ -4006,6 +4118,7 @@ impl MapData {
             if let Some(&v) = snap.cells_river.get(i) { cell.river_owner = v; }
             if let Some(&v) = snap.cells_conf.get(i) { cell.confluence = v; }
         }
+        self.name = snap.name.clone();
         self.grid_heights = snap.grid_heights.clone();
         self.states = snap.states.clone();
         self.burgs = snap.burgs.clone();
@@ -4029,6 +4142,7 @@ impl MapData {
         for cell in &mut self.cells {
             cell.precip = self.grid_prec.get(cell.grid).copied().unwrap_or(0.0);
         }
+        self.sync_cell_burgs();
     }
 
 
@@ -4178,7 +4292,8 @@ impl MapData {
             if cell.state == id { cell.state = 0; any = true; }
         }
         for b in &mut self.burgs {
-            if b.state == id { b.state = 0; b.capital = false; }
+            if b.state == id { b.state = 0; b.capital = false;
+                if b.group == "capital" { b.group = "town".into(); } }
         }
         if let Some(s) = self.states.iter_mut().find(|s| s.id == id) {
             s.removed = true; s.capital_burg = 0; any = true;
@@ -5979,6 +6094,7 @@ fn generate_name(seed: u64, kind: &str, id: u32, attempt: u64, flavour: &str) ->
 
 #[derive(Clone)]
 pub struct Snapshot {
+    name: String,
     cells_state: Vec<u32>,
     cells_height: Vec<f64>,
     grid_heights: Vec<f64>,
@@ -6148,7 +6264,11 @@ fn parse_burgs(line: &str) -> Result<Vec<Burg>> {
             culture: b["culture"].as_u64().unwrap_or(0) as u32,
             capital: b["capital"].as_u64().unwrap_or(0) == 1,
             population: b["population"].as_f64().unwrap_or(0.0),
-            group: b["group"].as_str().unwrap_or("town").to_string(),
+            // Group mirrors capital status (save writes it that
+            // way; ARE itself stores capitals as group "town").
+            group: if b["capital"].as_u64().unwrap_or(0) == 1 { "capital".into() }
+                else { match b["group"].as_str().unwrap_or("town") {
+                    "capital" | "" => "town".into(), g => g.to_string() } },
             removed: b["removed"].as_bool().unwrap_or(false),
             note: b["note"].as_str().unwrap_or("").to_string(),
         })

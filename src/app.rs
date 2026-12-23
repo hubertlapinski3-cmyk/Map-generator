@@ -164,6 +164,9 @@ pub struct App {
     /// progress: typing edits only the buffer; commit on blur/Enter,
     /// duplicate/empty/Esc restore the original.
     rename_session: Option<(String, u32, String, String)>,
+    /// Top-bar title edit: (original, snapshot) taken on focus;
+    /// commit on blur/Enter pushes undo, Esc/empty reverts.
+    title_session: Option<(String, Snapshot)>,
     duplicate_cache: Vec<String>,
     duplicates_dismissed: bool,
     /// River/route point editing drafts. River: waypoint cells
@@ -262,29 +265,54 @@ impl ExportProgress {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+/// Unique temp beside the target (pid+counter+nanos): two
+/// exports/saves in one process never share a temp file.
 fn export_temp_path(path: &std::path::Path) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "export".into());
-    path.with_file_name(format!(".{name}.fg-tmp-{}", std::process::id()))
+    crate::map::unique_temp_path(path, "")
 }
-/// Write bytes via temp file in the same directory + rename.
+/// Durable atomic write: unique temp, fsync, rename, dir fsync.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = export_temp_path(path);
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    crate::map::write_atomic_bytes(path, bytes).map_err(|e| e.to_string())
 }
-/// Save an image via temp file (keeps .png suffix for format
-/// detection) + rename.
+/// Save an image via unique temp (keeps .png suffix for format
+/// detection), fsync, rename.
 fn save_image_atomic(img: &image::RgbImage, path: &std::path::Path) -> Result<(), String> {
-    let tmp = path.with_extension("fg-tmp.png");
-    img.save(&tmp).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    let tmp = crate::map::unique_temp_path(path, ".png");
+    let r = img.save(&tmp).map_err(|e| e.to_string())
+        .and_then(|()| crate::map::rename_fsync(&tmp, path).map_err(|e| e.to_string()));
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r
+}
+/// Same file? Canonical when both exist, else lexical absolute-ish.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+/// Save-As guard (pass 31): saving onto a *different* map must
+/// not silently destroy that map's decor sidecar (the dialog
+/// only confirms overwriting the .map itself). Refuse when the
+/// target sidecar exists with different content; identical
+/// content is fine. Autosaves of the target are preserved by
+/// save_to (only our own autosave is cleared).
+fn save_as_sidecar_guard(map: &MapData, current: Option<&std::path::Path>,
+                         target: &std::path::Path) -> Result<(), String> {
+    if current.map(|c| same_file(c, target)).unwrap_or(false) { return Ok(()); }
+    if target.file_name().map(|n| n.to_string_lossy().ends_with(".autosave.map"))
+        .unwrap_or(false) {
+        return Err("that is an autosave file — save under a normal .map name".into());
+    }
+    let side = crate::icons::sidecar_path(target);
+    if let Ok(existing) = std::fs::read_to_string(&side) {
+        let planned = crate::icons::decor_to_json(&map.name, &map.decor);
+        if existing != planned {
+            return Err(format!(
+                "{} already has a decor sidecar ({}) with different icons — move it aside or pick another name; nothing was overwritten",
+                target.display(), side.display()));
+        }
+    }
+    Ok(())
 }
 
 struct NamesDraft {
@@ -407,6 +435,7 @@ impl App {
             fonts_installed: false,
             label_edit: None,
             rename_session: None,
+            title_session: None,
             duplicate_cache: Vec::new(),
             duplicates_dismissed: false,
             draft_river: None,
@@ -668,6 +697,14 @@ impl App {
     }
 
     fn save_to(&mut self, path: PathBuf) {
+        self.commit_title_session();
+        let own_path = self.path.as_ref().map(|c| same_file(c, &path)).unwrap_or(false);
+        if let Some(map) = &self.map {
+            if let Err(e) = save_as_sidecar_guard(map, self.path.as_deref(), &path) {
+                self.status = format!("Save refused: {e}");
+                return;
+            }
+        }
         if let Some(map) = &mut self.map {
             match map.save(&path) {
                 Ok(()) => {
@@ -691,15 +728,39 @@ impl App {
                     if let Some(w) = map.version_warning() {
                         self.status = format!("{} — {w}", self.status);
                     }
-                    let _ = std::fs::remove_file(crate::icons::sidecar_path(
-                        &path.with_extension("autosave.map")));
-                    let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                    // Only clear the autosave that belongs to the
+                    // file we were already editing; a Save-As
+                    // target's autosave is another world's
+                    // recovery file and is preserved.
+                    if own_path {
+                        let _ = std::fs::remove_file(crate::icons::sidecar_path(
+                            &path.with_extension("autosave.map")));
+                        let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                    }
                     if let Some(auto) = self.autosave_path.take() {
+                        let _ = std::fs::remove_file(crate::icons::sidecar_path(&auto));
                         let _ = std::fs::remove_file(auto);
                     }
                 }
                 Err(e) => self.status = format!("save error: {e}"),
             }
+        }
+    }
+
+    /// Commit top-bar title edit: one undo entry per edit
+    /// session, empty reverts to the original name.
+    fn commit_title_session(&mut self) {
+        let Some((original, snap)) = self.title_session.take() else { return };
+        let Some(map) = &mut self.map else { return };
+        if map.name.trim().is_empty() { map.name = original; return; }
+        if map.name != original {
+            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+            mark_dirty!(self);
+        }
+    }
+    fn cancel_title_session(&mut self) {
+        if let Some((original, _)) = self.title_session.take() {
+            if let Some(map) = &mut self.map { map.name = original; }
         }
     }
 
@@ -1136,6 +1197,7 @@ impl App {
     }
 
     fn do_undo(&mut self) {
+        self.commit_title_session();
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
             let redo_snap = if MapData::snapshot_is_full(&snap) { map.snapshot_full() } else { map.snapshot() };
@@ -1156,6 +1218,7 @@ impl App {
     }
 
     fn do_redo(&mut self) {
+        self.commit_title_session();
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.redo.pop()) {
             let undo_snap = if MapData::snapshot_is_full(&snap) { map.snapshot_full() } else { map.snapshot() };
@@ -1821,10 +1884,31 @@ impl App {
                     // Editable map title (saved into the .map lore name
                     // via settings rewrite on save is pending; edits
                     // mark dirty and show in window title/atlas).
-                    if let Some(map) = &mut self.map {
-                        let resp = ui.add(egui::TextEdit::singleline(&mut map.name)
-                            .desired_width(if ui.ctx().content_rect().width() < 1020.0 { 64.0 } else { 96.0 }).font(egui::FontId::proportional(15.0)));
-                        if resp.changed() { mark_dirty!(self); }
+                    if self.map.is_some() {
+                        // Buffer is map.name itself; snapshot on
+                        // focus, one undo entry on commit
+                        // (blur/Enter), Esc/empty reverts.
+                        let mut resp_opt = None;
+                        if let Some(map) = &mut self.map {
+                            resp_opt = Some(ui.add(egui::TextEdit::singleline(&mut map.name)
+                                .desired_width(if ui.ctx().content_rect().width() < 1020.0 { 64.0 } else { 96.0 }).font(egui::FontId::proportional(15.0))));
+                        }
+                        if let Some(resp) = resp_opt {
+                            if resp.gained_focus() && self.title_session.is_none() {
+                                if let Some(map) = &self.map {
+                                    self.title_session =
+                                        Some((map.name.clone(), map.snapshot()));
+                                }
+                            }
+                            if resp.changed() { mark_dirty!(self); }
+                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if esc && resp.has_focus() {
+                                self.cancel_title_session();
+                                resp.surrender_focus();
+                            } else if resp.lost_focus() {
+                                self.commit_title_session();
+                            }
+                        }
                     }
                     if self.dirty {
                         ui.label(egui::RichText::new("●").color(MUTED).size(12.0))
@@ -2683,8 +2767,16 @@ impl App {
             (before - ui.available_height()).max(0.0)
         } else { 0.0 };
         if self.compare_on {
+            // Cap + scroll: at 800px-wide / short windows the
+            // compare+climate panel alone is taller than the
+            // inspector; uncapped it pushed Layers off-screen.
+            let cap = (avail * 0.62).clamp(180.0, 560.0);
             let before = ui.available_height();
-            self.compare_panel(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("compare-scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .max_height(cap)
+                .show(ui, |ui| self.compare_panel(ui));
             panel3d_h += (before - ui.available_height()).max(0.0);
         }
         let layers_h = ((avail - panel3d_h) * 0.38).clamp(80.0, 240.0);
@@ -5892,13 +5984,18 @@ mod tests {
         std::fs::write(&path, "old good export").unwrap();
         write_atomic(&path, b"new export").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new export");
-        // No temp file left behind.
-        assert!(!export_temp_path(&path).exists());
+        // Unique temps: two allocations never collide, and no
+        // temp file is left behind in the directory.
+        assert_ne!(export_temp_path(&path), export_temp_path(&path));
+        assert!(std::fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains("fg-tmp")));
         // Image atomic save lands a real PNG.
         let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
         let png = dir.join("atlas.png");
         save_image_atomic(&img, &png).unwrap();
-        assert!(png.exists() && !png.with_extension("fg-tmp.png").exists());
+        assert!(png.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains("fg-tmp")));
         // Cancelled render returns None (no partial image).
         let map = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
         let cancelled = crate::render::render_image_progress(
@@ -5912,6 +6009,40 @@ mod tests {
         let phases = phases.borrow();
         assert!(phases.windows(2).all(|w| w[0] <= w[1]), "progress monotonic: {phases:?}");
         assert!(*phases.last().unwrap() > 0.9);
+    }
+    #[test]
+    fn save_as_guard_and_title_undo() {
+        let dir = std::env::temp_dir().join("fg-saveas-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let map = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
+        let target = dir.join("other.map");
+        // No sidecar: fine. Foreign sidecar: refused.
+        let _ = std::fs::remove_file(crate::icons::sidecar_path(&target));
+        assert!(save_as_sidecar_guard(&map, None, &target).is_ok());
+        std::fs::write(crate::icons::sidecar_path(&target), "{\"icons\":[]}").unwrap();
+        assert!(save_as_sidecar_guard(&map, None, &target).is_err(),
+            "foreign sidecar must block Save-As");
+        // Saving in place over our own sidecar is fine.
+        assert!(save_as_sidecar_guard(&map, Some(&target), &target).is_ok());
+        // Autosave target refused.
+        assert!(save_as_sidecar_guard(&map, None,
+            &dir.join("x.autosave.map")).is_err());
+        // Title rename: one undo entry, undo restores, empty reverts.
+        let mut app = App::new(None);
+        app.show_welcome = false;
+        let orig = app.map.as_ref().unwrap().name.clone();
+        app.title_session = Some((orig.clone(),
+            app.map.as_ref().unwrap().snapshot()));
+        app.map.as_mut().unwrap().name = "Renamed".into();
+        app.commit_title_session();
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo();
+        assert_eq!(app.map.as_ref().unwrap().name, orig);
+        app.title_session = Some((orig.clone(),
+            app.map.as_ref().unwrap().snapshot()));
+        app.map.as_mut().unwrap().name = "  ".into();
+        app.commit_title_session();
+        assert_eq!(app.map.as_ref().unwrap().name, orig, "empty title reverts");
     }
     /// Synthetic keyboard/modal test (pass 23): drives the real
     /// ui_inner through egui::Context with fabricated key events.

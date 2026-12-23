@@ -78,3 +78,5 @@ Map/country-creation tools only. Status is honest: ✅ done,
 
 - Push to GitHub: Map-generator not selected in the Muse GitHub App,
   so CI (mac/windows/linux) has never run; Mac/Windows runtime unverified.
+
+- [x] Pass 31 critic weak-point fixes: save self-check compares cell.state/burg + burg names/state colours with named mismatch reasons (fixed capital-group parse normalisation, delete_state group, cell.burg sync on add/move/delete/restore), Save-As sidecar guard + foreign autosave preserved, unique-temp + fsync atomic writes (map/export/image), undoable title rename (snapshot carries map name), README matrix complete, compare panel capped/scrollable at 800px, v0.31.0
