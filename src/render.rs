@@ -10,7 +10,10 @@ use std::path::Path;
 
 pub const WATER: [[u8; 3]; 3] = [[0xB9, 0xE1, 0xFF], [0xDC, 0xF0, 0xFF], [0xF5, 0xFA, 0xFA]];
 /// Tempered ocean for the dark editor canvas (atlas keeps WATER).
-pub const OCEAN: [u8; 3] = [0x93, 0xB8, 0xD4];
+pub const OCEAN: [u8; 3] = [0x5E, 0x86, 0xA6];
+/// GUI shallow-water halo stops: tempered toward OCEAN so the coast
+/// does not glow against near-black chrome (atlas keeps WATER).
+pub const GUI_HALO: [[u8; 3]; 2] = [[0x74, 0x9C, 0xBA], [0x8D, 0xB0, 0xC6]];
 pub const LAND: [[u8; 3]; 6] = [
     [0xAA, 0xC3, 0x78],
     [0xE6, 0xCD, 0x9B],
@@ -367,6 +370,43 @@ pub fn chaikin(pts: &[(f64, f64)], iterations: usize) -> Vec<(f64, f64)> {
 pub fn sea_color(height: f64, lake: bool) -> [u8; 3] {
     if lake { blend(WATER[1], WATER[2], 0.45) }
     else { blend(WATER[0], terrain_color(height), 0.42) }
+}
+
+/// Editor-canvas sea colour: same depth logic, tempered saturation and
+/// luminance against the dark chrome. Atlas export keeps sea_color.
+pub fn gui_sea_color(height: f64, lake: bool) -> [u8; 3] {
+    if lake { blend(OCEAN, GUI_HALO[1], 0.55) }
+    else { blend(OCEAN, GUI_HALO[0], ((height / SEA_LEVEL).clamp(0.0, 1.0)) * 0.75) }
+}
+
+/// WCAG relative luminance, for ocean/chrome contrast checks.
+pub fn relative_luminance(c: [u8; 3]) -> f64 {
+    let f = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gui_ocean_is_tempered_but_labels_stay_legible() {
+        let ocean = relative_luminance(OCEAN);
+        let atlas = relative_luminance(WATER[0]);
+        let chrome = relative_luminance([0x0B, 0x0C, 0x0E]);
+        let ink = relative_luminance([43, 38, 30]);
+        assert!(ocean < atlas * 0.55, "ocean {ocean} vs atlas {atlas}");
+        // Still clearly water against chrome, and dark ink (compass /
+        // scale) keeps >3:1 contrast on it.
+        assert!((ocean + 0.05) / (chrome + 0.05) > 3.0);
+        assert!((ocean + 0.05) / (ink + 0.05) > 3.0);
+        for h in [0.0, 5.0, 10.0, 15.0, 19.0] {
+            assert!(relative_luminance(gui_sea_color(h, false)) < atlas * 0.7);
+        }
+        assert!(relative_luminance(GUI_HALO[1]) < atlas * 0.75);
+    }
 }
 
 /// River stroke radius from Azgaar discharge (parseable in every .map):

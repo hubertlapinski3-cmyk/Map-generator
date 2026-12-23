@@ -61,8 +61,12 @@ fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: 
 }
 
 struct Placed { x: f64, y: f64, w: f64, h: f64 }
-fn collides(placed: &[Placed], x: f64, y: f64, w: f64, h: f64) -> bool {
-    placed.iter().any(|p| (p.x-x).abs() < (p.w+w)/2.0 && (p.y-y).abs() < (p.h+h)/2.0)
+fn overlap_area(placed: &[Placed], x: f64, y: f64, w: f64, h: f64) -> f64 {
+    placed.iter().map(|p| {
+        let ox = ((p.w + w) / 2.0 - (p.x - x).abs()).max(0.0);
+        let oy = ((p.h + h) / 2.0 - (p.y - y).abs()).max(0.0);
+        ox * oy
+    }).sum()
 }
 
 pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
@@ -105,15 +109,34 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
 
     if !layers.labels { return; }
     let mut placed: Vec<Placed> = Vec::new();
-    // Kingdom labels at pole/centroid
-    for s in map.active_states() {
+    // Kingdom labels at pole/centroid, largest first, scored offsets
+    // so neighbouring kingdoms do not stack (Tarnova/Qasral).
+    let stats = map.state_stats();
+    let mut states: Vec<_> = map.active_states().collect();
+    states.sort_by_key(|s| std::cmp::Reverse(stats.get(&s.id).map(|v| v.0).unwrap_or(0)));
+    for s in states {
         if let Some((x,y)) = map.state_centroid(s.id) {
             let (sx,sy) = pt(x,y);
             let px = (30.0*scale.max(0.55)) as f32;
             let name = s.name.to_uppercase();
             let w = text_width(&f,&name,px,px*0.18) as f64;
-            draw_text(img,&f,&name,sx,sy,px,px*0.18,[38,32,26],true);
-            placed.push(Placed{x:sx,y:sy,w:w+10.0,h:px as f64+8.0});
+            let h = px as f64 + 8.0;
+            let mut best: Option<(f64,f64,f64,f64)> = None;
+            for (dx,dy) in [(0.0,0.0),(0.0,-34.0),(0.0,34.0),(-58.0,0.0),(58.0,0.0),
+                            (-58.0,-34.0),(58.0,-34.0),(-58.0,34.0),(58.0,34.0),
+                            (0.0,-68.0),(0.0,68.0)] {
+                let (lx,ly) = (sx+dx*scale.max(0.6), sy+dy*scale.max(0.6));
+                let overlap = overlap_area(&placed,lx,ly,w+10.0,h);
+                let score = overlap*4.0 + (dx*dx+dy*dy).sqrt()*1.5;
+                if best.map(|(bs,_,_,_)| score<bs).unwrap_or(true) {
+                    best = Some((score,lx,ly,overlap));
+                }
+            }
+            let (_,lx,ly,overlap) = best.unwrap();
+            let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
+            if scale < 0.85 && cells < 160 && overlap > (w+10.0)*h*0.30 { continue; }
+            draw_text(img,&f,&name,lx,ly,px,px*0.18,[38,32,26],true);
+            placed.push(Placed{x:lx,y:ly,w:w+10.0,h});
         }
     }
     // Capitals then towns: 8 candidate anchors, scored by collision
@@ -129,19 +152,21 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         let px = if b.capital { (30.0*scale.max(0.55)) as f32 } else { (22.0*scale.max(0.55)) as f32 };
         let w = text_width(&gf,&b.name,px,0.3) as f64;
         let h = px as f64 * 0.72;
-        let gap = 9.0;
-        let cands = [
-            (sx + w/2.0 + gap, sy), (sx - w/2.0 - gap, sy),
-            (sx, sy - h/2.0 - gap), (sx, sy + h/2.0 + gap),
-            (sx + w/2.0 + gap*0.7, sy - h/2.0 - gap*0.7),
-            (sx - w/2.0 - gap*0.7, sy - h/2.0 - gap*0.7),
-            (sx + w/2.0 + gap*0.7, sy + h/2.0 + gap*0.7),
-            (sx - w/2.0 - gap*0.7, sy + h/2.0 + gap*0.7),
-        ];
+        let mut cands: Vec<(f64,f64)> = Vec::new();
+        for gap in [9.0f64, 24.0] {
+            cands.extend([
+                (sx + w/2.0 + gap, sy), (sx - w/2.0 - gap, sy),
+                (sx, sy - h/2.0 - gap), (sx, sy + h/2.0 + gap),
+                (sx + w/2.0 + gap*0.7, sy - h/2.0 - gap*0.7),
+                (sx - w/2.0 - gap*0.7, sy - h/2.0 - gap*0.7),
+                (sx + w/2.0 + gap*0.7, sy + h/2.0 + gap*0.7),
+                (sx - w/2.0 - gap*0.7, sy + h/2.0 + gap*0.7),
+            ]);
+        }
         let mut best: Option<(f64,f64,f64)> = None; // score, x, y
         for (i,(lx,ly)) in cands.iter().enumerate() {
             let mut score = i as f64; // prefer right, then left, then N/S
-            if collides(&placed,*lx,*ly,w+4.0,h+2.0) { score += 100.0; }
+            score += overlap_area(&placed,*lx,*ly,w+4.0,h+2.0) * 2.0;
             // Out-of-panel penalty grows with overflow (clipped labels).
             let over = (panel.0 - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - panel.2).max(0.0)
                      + (panel.1 - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - panel.3).max(0.0);
@@ -152,7 +177,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         // Hard rule: never draw a label mostly off-panel.
         let overflow = (panel.0 - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - panel.2).max(0.0)
                      + (panel.1 - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - panel.3).max(0.0);
-        if !b.capital && (score >= 100.0 || overflow > 6.0) { continue; }
+        if !b.capital && (overlap_area(&placed,lx,ly,w+4.0,h+2.0) > 0.0 || overflow > 6.0) { continue; }
+        let _ = score;
         if b.capital {
             // Clamp into the image (margin placement allowed).
             lx = lx.clamp(w/2.0 + 14.0, img.width() as f64 - w/2.0 - 14.0);

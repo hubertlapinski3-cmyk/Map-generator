@@ -2,8 +2,8 @@
 //! dark modern chrome, atlas canvas, left tool rail, right inspector,
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
-use crate::map::{HeightmapImage, MapData, Snapshot};
-use crate::render::{cell_color, shared_edge, Layers, WATER};
+use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot};
+use crate::render::{cell_color, shared_edge, Layers, GUI_HALO};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -100,6 +100,11 @@ pub struct App {
     stroke_snapshot_taken: bool,
     pending_stroke_snapshot: Option<Snapshot>,
     pending_scaffold: bool,
+    scaffold_aspect: ScaffoldAspect,
+    /// Recovery autosave for an unsaved scaffold (path is None, so the
+    /// beside-the-file autosave never fires without this).
+    autosave_path: Option<PathBuf>,
+    pending_untitled_recovery: Option<PathBuf>,
     erase_province_mode: bool,
     dirty: bool,
     last_paint_pos: Option<(f64, f64)>,
@@ -137,6 +142,9 @@ fn recent_file() -> PathBuf {
 
 fn welcome_dismissed() -> bool {
     recent_file().with_file_name("welcome-dismissed").exists()
+}
+fn untitled_autosave_path() -> PathBuf {
+    recent_file().with_file_name("untitled.autosave.map")
 }
 fn dismiss_welcome() {
     let _ = std::fs::write(recent_file().with_file_name("welcome-dismissed"), "1");
@@ -186,6 +194,9 @@ impl App {
             stroke_snapshot_taken: false,
             pending_stroke_snapshot: None,
             pending_scaffold: false,
+            scaffold_aspect: ScaffoldAspect::PreserveImage,
+            autosave_path: None,
+            pending_untitled_recovery: None,
             erase_province_mode: false,
             dirty: false,
             last_paint_pos: None,
@@ -212,6 +223,11 @@ impl App {
             Some(path) => app.open(path),
             None => app.load_sample(),
         }
+        // Unsaved-scaffold recovery from a previous session?
+        let auto = untitled_autosave_path();
+        if auto.exists() {
+            app.pending_untitled_recovery = Some(auto);
+        }
         app
     }
 
@@ -223,7 +239,13 @@ impl App {
             self.paint_province = map.active_provinces().next().map(|p| p.id).unwrap_or(0);
             self.paint_biome = map.biomes.iter().find(|b| b.id != 0).map(|b| b.id).unwrap_or(1);
             if let Some(w) = map.version_warning() {
-                self.status = w;
+                self.status = format!("{} — {w}", self.status);
+            }
+            let dups = map.duplicate_names();
+            if !dups.is_empty() {
+                self.status = format!(
+                    "{} — duplicate names in file: {} (flagged, not changed)",
+                    self.status, dups.join(", "));
             }
         }
         self.sync_hex();
@@ -332,6 +354,9 @@ impl App {
                     self.saved_at = Some(format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60));
                     self.status = format!("Saved {} (round-trip verified)", path.display());
                     let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                    if let Some(auto) = self.autosave_path.take() {
+                        let _ = std::fs::remove_file(auto);
+                    }
                 }
                 Err(e) => self.status = format!("save error: {e}"),
             }
@@ -396,7 +421,7 @@ impl App {
         let Some(hm) = self.heightmap.clone() else { return };
         let name = hm.source_name.trim_end_matches(".png").trim_end_matches(".PNG");
         let name = if name.is_empty() { "New World" } else { name };
-        match MapData::from_heightmap(&hm, name) {
+        match MapData::from_heightmap_aspect(&hm, name, self.scaffold_aspect) {
             Ok(map) => {
                 self.status = format!("New blank world '{}' — {} land cells. Create a kingdom and paint.", map.name, map.land_cells());
                 self.map = Some(map);
@@ -407,6 +432,16 @@ impl App {
                 self.after_load();
                 self.dirty = true; // unsaved scaffold
                 self.tool = Tool::Kingdom;
+                // Immediate recovery copy: an unsaved scaffold has no
+                // file for the beside-the-file autosave to sit next to.
+                let auto = untitled_autosave_path();
+                if let Some(map) = &self.map {
+                    if map.save(&auto).is_ok() {
+                        self.autosave_path = Some(auto.clone());
+                        self.last_autosave = Instant::now();
+                        self.status = format!("{} Recovery autosave on.", self.status);
+                    }
+                }
             }
             Err(e) => self.status = format!("scaffold error: {e}"),
         }
@@ -552,7 +587,7 @@ fn theme(ctx: &egui::Context) {
     style.visuals.window_corner_radius = CornerRadius::same(8);
     style.visuals.menu_corner_radius = CornerRadius::same(6);
     style.visuals.selection.bg_fill = ACTIVE_BG;
-    style.visuals.selection.stroke.color = ACCENT;
+    style.visuals.selection.stroke.color = MUTED;
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size.y = 28.0;
@@ -591,16 +626,26 @@ fn gradient_strip(ui: &mut egui::Ui, width: f32) {
 /// never gold fill (gold is reserved for the primary action).
 fn pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).size(13.0)
-            .color(if active { ACCENT } else { TEXT }))
+            .color(TEXT))
         .corner_radius(CornerRadius::same(6))
         .fill(if active { ACTIVE_BG } else { CARD2 })
         .stroke(Stroke::NONE);
     ui.add(btn)
 }
 /// THE primary action (Save / modal CTA): the only gold fill.
+/// While a modal is open its CTA is the one primary, so Save dims
+/// to a neutral button instead of competing in gold.
 fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(label).size(13.0).strong().color(Color32::BLACK))
-        .corner_radius(CornerRadius::same(6)).fill(ACCENT).stroke(Stroke::NONE))
+    primary_maybe(ui, label, true)
+}
+fn primary_maybe(ui: &mut egui::Ui, label: &str, gold: bool) -> egui::Response {
+    if gold {
+        ui.add(egui::Button::new(egui::RichText::new(label).size(13.0).strong().color(Color32::BLACK))
+            .corner_radius(CornerRadius::same(6)).fill(ACCENT).stroke(Stroke::NONE))
+    } else {
+        ui.add(egui::Button::new(egui::RichText::new(label).size(13.0).color(MUTED))
+            .corner_radius(CornerRadius::same(6)).fill(CARD2).stroke(Stroke::NONE))
+    }
 }
 fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(16.0);
@@ -621,7 +666,7 @@ fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
             ui.painter().rect_filled(rect, 4.0, c32(c));
             if c == current {
-                ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
             }
             if resp.on_hover_text(format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).clicked() {
                 picked = Some(c);
@@ -629,6 +674,25 @@ fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
         }
     });
     picked
+}
+
+enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String) }
+/// Inspector rename field with the same duplicate guard as creation
+/// and the Label tool: a name that collides within its kind is
+/// refused (field keeps the old name) instead of silently creating
+/// an ambiguous duplicate. Returns (gained_focus, outcome).
+fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str)
+    -> (bool, RenameOutcome) {
+    let mut name = current.to_string();
+    let resp = ui.text_edit_singleline(&mut name);
+    let outcome = if !resp.changed() {
+        RenameOutcome::Unchanged
+    } else if map.name_taken(kind, &name, id) {
+        RenameOutcome::Duplicate(name)
+    } else {
+        RenameOutcome::Accepted(name)
+    };
+    (resp.gained_focus(), outcome)
 }
 
 impl eframe::App for App {
@@ -658,8 +722,9 @@ impl eframe::App for App {
         // Autosave every 60s when dirty.
         if self.dirty && self.last_autosave.elapsed() > Duration::from_secs(60) {
             self.last_autosave = Instant::now();
-            if let (Some(map), Some(path)) = (&self.map, &self.path) {
-                let auto = path.with_extension("autosave.map");
+            let target = self.path.as_ref().map(|p| p.with_extension("autosave.map"))
+                .or_else(|| self.autosave_path.clone());
+            if let (Some(map), Some(auto)) = (&self.map, target) {
                 if map.save(&auto).is_ok() {
                     self.status = format!("Autosaved recovery copy {}", auto.display());
                 }
@@ -772,6 +837,11 @@ impl eframe::App for App {
 
         let mut canvas_rect = egui::Rect::NOTHING;
 
+        let modal_open = self.show_welcome || self.heightmap.is_some()
+            || self.confirm_close || self.pending_open.is_some()
+            || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
+            || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
+            || self.show_help;
         if self.show_chrome {
             // ---- Top bar ----
             egui::Panel::top("top").exact_size(48.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
@@ -868,7 +938,7 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
-                        if primary(ui, "Save").clicked() { self.save(); }
+                        if primary_maybe(ui, "Save", !modal_open).clicked() { self.save(); }
                         if pill(ui, "Export", false).clicked() { self.export_png(); }
                         ui.separator();
                         if ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
@@ -927,7 +997,7 @@ impl eframe::App for App {
                                             .color(if active { TEXT } else { MUTED }))
                                         .corner_radius(CornerRadius::same(6))
                                         .fill(if active { ACTIVE_BG } else { CARD2 })
-                                        .stroke(if active { Stroke::new(2.0, ACCENT) } else { Stroke::NONE })
+                                        .stroke(if active { Stroke::new(1.5, Color32::from_rgb(0x8A, 0x91, 0x9C)) } else { Stroke::NONE })
                                         .min_size(Vec2::new(84.0, 44.0));
                                     if ui.add(btn).on_hover_text(*hint).clicked() {
                                         self.tool = *tool;
@@ -1139,7 +1209,7 @@ impl eframe::App for App {
                             let hgt = (frac * 160.0).clamp(1.0, 44.0);
                             let bar = egui::Rect::from_min_max(
                                 Pos2::new(rect.min.x, rect.max.y - hgt), rect.max);
-                            ui.painter().rect_filled(bar, 3.0, if i >= 4 { ACCENT } else { ACCENT2 });
+                            ui.painter().rect_filled(bar, 3.0, if i >= 4 { Color32::from_rgb(0xAA,0xC3,0x78) } else { Color32::from_rgb(0x5E,0x86,0xA6) });
                         }
                     });
                     ui.label(egui::RichText::new("Ocean bands ← → land bands").color(MUTED).small());
@@ -1158,6 +1228,19 @@ impl eframe::App for App {
                     ui.image((tex.id(), size * scale));
                 }
                 ui.add(egui::Slider::new(&mut self.heightmap_strength, 0.05..=1.0).text("Strength"));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("New map shape:").color(MUTED).size(12.0));
+                    for aspect in [ScaffoldAspect::PreserveImage, ScaffoldAspect::Portrait,
+                                   ScaffoldAspect::Landscape, ScaffoldAspect::Square] {
+                        let active = self.scaffold_aspect == aspect;
+                        let btn = egui::Button::new(egui::RichText::new(aspect.label()).size(12.0)
+                                .color(if active { TEXT } else { MUTED }))
+                            .corner_radius(CornerRadius::same(4))
+                            .fill(if active { ACTIVE_BG } else { CARD2 })
+                            .stroke(Stroke::NONE);
+                        if ui.add(btn).clicked() { self.scaffold_aspect = aspect; }
+                    }
+                });
                 ui.horizontal(|ui| {
                     if pill(ui, "Apply to map", true).clicked() { apply = true; }
                     if pill(ui, "Create new map", false).clicked() { scaffold = true; }
@@ -1226,10 +1309,40 @@ impl eframe::App for App {
                 });
             });
         }
+        self.untitled_recovery_modal(&ctx);
     }
 }
 
 impl App {
+    fn untitled_recovery_modal(&mut self, ctx: &egui::Context) {
+        if let Some(auto) = self.pending_untitled_recovery.clone() {
+            egui::Window::new("Unsaved world found").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("A previous session left an unsaved scaffold world. Restore it?");
+                ui.horizontal(|ui| {
+                    if ui.button("Restore").clicked() {
+                        self.pending_untitled_recovery = None;
+                        match MapData::load(&auto) {
+                            Ok(map) => {
+                                self.map = Some(map);
+                                self.path = None;
+                                self.after_load();
+                                self.dirty = true;
+                                self.autosave_path = Some(auto.clone());
+                                self.show_welcome = false;
+                                self.status = "Unsaved world restored — Save to keep it".into();
+                            }
+                            Err(e) => self.status = format!("recovery error: {e}"),
+                        }
+                    }
+                    if ui.button("Discard").clicked() {
+                        let _ = std::fs::remove_file(&auto);
+                        self.pending_untitled_recovery = None;
+                    }
+                });
+            });
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
         // Tool/selection cards scroll; Layers stays fixed at the bottom.
         // Short windows: layers shrink and scroll internally instead of
@@ -1362,26 +1475,38 @@ impl App {
                     map.active_states().count(), map.active_burgs().count(),
                     map.active_rivers().count(), map.active_routes().count()))
                     .color(MUTED).size(12.0));
+                let dups = map.duplicate_names();
+                if !dups.is_empty() {
+                    ui.label(egui::RichText::new(format!(
+                        "Duplicate names in file: {}", dups.join(", ")))
+                        .color(Color32::from_rgb(0xD6, 0x9A, 0x5C)).size(12.0));
+                }
                 // Kingdoms
                 section(ui, &format!("KINGDOMS — {}", map.name.to_uppercase()));
                 let stats = map.state_stats();
                 let mut states: Vec<_> = map.active_states().cloned().collect();
                 states.sort_by(|a, b| a.name.cmp(&b.name));
+                egui::ScrollArea::vertical()
+                    .id_salt("kingdom-list")
+                    .max_height(280.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for s in &states {
                     let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
                     let selected = self.paint_state == s.id;
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 32.0), Sense::click());
+                        Vec2::new(ui.available_width() - 12.0, 26.0), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, if selected { ACTIVE_BG } else { CARD2 });
                     }
                     if selected {
                         ui.painter().rect_filled(
-                            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, ACCENT);
+                            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, TEXT);
                     }
-                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 9.0), Vec2::splat(14.0));
+                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(14.0));
                     ui.painter().rect_filled(sw, 3.0, c32(s.color));
-                    ui.painter().text(rect.min + Vec2::new(32.0, 16.0), egui::Align2::LEFT_CENTER,
+                    ui.painter().text(rect.min + Vec2::new(32.0, 13.0), egui::Align2::LEFT_CENTER,
                         format!("{} — {cells} cells · {towns} towns", s.name),
                         egui::FontId::proportional(13.0), TEXT);
                     if resp.clicked() {
@@ -1390,6 +1515,7 @@ impl App {
                         if self.tool == Tool::Select { self.tool = Tool::Kingdom; }
                     }
                 }
+                });
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.new_kingdom_name).hint_text("New kingdom name").desired_width(150.0));
                     if ui.button("+ Create").clicked() {
@@ -1420,17 +1546,30 @@ impl App {
                 ui.label("Selected kingdom name:");
                 {
                     let snap = map.snapshot();
-                    if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
-                        let resp = ui.text_edit_singleline(&mut s.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                self.text_undo_armed = false;
+                    let cur = map.states.iter().find(|s| s.id == self.paint_state)
+                        .map(|s| (s.id, s.name.clone()));
+                    if let Some((sid, cur_name)) = cur {
+                        let (gained, outcome) = rename_field(ui, map, "kingdom", sid, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(s) = map.states.iter_mut().find(|s| s.id == sid) {
+                                    // Keep "Kingdom of X" full names in sync.
+                                    if s.full_name == s.name || s.full_name.ends_with(&s.name) {
+                                        s.full_name = s.full_name.replace(&s.name.clone(), &name);
+                                    }
+                                    s.name = name;
+                                }
+                                self.dirty = true;
                             }
-                            // Keep "Kingdom of X" style full names in sync
-                            // only when they embed the old name.
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("Kingdom '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
                     }
                 }
@@ -1551,16 +1690,26 @@ impl App {
                 if self.paint_province != 0 {
                     let snap = map.snapshot();
                     let mut delete_prov = false;
-                    if let Some(pr) = map.provinces.iter_mut().find(|p| p.id == self.paint_province && !p.removed) {
+                    if let Some(cur_name) = map.provinces.iter()
+                        .find(|p| p.id == self.paint_province && !p.removed).map(|p| p.name.clone()) {
                         ui.label("Province name:");
-                        let resp = ui.text_edit_singleline(&mut pr.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
-                                self.text_undo_armed = false;
+                        let (gained, outcome) = rename_field(ui, map, "province", self.paint_province, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(pr) = map.provinces.iter_mut().find(|p| p.id == self.paint_province) {
+                                    pr.name = name;
+                                }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("Province '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
                     }
                     ui.horizontal(|ui| {
@@ -1590,7 +1739,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     let erase_active = self.paint_biome == 0;
                     let erase_btn = egui::Button::new(egui::RichText::new(format!("⌫ Erase → {}", map.biomes.iter().find(|b| b.id == map.default_land_biome()).map(|b| b.name.clone()).unwrap_or_default())).size(11.0)
-                            .color(if erase_active { ACCENT } else { TEXT }))
+                            .color(TEXT))
                         .corner_radius(CornerRadius::same(6))
                         .fill(if erase_active { ACTIVE_BG } else { CARD2 });
                     if ui.add(erase_btn).clicked() {
@@ -1601,7 +1750,7 @@ impl App {
                     for b in &biomes {
                         let active = self.paint_biome == b.id;
                         let btn = egui::Button::new(egui::RichText::new(&b.name).size(11.0)
-                                .color(if active { ACCENT } else { TEXT }))
+                                .color(TEXT))
                             .corner_radius(CornerRadius::same(6))
                             .fill(if active { ACTIVE_BG } else { CARD2 })
                             .stroke(Stroke::new(1.0, c32(b.color)));
@@ -1632,16 +1781,26 @@ impl App {
                 }
                 {
                     let snap = map.snapshot();
-                    if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
+                    if let Some(cur_name) = map.cultures.iter()
+                        .find(|c| c.id == self.paint_culture).map(|c| c.name.clone()) {
                         ui.label("Culture name:");
-                        let resp = ui.text_edit_singleline(&mut c.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                self.text_undo_armed = false;
+                        let (gained, outcome) = rename_field(ui, map, "culture", self.paint_culture, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
+                                    c.name = name;
+                                }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("Culture '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
                     }
                 }
@@ -1679,16 +1838,24 @@ impl App {
                 if let Some(id) = self.selected_river {
                     let snap = map.snapshot();
                     let mut delete = false;
-                    if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id && !r.removed) {
-                        ui.label(format!("River · {:.0} {}", r.length, map.distance_unit));
-                        let resp = ui.text_edit_singleline(&mut r.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
-                                self.text_undo_armed = false;
+                    if let Some((len, cur_name)) = map.rivers.iter()
+                        .find(|r| r.id == id && !r.removed).map(|r| (r.length, r.name.clone())) {
+                        ui.label(format!("River · {:.0} {}", len, map.distance_unit));
+                        let (gained, outcome) = rename_field(ui, map, "river", id, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id) { r.name = name; }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("River '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
                         if ui.button("Delete river").clicked() { delete = true; }
                     }
@@ -1707,16 +1874,24 @@ impl App {
                 if let Some(id) = self.selected_route {
                     let snap = map.snapshot();
                     let mut delete = false;
-                    if let Some(r) = map.routes.iter_mut().find(|r| r.id == id && !r.removed) {
-                        ui.label(format!("Route · {}", r.group));
-                        let resp = ui.text_edit_singleline(&mut r.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
-                                self.text_undo_armed = false;
+                    if let Some((group, cur_name)) = map.routes.iter()
+                        .find(|r| r.id == id && !r.removed).map(|r| (r.group.clone(), r.name.clone())) {
+                        ui.label(format!("Route · {}", group));
+                        let (gained, outcome) = rename_field(ui, map, "route", id, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(r) = map.routes.iter_mut().find(|r| r.id == id) { r.name = name; }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("Route '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
                         if ui.button("Delete route").clicked() { delete = true; }
                     }
@@ -1742,17 +1917,27 @@ impl App {
                     let mut make_capital = false;
                     let mut delete = false;
                     let snap = map.snapshot();
-                    if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
-                        ui.label(format!("Selected: {}{}", b.name, if b.capital { " (capital)" } else { "" }));
-                        let resp = ui.text_edit_singleline(&mut b.name);
-                        if resp.gained_focus() { self.text_undo_armed = true; }
-                        if resp.changed() {
-                            if self.text_undo_armed {
-                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
-                                self.text_undo_armed = false;
+                    if let Some((cur_name, capital)) = map.burgs.iter()
+                        .find(|b| b.id == id && !b.removed).map(|b| (b.name.clone(), b.capital)) {
+                        ui.label(format!("Selected: {}{}", cur_name, if capital { " (capital)" } else { "" }));
+                        let (gained, outcome) = rename_field(ui, map, "town", id, &cur_name);
+                        if gained { self.text_undo_armed = true; }
+                        match outcome {
+                            RenameOutcome::Accepted(name) => {
+                                if self.text_undo_armed {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
+                                    self.text_undo_armed = false;
+                                }
+                                if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id) { b.name = name; }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                            RenameOutcome::Duplicate(name) => {
+                                self.status = format!("Town '{name}' already exists — rename refused");
+                            }
+                            RenameOutcome::Unchanged => {}
                         }
+                    }
+                    if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
                         ui.horizontal(|ui| {
                             ui.label("Population (k):");
                             let resp = ui.add(egui::DragValue::new(&mut b.population).speed(0.1).range(0.0..=500.0));
@@ -2209,7 +2394,7 @@ impl App {
                 };
                 if self.layers.terrain {
                     // Soft shallow halo: translucent fans around coastal cells.
-                    for (r, col) in [(1.45f32, WATER[1]), (1.1, WATER[2])] {
+                    for (r, col) in [(1.45f32, GUI_HALO[0]), (1.1, GUI_HALO[1])] {
                         for cell in &map.cells {
                             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                                 let rad = map.spacing as f32 * r;
@@ -2229,7 +2414,7 @@ impl App {
                         let lake = map.feature_types.get(cell.feature as usize)
                             .map(|t| t == "lake").unwrap_or(false);
                         let coastal = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-                        let col = if lake || coastal { crate::render::sea_color(cell.height, lake) } else { crate::render::OCEAN };
+                        let col = if lake || coastal { crate::render::gui_sea_color(cell.height, lake) } else { crate::render::OCEAN };
                         push_tri(&mut mesh, &cell.polygon, c32(col));
                     }
                 }
@@ -2345,26 +2530,77 @@ impl App {
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
         let mut placed: Vec<egui::Rect> = Vec::new();
+        // Label declutter helpers: measured text, overlap-area scoring.
+        let overlap_area = |a: egui::Rect, b: egui::Rect| -> f32 {
+            let x = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0);
+            let y = (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0.0);
+            x * y
+        };
+        let overflow = |r: egui::Rect| -> f32 {
+            (rect.min.x - r.min.x).max(0.0) + (r.max.x - rect.max.x).max(0.0)
+                + (rect.min.y - r.min.y).max(0.0) + (r.max.y - rect.max.y).max(0.0)
+        };
         if self.layers.labels {
-            for s in map.active_states() {
+            // Capital dots are obstacles for kingdom labels, so a
+            // kingdom name never sits under a capital marker.
+            if self.layers.towns {
+                for b in map.active_burgs().filter(|b| b.capital) {
+                    placed.push(egui::Rect::from_center_size(
+                        to_screen(b.x, b.y), Vec2::splat(14.0)));
+                }
+            }
+            // Largest kingdoms first; each label tries scored offsets
+            // around its centroid instead of stacking on neighbours
+            // (Skarfjord/Havstrand, Tarnova/Qasral clusters).
+            let stats = map.state_stats();
+            let mut states: Vec<_> = map.active_states().collect();
+            states.sort_by_key(|s| std::cmp::Reverse(stats.get(&s.id).map(|v| v.0).unwrap_or(0)));
+            for s in states {
                 if let Some((x, y)) = map.state_centroid(s.id) {
-                    let mut pos = to_screen(x, y);
-                    // Offset kingdom label away from its capital so
-                    // Aa/A, Ea/E pairs never stack.
+                    let mut base = to_screen(x, y);
                     if let Some(cap) = map.burgs.iter().find(|b| b.id == s.capital_burg && !b.removed) {
                         let cpos = to_screen(cap.x, cap.y);
-                        let d = pos - cpos;
-                        if d.length() < 44.0 {
+                        let d = base - cpos;
+                        if d.length() < 48.0 {
                             let dir = if d.length() > 1.0 { d.normalized() } else { Vec2::new(0.0, -1.0) };
-                            pos = cpos + dir * 44.0;
+                            base = cpos + dir * 48.0;
                         }
                     }
-                    let size = (26.0 * zoom).clamp(13.0, 34.0);
-                    for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-                        painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(246, 241, 226));
+                    let size = (26.0 * zoom).clamp(12.0, 30.0);
+                    let text = s.name.to_uppercase();
+                    let tsize = painter.layout_no_wrap(text.clone(), cinzel(size), Color32::WHITE).size();
+                    let offsets = [
+                        Vec2::ZERO, Vec2::new(0.0, -30.0), Vec2::new(0.0, 30.0),
+                        Vec2::new(-52.0, 0.0), Vec2::new(52.0, 0.0),
+                        Vec2::new(-52.0, -30.0), Vec2::new(52.0, -30.0),
+                        Vec2::new(-52.0, 30.0), Vec2::new(52.0, 30.0),
+                        Vec2::new(0.0, -60.0), Vec2::new(0.0, 60.0),
+                        Vec2::new(-84.0, -30.0), Vec2::new(84.0, -30.0),
+                        Vec2::new(-84.0, 30.0), Vec2::new(84.0, 30.0),
+                    ];
+                    let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
+                    for off in offsets {
+                        let pos = base + off;
+                        let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
+                        let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
+                        let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5;
+                        if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
+                            best = Some((score, pos, r, overlap));
+                        }
                     }
-                    painter.text(pos, egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(38, 32, 26));
-                    placed.push(egui::Rect::from_center_size(pos, Vec2::new(size * 0.62 * s.name.len() as f32 + 8.0, size)));
+                    let (_, pos, label_rect, overlap) = best.unwrap();
+                    // At fit zoom a small kingdom whose label cannot
+                    // clear its neighbours hides rather than stacking;
+                    // it returns as soon as you zoom in.
+                    let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
+                    if zoom < 0.7 && cells < 160 && overlap > label_rect.area() * 0.30 {
+                        continue;
+                    }
+                    for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                        painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &text, cinzel(size), Color32::from_rgb(246, 241, 226));
+                    }
+                    painter.text(pos, egui::Align2::CENTER_CENTER, &text, cinzel(size), Color32::from_rgb(38, 32, 26));
+                    placed.push(label_rect);
                 }
             }
         }
@@ -2382,36 +2618,43 @@ impl App {
                     painter.circle_filled(pos, 1.5, Color32::from_rgb(45, 40, 34));
                 }
                 if self.selected_burg == Some(burg.id) {
-                    painter.circle_stroke(pos, 10.0, Stroke::new(2.0, ACCENT));
+                    painter.circle_stroke(pos, 10.0, Stroke::new(2.0, TEXT));
                 }
                 if self.layers.labels && (burg.capital || zoom > 0.85) {
-                    // Garamond mixed-case (Cinzel rendered Aa as AA);
-                    // try right, left, above, below before dropping.
-                    let size = if burg.capital { 19.0 } else { 15.0 };
-                    let w = burg.name.len() as f32 * size * 0.42;
-                    let cands = [
-                        (Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, egui::Rect::from_min_size(pos + Vec2::new(8.0, -size/2.0), Vec2::new(w, size))),
-                        (Vec2::new(-8.0, 0.0), egui::Align2::RIGHT_CENTER, egui::Rect::from_min_size(pos + Vec2::new(-8.0 - w, -size/2.0), Vec2::new(w, size))),
-                        (Vec2::new(0.0, -11.0), egui::Align2::CENTER_BOTTOM, egui::Rect::from_min_size(pos + Vec2::new(-w/2.0, -11.0 - size), Vec2::new(w, size))),
-                        (Vec2::new(0.0, 11.0), egui::Align2::CENTER_TOP, egui::Rect::from_min_size(pos + Vec2::new(-w/2.0, 11.0), Vec2::new(w, size))),
-                    ];
-                    let chosen = cands.iter().find(|(_, _, r)| {
-                        rect.contains_rect(*r) && !placed.iter().any(|p| p.intersects(*r))
-                    }).or_else(|| if burg.capital {
-                        cands.iter().min_by(|a, b| {
-                            let over = |r: &egui::Rect| (rect.min.x - r.min.x).max(0.0)
-                                + (r.max.x - rect.max.x).max(0.0)
-                                + (rect.min.y - r.min.y).max(0.0)
-                                + (r.max.y - rect.max.y).max(0.0);
-                            over(&a.2).partial_cmp(&over(&b.2)).unwrap()
-                        })
-                    } else { None });
-                    if let Some((off, align, label_rect)) = chosen {
-                        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                            painter.text(pos + *off + Vec2::new(dx, dy), *align, &burg.name, garamond(size), Color32::from_rgb(246, 241, 226));
+                    // Garamond mixed-case; 16 scored anchors (8 directions
+                    // x 2 distances), measured text, overlap-area cost.
+                    // Non-capitals drop on any collision; capitals take
+                    // the least-bad anchor instead of stacking.
+                    let size = if burg.capital { 18.0 } else { 15.0 };
+                    let tsize = painter.layout_no_wrap(burg.name.clone(), garamond(size), Color32::WHITE).size();
+                    let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
+                    for gap in [8.0f32, 22.0] {
+                        let dirs = [
+                            Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0),
+                            Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0),
+                            Vec2::new(0.7, -0.7), Vec2::new(-0.7, -0.7),
+                            Vec2::new(0.7, 0.7), Vec2::new(-0.7, 0.7),
+                        ];
+                        for dir in dirs {
+                            let center = pos + Vec2::new(
+                                dir.x * (tsize.x / 2.0 + gap),
+                                dir.y * (tsize.y / 2.0 + gap * 0.7),
+                            );
+                            let r = egui::Rect::from_center_size(center, tsize + Vec2::new(6.0, 3.0));
+                            let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
+                            let score = overlap * 4.0 + overflow(r) * 40.0 + gap;
+                            if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
+                                best = Some((score, center, r, overlap));
+                            }
                         }
-                        painter.text(pos + *off, *align, &burg.name, garamond(size), Color32::from_rgb(43, 38, 30));
-                        placed.push(*label_rect);
+                    }
+                    let (_, center, label_rect, overlap) = best.unwrap();
+                    if burg.capital || overlap == 0.0 {
+                        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                            painter.text(center + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &burg.name, garamond(size), Color32::from_rgb(246, 241, 226));
+                        }
+                        painter.text(center, egui::Align2::CENTER_CENTER, &burg.name, garamond(size), Color32::from_rgb(43, 38, 30));
+                        placed.push(label_rect);
                     }
                 }
             }

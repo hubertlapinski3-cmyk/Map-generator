@@ -1613,6 +1613,33 @@ impl MapData {
         }
     }
 
+    /// Names that already collide within their kind in a loaded file
+    /// (case/space-insensitive). Flagged on load, never silently fixed:
+    /// Azgaar files may legitimately carry them, but search/rename get
+    /// ambiguous, so the editor surfaces them.
+    pub fn duplicate_names(&self) -> Vec<String> {
+        fn dups<'a>(kind: &str, names: impl Iterator<Item = &'a str>, out: &mut Vec<String>) {
+            let mut seen: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            for n in names {
+                let key = n.trim().to_lowercase();
+                if key.is_empty() { continue; }
+                let e = seen.entry(key).or_insert_with(|| (n.trim().to_string(), 0));
+                e.1 += 1;
+            }
+            for (_, (name, count)) in seen {
+                if count > 1 { out.push(format!("{kind} '{name}' x{count}")); }
+            }
+        }
+        let mut out = Vec::new();
+        dups("kingdom", self.active_states().map(|s| s.name.as_str()), &mut out);
+        dups("town", self.active_burgs().map(|b| b.name.as_str()), &mut out);
+        dups("province", self.active_provinces().map(|p| p.name.as_str()), &mut out);
+        dups("culture", self.active_cultures().map(|c| c.name.as_str()), &mut out);
+        // Rivers/routes excluded: Azgaar legitimately repeats segment
+        // names (ARE itself has Arpi x2), so flagging them is noise.
+        out
+    }
+
     pub fn summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("Map: {} (Azgaar format {}, seed {})\n", self.name, self.version, self.seed));
@@ -1669,6 +1696,10 @@ impl MapData {
             .map(|b| b.name.as_str()).collect();
         out.push_str(&format!("Notes: kingdoms [{}], towns [{}]\n",
             kingdom_notes.join(", "), town_notes.join(", ")));
+        let dups = self.duplicate_names();
+        if !dups.is_empty() {
+            out.push_str(&format!("Duplicate names: {}\n", dups.join(", ")));
+        }
         out
     }
 }
@@ -1775,14 +1806,61 @@ impl HeightmapImage {
     }
 }
 
+/// Canvas shape for a blank-world scaffold. Preserve keeps the
+/// doodle's own aspect (long side 1440) instead of stretching it
+/// into the ARE portrait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ScaffoldAspect {
+    #[default]
+    PreserveImage,
+    Portrait,
+    Landscape,
+    Square,
+}
+impl ScaffoldAspect {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaffoldAspect::PreserveImage => "Match image",
+            ScaffoldAspect::Portrait => "Portrait 960x1440",
+            ScaffoldAspect::Landscape => "Landscape 1440x960",
+            ScaffoldAspect::Square => "Square 1200x1200",
+        }
+    }
+    pub fn parse(v: &str) -> Option<ScaffoldAspect> {
+        match v.to_lowercase().as_str() {
+            "preserve" | "image" | "match" => Some(ScaffoldAspect::PreserveImage),
+            "portrait" => Some(ScaffoldAspect::Portrait),
+            "landscape" => Some(ScaffoldAspect::Landscape),
+            "square" => Some(ScaffoldAspect::Square),
+            _ => None,
+        }
+    }
+    pub fn dimensions(self, img: &HeightmapImage) -> (f64, f64) {
+        match self {
+            ScaffoldAspect::Portrait => (960.0, 1440.0),
+            ScaffoldAspect::Landscape => (1440.0, 960.0),
+            ScaffoldAspect::Square => (1200.0, 1200.0),
+            ScaffoldAspect::PreserveImage => {
+                let a = img.width as f64 / img.height.max(1) as f64;
+                // Long side 1440, short side clamped so extreme
+                // doodles stay editable (aspect kept within 1:3..3:1).
+                if a >= 1.0 { (1440.0, (1440.0 / a).clamp(480.0, 1440.0)) }
+                else { ((1440.0 * a).clamp(480.0, 1440.0), 1440.0) }
+            }
+        }
+    }
+}
+
 /// Blank-world scaffold: build a minimal Azgaar-compatible `.map`
 /// from an imported heightmap — terrain only, no kingdoms/towns/
 /// rivers yet (generator stays later; this is the editor's canvas).
 /// Settings/biome/style records are templated from the bundled ARE
-/// sample; every entity/data record is rebuilt blank. Canvas is the
-/// ARE 960x1440 portrait (heightmap stretched to fit).
+/// sample; every entity/data record is rebuilt blank.
 impl MapData {
     pub fn from_heightmap(img: &HeightmapImage, name: &str) -> Result<MapData> {
+        Self::from_heightmap_aspect(img, name, ScaffoldAspect::PreserveImage)
+    }
+    pub fn from_heightmap_aspect(img: &HeightmapImage, name: &str, aspect: ScaffoldAspect) -> Result<MapData> {
         if !(0.01..=0.95).contains(&img.land_fraction()) {
             return Err(MapError::Format(format!(
                 "heightmap land fraction {:.1}% — need 1-95% land for a scaffold",
@@ -1792,7 +1870,8 @@ impl MapData {
         let mut lines: Vec<String> = template.lines().map(|l| l.to_string()).collect();
         let grid_line = lines.iter().position(|l| l.starts_with("{\"spacing\""))
             .ok_or_else(|| MapError::Format("template grid record missing".into()))?;
-        let (width, height, spacing) = (960.0f64, 1440.0f64, 11.76f64);
+        let (width, height) = aspect.dimensions(img);
+        let spacing = 11.76f64;
         let cells_x = (width / spacing).round() as usize;
         let cells_y = (height / spacing).round() as usize;
         // Deterministic jitter (xorshift seeded by image content).
@@ -1921,11 +2000,11 @@ impl MapData {
         let zeros = |len: usize| vec!["0".to_string(); len].join(",");
         let seed = format!("{}", rng_seed(img));
         let world_name = if name.trim().is_empty() { "New World" } else { name.trim() };
-        lines[0] = format!("1.162.0|File can be loaded in azgaar.github.io/Fantasy-Map-Generator|2026-12-23|{seed}|960|1440|{seed}");
+        lines[0] = format!("1.162.0|File can be loaded in azgaar.github.io/Fantasy-Map-Generator|2026-12-23|{seed}|{}|{}|{seed}", width as i64, height as i64);
         let mut settings: Value = serde_json::from_str(&lines[1])?;
         settings["seed"] = Value::String(seed.clone());
-        settings["graph"]["width"] = Value::from(960);
-        settings["graph"]["height"] = Value::from(1440);
+        settings["graph"]["width"] = Value::from(width as i64);
+        settings["graph"]["height"] = Value::from(height as i64);
         settings["graph"]["points"] = Value::from(n);
         settings["lore"]["name"] = Value::String(world_name.to_string());
         settings["lore"]["description"] = Value::String(
@@ -2585,6 +2664,28 @@ mod tests {
         assert_eq!(re.active_states().count(), 1);
         assert_eq!(re.cells.len(), world.cells.len());
         assert_eq!(re.land_cells(), world.land_cells());
+        // Aspect options: landscape doodle keeps its shape by default,
+        // explicit shapes are honoured exactly.
+        let mut img2 = image::GrayImage::new(160, 80);
+        for y in 0..80 { for x in 0..160 {
+            let v = if (30..130).contains(&x) && (15..65).contains(&y) { 170 } else { 10 };
+            img2.put_pixel(x, y, image::Luma([v]));
+        } }
+        let mut bytes2 = Vec::new();
+        img2.write_to(&mut std::io::Cursor::new(&mut bytes2), image::ImageFormat::Png).unwrap();
+        let hm2 = HeightmapImage::from_png_bytes(&bytes2, "wide.png".into()).unwrap();
+        let wide = MapData::from_heightmap(&hm2, "Wide").unwrap();
+        assert_eq!((wide.width, wide.height), (1440.0, 720.0));
+        let square = MapData::from_heightmap_aspect(&hm2, "Sq", ScaffoldAspect::Square).unwrap();
+        assert_eq!((square.width, square.height), (1200.0, 1200.0));
+        // Loaded duplicates are flagged, not hidden.
+        let mut dup_map = MapData::load(&path).unwrap();
+        assert!(dup_map.duplicate_names().is_empty());
+        let first = dup_map.active_states().next().unwrap().name.clone();
+        let second = dup_map.active_states().nth(1).unwrap().id;
+        dup_map.states.iter_mut().find(|s| s.id == second).unwrap().name = first;
+        assert_eq!(dup_map.duplicate_names().len(), 1);
+        assert!(dup_map.summary().contains("Duplicate names:"));
     }
 
     #[test]

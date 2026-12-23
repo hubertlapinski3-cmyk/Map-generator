@@ -27,7 +27,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --heightmap <in.png> <out.png>  quantize doodle to 15-colour Azgaar heightmap");
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
     eprintln!("  fantasy-generator --make-pass5-test <in.map> <out.map>  province+notes+biome+delete-province (Azgaar reload test)");
-    eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name]  blank world scaffold from heightmap");
+    eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
 /// FG_WINDOW=900x650 overrides the startup size (screenshot testing).
@@ -194,9 +194,16 @@ fn main() -> ExitCode {
             };
             if same_path(inp, out) { eprintln!("error: in == out would destroy the source doodle"); return ExitCode::FAILURE; }
             let name = args.get(3).map(|s| s.as_str()).unwrap_or("New World");
+            let aspect = match args.get(4) {
+                None => map::ScaffoldAspect::PreserveImage,
+                Some(v) => match map::ScaffoldAspect::parse(v) {
+                    Some(a) => a,
+                    None => { eprintln!("error: aspect must be preserve|portrait|landscape|square (got {v})"); return ExitCode::FAILURE; }
+                },
+            };
             let run = || -> Result<String, String> {
                 let hm = map::HeightmapImage::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
-                let world = map::MapData::from_heightmap(&hm, name).map_err(|e| e.to_string())?;
+                let world = map::MapData::from_heightmap_aspect(&hm, name, aspect).map_err(|e| e.to_string())?;
                 world.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
                 Ok(format!("{}; scaffolded '{}': {} pack cells, {} land, saved {out}",
                     hm.summary(), world.name, world.cells.len(), world.land_cells()))
