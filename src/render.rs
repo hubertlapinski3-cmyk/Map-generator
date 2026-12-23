@@ -231,13 +231,13 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc_blend(&mut img, x, y, map.spacing*1.9*scale, WATER[1], 0.55);
+                disc_blend(&mut img, x, y, map.spacing*1.45*scale, WATER[1], 0.28);
             }
         }
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc_blend(&mut img, x, y, map.spacing*1.25*scale, WATER[2], 0.65);
+                disc_blend(&mut img, x, y, map.spacing*1.1*scale, WATER[2], 0.35);
             }
         }
     }
@@ -248,7 +248,8 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             if cell.polygon.len() < 3 || cell.is_land() { continue; }
             let lake = map.feature_types.get(cell.feature as usize)
                 .map(|t| t == "lake").unwrap_or(false);
-            let color = sea_color(cell.height, lake);
+            let coastal = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
+            let color = if lake || coastal { sea_color(cell.height, lake) } else { WATER[0] };
             let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
             fill_polygon(&mut img, &poly, color);
         }

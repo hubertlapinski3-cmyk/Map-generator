@@ -787,3 +787,21 @@ for Wonderdraft details its own site does not document.
 - `README.md` (roadmap, scope, Islamabad palette), `src/render.rs`
   (exact palette stops), `src/app.rs` (provisional shell this design
   replaces).
+
+## RapidGems-dark shell (Hubert direction, 2026-12-23)
+
+Reference: [RapidGems on Dribbble](https://dribbble.com/RapidGems) —
+Quyara AI Fitness Dashboard, Finova BFSI Light & Dark, Modern
+Productivity Dashboard, Smart Task Manager Dark UI, PulseMate.
+(Profile reviewed; individual shot pages returned empty bodies to the
+fetcher, so the language below is from the profile + Hubert's brief.)
+
+Extracted language, applied dark: near-black ground (#0B0C0E),
+charcoal floating cards (#17191E / #20232A) with 10px gaps and large
+22px corner radius, pill navigation/chips (18px radius), soft
+gold→sage accent gradient (#D9B45C → #9DB380) as strip + selected
+pill fill, stat chips (kingdoms/towns/rivers/routes) at the inspector
+top, rounded kingdom list rows with selected pill, rounded search,
+generous padding/spacing, calm minimal chrome. The map canvas stays
+the atlas, now itself a rounded floating card. Functionality and
+keyboard model unchanged.
