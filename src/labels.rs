@@ -67,8 +67,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     let title_px = (44.0*scale.max(0.6)) as f32;
     draw_text(img, &f, &map.name.to_uppercase(), iw as f64/2.0, top*0.48, title_px, title_px*0.22, INK, false);
     // Compass
-    let (cx, cy) = (iw as f64 - margin*1.15, top*0.55);
-    draw_text(img, &f, "N", cx, cy-30.0*scale.max(0.6), (20.0*scale.max(0.6)) as f32, 0.0, INK, false);
+    let (cx, cy) = (iw as f64 - margin*1.35, top + 46.0*scale.max(0.6));
+    draw_text(img, &f, "N", cx, cy-34.0*scale.max(0.6), (20.0*scale.max(0.6)) as f32, 0.0, INK, false);
     crate::render::line_w(img,(cx,cy+22.0*scale.max(0.6)),(cx,cy-18.0*scale.max(0.6)),INK,1.4);
     crate::render::line_w(img,(cx-7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
     crate::render::line_w(img,(cx+7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
@@ -77,7 +77,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     let km_raw = target_units * map.distance_scale;
     let km = [10.0,25.0,50.0,100.0,200.0,250.0,500.0].into_iter().min_by(|a,b| (a-km_raw).abs().partial_cmp(&(b-km_raw).abs()).unwrap()).unwrap();
     let bar_units = km / map.distance_scale.max(0.001);
-    let (bx, by) = (margin*1.2, ih as f64 - margin*0.75);
+    let (bx, by) = (margin*1.2, ih as f64 - margin*0.95);
     let bw = bar_units * scale;
     for i in 0..4 {
         let col = if i%2==0 { INK } else { HALO };
@@ -85,6 +85,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             if x < img.width() && y < img.height() { img.put_pixel(x,y,Rgb(col)); }
         }}
     }
+    crate::render::line_w(img,(bx,by),(bx+bw,by),INK,0.8);
+    crate::render::line_w(img,(bx,by+6.0),(bx+bw,by+6.0),INK,0.8);
+    crate::render::line_w(img,(bx,by),(bx,by+6.0),INK,0.8);
+    crate::render::line_w(img,(bx+bw,by),(bx+bw,by+6.0),INK,0.8);
     draw_text(img,&f,&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
     draw_text(img,&f,&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
@@ -107,7 +111,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     for b in burgs {
         if !b.capital && scale < 0.85 { continue; }
         let (sx,sy) = pt(b.x,b.y);
-        let px = if b.capital { (19.0*scale.max(0.55)) as f32 } else { (14.0*scale.max(0.55)) as f32 };
+        let px = if b.capital { (23.0*scale.max(0.55)) as f32 } else { (16.0*scale.max(0.55)) as f32 };
         let w = text_width(&f,&b.name,px,0.5) as f64;
         let (lx,ly) = (sx + w/2.0 + 9.0, sy);
         if collides(&placed,lx,ly,w,px as f64) && !b.capital { continue; }

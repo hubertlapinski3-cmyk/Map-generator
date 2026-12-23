@@ -1152,7 +1152,19 @@ impl App {
             }
         }
 
-        // Sea depth + land cells
+        // Shallow halo around coasts, then land cells.
+        if self.layers.terrain {
+            for cell in &map.cells {
+                if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
+                    painter.circle_filled(to_screen(cell.x, cell.y), map.spacing as f32 * 1.55 * zoom, c32(WATER[1]));
+                }
+            }
+            for cell in &map.cells {
+                if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
+                    painter.circle_filled(to_screen(cell.x, cell.y), map.spacing as f32 * 1.05 * zoom, c32(WATER[2]));
+                }
+            }
+        }
         let culture_color = |id: u32| map.cultures.iter().find(|c| c.id == id).map(|c| c.color);
         for cell in &map.cells {
             let pos = to_screen(cell.x, cell.y);
@@ -1164,12 +1176,6 @@ impl App {
             }
             let pts: Vec<Pos2> = cell.polygon.iter().map(|&(x, y)| to_screen(x, y)).collect();
             if !cell.is_land() {
-                if self.layers.terrain {
-                    let near_land = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-                    let near_coast = cell.neighbors.iter().any(|&n| map.cells[n].neighbors.iter().any(|&m| map.cells[m].is_land()));
-                    let col = if near_land { WATER[2] } else if near_coast { WATER[1] } else { WATER[0] };
-                    painter.add(egui::Shape::convex_polygon(pts, c32(col), Stroke::NONE));
-                }
                 continue;
             }
             let mut color = if self.layers.terrain { terrain_color(cell.height) } else { WATER[2] };

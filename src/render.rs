@@ -159,19 +159,26 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         }
     }
     let state_color = |id: u32| map.states.iter().find(|s| s.id == id).map(|s| s.color).unwrap_or([160,160,160]);
+    // Shallow-water halo: soft discs around coastal land, under land fill.
+    if layers.terrain {
+        for cell in &map.cells {
+            if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
+                let (x,y) = pt(cell.x, cell.y);
+                disc(&mut img, x, y, map.spacing*1.55*scale, WATER[1]);
+            }
+        }
+        for cell in &map.cells {
+            if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
+                let (x,y) = pt(cell.x, cell.y);
+                disc(&mut img, x, y, map.spacing*1.05*scale, WATER[2]);
+            }
+        }
+    }
     // Water depth bands + land
     for cell in &map.cells {
         if cell.polygon.len() < 3 { continue; }
         let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
-        if !cell.is_land() {
-            if layers.terrain {
-                let near_land = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-                let near_coast = cell.neighbors.iter().any(|&n| map.cells[n].neighbors.iter().any(|&m| map.cells[m].is_land()));
-                let col = if near_land { WATER[2] } else if near_coast { WATER[1] } else { WATER[0] };
-                fill_polygon(&mut img, &poly, col);
-            }
-            continue;
-        }
+        if !cell.is_land() { continue; }
         let mut color = if layers.terrain { terrain_color(cell.height) } else { WATER[2] };
         if layers.biomes {
             if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) { color = blend(color, b.color, 0.72); }

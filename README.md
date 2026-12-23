@@ -13,7 +13,7 @@ Azgaar `.map` files so existing worlds keep working.
 
 ## Status
 
-Editor MVP. Dark modern chrome, atlas/Islamabad canvas, map is the hero.
+Editor-first app. Dark modern chrome (tool rail, inspector, presets, search, status bar), atlas/Islamabad canvas, map is the hero.
 Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 
 Working now:
@@ -27,8 +27,20 @@ Working now:
 - Terrain in the Islamabad palette with exact hex values
   (water `#B9E1FF #DCF0FF #F5FAFA`, land `#AAC378 #E6CD9B #C89B69
   #C3733C #AA4B00 #A0321E`)
-- Provisional egui shell: pan/zoom canvas, layer toggles, kingdom
-  paint brush, rename, save copy back to `.map`
+- egui shell per docs/DESIGN.md §5: left tool rail (Select/Kingdom/
+  Culture/Height/Towns/Fill/Pick/Measure), right inspector, layer
+  presets (Political/Physical/Height/Culture/Land), search, status bar,
+  keyboard shortcuts + help, Tab hides chrome, fit-on-open
+- Editing: kingdom paint/fill/create/delete, culture paint, height
+  brush (coastline locked), towns add/move/delete, population edit,
+  capital reassignment, exact-hex kingdom/culture colours, global undo
+- Files: native open/save dialogs, drag-drop `.map`, recent files,
+  60s recovery autosave, dirty-close guard, save-in-place (Ctrl+S)
+- Atlas PNG export with Cinzel labels (OFL), halo + declutter, title,
+  scale bar in map units, compass; shared-edge borders/coastlines
+- Azgaar compat: unknown/newer-version warning; save strips stale
+  label pins, extends diplomacy, tombstones removed kingdoms,
+  recomputes aggregates/poles (Azgaar redraws from data on load)
 
 ## Usage
 
