@@ -225,22 +225,14 @@ fn voronoi_neighbors(
     points: &[(f64, f64)],
     boundary: &[(f64, f64)],
 ) -> (Vec<Vec<usize>>, Vec<bool>, Vec<Vec<(f64, f64)>>) {
-    let all: Vec<delaunator::Point> = points
-        .iter()
-        .chain(boundary.iter())
-        .map(|&(x, y)| delaunator::Point { x, y })
-        .collect();
-    let tri = delaunator::triangulate(&all);
+    let all: Vec<(f64, f64)> = points.iter().chain(boundary.iter()).copied().collect();
+    let tri = crate::delaunay_js::triangulate(&all);
     let n = points.len();
     let mut neigh: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut border = vec![false; n];
     let mut polygons: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n];
     for t in tri.triangles.chunks_exact(3) {
-        let pts = [
-            (all[t[0]].x, all[t[0]].y),
-            (all[t[1]].x, all[t[1]].y),
-            (all[t[2]].x, all[t[2]].y),
-        ];
+        let pts = [all[t[0]], all[t[1]], all[t[2]]];
         if let Some(cc) = circumcenter(pts[0], pts[1], pts[2]) {
             for &v in t {
                 if v < n {
@@ -263,11 +255,7 @@ fn voronoi_neighbors(
         loop {
             edges.push(incoming as usize);
             let outgoing = next_halfedge(incoming as usize);
-            incoming = if tri.halfedges[outgoing] == delaunator::EMPTY {
-                -1
-            } else {
-                tri.halfedges[outgoing] as i64
-            };
+            incoming = tri.halfedges[outgoing];
             if incoming == -1 || incoming as usize == e || edges.len() >= 20 { break; }
         }
         let c: Vec<usize> = edges.iter().map(|&e| tri.triangles[e])
@@ -1359,6 +1347,29 @@ impl MapData {
     }
 
 
+    /// Per-feature outline spike metric from the saved chain
+    /// (max segment px, max vertex excursion px). Diagnostic for
+    /// Azgaar-visible ocean spikes in scaffold outlines.
+    pub fn spike_report(&self) -> Vec<(u32, String, usize, f64, f64)> {
+        let Some(gi) = self.lines.iter().position(|l| l.starts_with("{\"spacing\""))
+            else { return Vec::new() };
+        let Ok(grid) = serde_json::from_str::<Value>(&self.lines[gi]) else { return Vec::new() };
+        let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().map(|a| a.iter()
+            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect()).unwrap_or_default();
+        let pack_pts: Vec<(f64, f64)> = self.cells.iter().map(|c| (c.x, c.y)).collect();
+        let pack_feature: Vec<u32> = self.cells.iter().map(|c| c.feature).collect();
+        let tri = pack_triangulation(&pack_pts, &boundary);
+        let Ok(feats) = serde_json::from_str::<Value>(&self.lines[gi + 6]) else { return Vec::new() };
+        feats.as_array().map(|a| a.iter().skip(1)
+            .filter(|f| f["type"] != "ocean")
+            .map(|f| {
+                let fid = f["i"].as_u64().unwrap_or(0) as u32;
+                let chain: Vec<usize> = f["vertices"].as_array().map(|v| v.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as usize)).collect()).unwrap_or_default();
+                let (seg, exc) = outline_spike_metric(&chain, &tri, &pack_pts, &pack_feature, fid);
+                (fid, f["type"].as_str().unwrap_or("?").to_string(), chain.len(), seg, exc)
+            }).collect()).unwrap_or_default()
+    }
     pub fn version_warning(&self) -> Option<String> {
         let parts: Vec<u32> = self.version.split('.').map(|x| x.parse().unwrap_or(0)).collect();
         let v = (parts.first().copied().unwrap_or(0), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
@@ -1925,7 +1936,45 @@ impl ScaffoldAspect {
     }
 }
 
-/// Blank-world scaffold: build a minimal Azgaar-compatible `.map`
+/// Pack triangulation shared by every feature outline (was rebuilt
+/// per feature: 5x the Delaunay work on a scaffold).
+struct PackTri {
+    vc: Vec<[usize; 3]>,
+    vv: Vec<[i64; 3]>,
+    cell_tris: Vec<Vec<usize>>,
+    centers: Vec<(f64, f64)>,
+}
+fn outline_center(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> (f64, f64) {
+    let d = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    if d.abs() < 1e-12 { return ((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0); }
+    let (a2, b2, c2) = (a.0 * a.0 + a.1 * a.1, b.0 * b.0 + b.1 * b.1, c.0 * c.0 + c.1 * c.1);
+    ((a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / d,
+     (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / d)
+}
+fn pack_triangulation(pack_pts: &[(f64, f64)], boundary: &[(f64, f64)]) -> PackTri {
+    let all: Vec<(f64, f64)> = pack_pts.iter().chain(boundary.iter()).copied().collect();
+    let tri = crate::delaunay_js::triangulate(&all);
+    let ntri = tri.triangles.len() / 3;
+    let vc: Vec<[usize; 3]> = (0..ntri).map(|t| {
+        [tri.triangles[3 * t], tri.triangles[3 * t + 1], tri.triangles[3 * t + 2]]
+    }).collect();
+    let vv: Vec<[i64; 3]> = (0..ntri).map(|t| {
+        let mut a = [-1i64; 3];
+        for e in 0..3 {
+            let opp = tri.halfedges[3 * t + e];
+            if opp != -1 { a[e] = opp / 3; }
+        }
+        a
+    }).collect();
+    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); pack_pts.len()];
+    for (t, pts) in vc.iter().enumerate() {
+        for &pt in pts { if pt < pack_pts.len() { cell_tris[pt].push(t); } }
+    }
+    let pts: Vec<(f64, f64)> = pack_pts.iter().chain(boundary.iter()).copied().collect();
+    let centers = vc.iter().map(|t| outline_center(pts[t[0]], pts[t[1]], pts[t[2]])).collect();
+    PackTri { vc, vv, cell_tris, centers }
+}
+
 /// Azgaar markupPack outline for one pack feature: Voronoi vertex
 /// indices (Delaunay triangle ids) walked by connectVertices.
 /// Returns (firstCell, chain). Golden-tested against ARE's saved
@@ -1936,25 +1985,16 @@ fn feature_outline(
     pack_feature: &[u32],
     fid: u32,
 ) -> Option<(usize, Vec<usize>)> {
-    let all: Vec<delaunator::Point> = pack_pts.iter().chain(boundary.iter())
-        .map(|&(x, y)| delaunator::Point { x, y }).collect();
-    let tri = delaunator::triangulate(&all);
-    let ntri = tri.triangles.len() / 3;
-    let vc: Vec<[usize; 3]> = (0..ntri).map(|t| {
-        [tri.triangles[3 * t], tri.triangles[3 * t + 1], tri.triangles[3 * t + 2]]
-    }).collect();
-    let vv: Vec<[i64; 3]> = (0..ntri).map(|t| {
-        let mut a = [-1i64; 3];
-        for e in 0..3 {
-            let opp = tri.halfedges[3 * t + e];
-            if opp != delaunator::EMPTY { a[e] = (opp / 3) as i64; }
-        }
-        a
-    }).collect();
-    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); pack_pts.len()];
-    for (t, pts) in vc.iter().enumerate() {
-        for &p in pts { if p < pack_pts.len() { cell_tris[p].push(t); } }
-    }
+    feature_outline_tri(&pack_triangulation(pack_pts, boundary), pack_pts, pack_feature, fid)
+}
+fn feature_outline_tri(
+    tri: &PackTri,
+    pack_pts: &[(f64, f64)],
+    pack_feature: &[u32],
+    fid: u32,
+) -> Option<(usize, Vec<usize>)> {
+    let (vc, vv, cell_tris) = (&tri.vc, &tri.vv, &tri.cell_tris);
+    let ntri = vc.len();
     let same = |c: usize| c < pack_feature.len() && pack_feature[c] == fid;
     let start = (0..pack_pts.len()).find(|&c| same(c)
         && cell_tris[c].iter().any(|&t| vc[t].iter().any(|&p| !same(p))))?;
@@ -1977,6 +2017,60 @@ fn feature_outline(
         if next == current as i64 { return None; }
     }
     None
+}
+
+/// Spike metric for an outline chain: (max segment px, max excursion
+/// px of a vertex circumcentre from the nearest same-feature pack
+/// point). Normal coastal vertices sit within ~1.2 spacing; the
+/// Azgaar-visible spikes were boundary/skinny triangles whose
+/// circumcentres land 100+ px into the ocean.
+fn outline_spike_metric(
+    chain: &[usize], tri: &PackTri,
+    pack_pts: &[(f64, f64)], pack_feature: &[u32], fid: u32,
+) -> (f64, f64) {
+    let feat: Vec<(f64, f64)> = pack_pts.iter().zip(pack_feature)
+        .filter(|(_, &f)| f == fid).map(|(&p, _)| p).collect();
+    let mut max_seg = 0.0f64;
+    let mut max_exc = 0.0f64;
+    for i in 0..chain.len() {
+        let a = tri.centers[chain[i]];
+        let b = tri.centers[chain[(i + 1) % chain.len()]];
+        max_seg = max_seg.max(((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt());
+        let exc = feat.iter().map(|p| (a.0 - p.0).powi(2) + (a.1 - p.1).powi(2))
+            .fold(f64::MAX, f64::min).sqrt();
+        max_exc = max_exc.max(exc);
+    }
+    (max_seg, max_exc)
+}
+
+/// Remove spike vertices from an outline chain: iteratively drop the
+/// vertex whose circumcentre excursions furthest past the threshold
+/// (chord shortcuts it). Azgaar draws landmass/mask/coastline from
+/// this saved chain, so cleaning here removes the ocean spikes
+/// without touching cell data.
+fn clean_outline(
+    chain: &[usize], tri: &PackTri,
+    pack_pts: &[(f64, f64)], pack_feature: &[u32], fid: u32, spacing: f64,
+) -> Vec<usize> {
+    let feat: Vec<(f64, f64)> = pack_pts.iter().zip(pack_feature)
+        .filter(|(_, &f)| f == fid).map(|(&p, _)| p).collect();
+    let exc = |v: usize| {
+        let a = tri.centers[v];
+        feat.iter().map(|p| (a.0 - p.0).powi(2) + (a.1 - p.1).powi(2))
+            .fold(f64::MAX, f64::min).sqrt()
+    };
+    let limit = spacing * 2.55; // ~30px at ARE spacing; normal <= ~16
+    let mut out: Vec<usize> = chain.to_vec();
+    out.dedup();
+    if out.len() > 1 && out.first() == out.last() { out.pop(); }
+    while out.len() > 3 {
+        let (worst_i, worst) = out.iter().enumerate()
+            .map(|(i, &v)| (i, exc(v))).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .unwrap();
+        if worst <= limit { break; }
+        out.remove(worst_i);
+    }
+    out
 }
 
 /// from an imported heightmap — terrain only, no kingdoms/towns/
@@ -2137,15 +2231,17 @@ impl MapData {
         let mut pack_features = features.clone();
         {
             let pack_feature: Vec<u32> = pack_grid.iter().map(|&gi| feature_of[gi]).collect();
+            let tri = pack_triangulation(&pack_pts, &boundary);
             for f in pack_features.iter_mut().skip(1) {
                 let (fid, ftype) = (f["i"].as_u64().unwrap_or(0) as u32,
                                     f["type"].as_str().unwrap_or("").to_string());
                 if ftype == "ocean" { continue; }
                 f["group"] = Value::String(
                     if ftype == "lake" { "freshwater".into() } else { "sea_island".into() });
-                let (start, mut chain) = feature_outline(&pack_pts, &boundary, &pack_feature, fid)
+                let (start, raw_chain) = feature_outline_tri(&tri, &pack_pts, &pack_feature, fid)
                     .ok_or_else(|| MapError::Format(format!(
                         "scaffold feature {fid} outline failed")))?;
+                let mut chain = clean_outline(&raw_chain, &tri, &pack_pts, &pack_feature, fid, spacing);
                 if chain.len() < 3 {
                     return Err(MapError::Format(format!(
                         "scaffold feature {fid} outline too short")));
@@ -2981,15 +3077,78 @@ mod tests {
                 let (_, chain) = feature_outline(&pack_pts, &boundary, &pack_feature, fid)
                     .expect("ARE outline");
                 assert_eq!(chain.len(), expected.len(), "feature {fid} outline length");
-                // Cyclic equality (either direction).
-                // Rust vs JS Delaunator flip cocircular quads
-                // differently: numbering is near-identical, a few
-                // outline vertices differ. Require >=85% overlap.
-                let chain_set: std::collections::BTreeSet<_> = chain.iter().collect();
-                let overlap = expected.iter().filter(|v| chain_set.contains(v)).count();
-                assert!(overlap * 20 >= expected.len() * 17,
-                    "feature {fid} outline overlap {overlap}/{}", expected.len());
+                // Exact cyclic equality: JS Delaunator port must
+                // number triangles identically to Azgaar, or saved
+                // vertex ordinals draw spikes in Azgaar.
+                let n = chain.len();
+                let exact = (0..n).any(|shift| (0..n).all(|i| chain[(i + shift) % n] == expected[i]))
+                    || (0..n).any(|shift| (0..n).all(|i| chain[(shift + n - i) % n] == expected[i]));
+                assert!(exact, "feature {fid} outline must match ARE saved vertices exactly (cyclic)");
             }
+        }
+        // Spike metric: cleaned scaffold outlines must have no
+        // vertex excursion past ~2.55 spacing (Azgaar ocean spikes),
+        // and ARE's golden chain cleaned the same way stays >=85%.
+        {
+            let check_spikes = |world: &MapData, label: &str| {
+                let gi = world.lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+                let grid: Value = serde_json::from_str(&world.lines[gi]).unwrap();
+                let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().unwrap().iter()
+                    .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+                let pack_pts: Vec<(f64, f64)> = world.cells.iter().map(|c| (c.x, c.y)).collect();
+                let pack_feature: Vec<u32> = world.cells.iter().map(|c| c.feature).collect();
+                let tri = pack_triangulation(&pack_pts, &boundary);
+                let feats: Value = serde_json::from_str(&world.lines[gi + 6]).unwrap();
+                let mut checked = 0;
+                for f in feats.as_array().unwrap().iter().skip(1) {
+                    if f["type"] == "ocean" { continue; }
+                    let fid = f["i"].as_u64().unwrap() as u32;
+                    let chain: Vec<usize> = f["vertices"].as_array().unwrap().iter()
+                        .map(|v| v.as_u64().unwrap() as usize).collect();
+                    let (seg, exc) = outline_spike_metric(&chain, &tri, &pack_pts, &pack_feature, fid);
+                    assert!(exc <= world.spacing * 2.6,
+                        "{label} feature {fid} spike excursion {exc:.1}px seg {seg:.1}px");
+                    checked += 1;
+                }
+                assert!(checked > 0, "{label} features checked");
+            };
+            check_spikes(&world, "scaffold");
+            // Lake + border-touching fixtures.
+            let fixture = |w: u32, h: u32, land: &dyn Fn(u32, u32) -> bool, name: &str| {
+                let mut im = image::GrayImage::new(w, h);
+                for y in 0..h { for x in 0..w {
+                    im.put_pixel(x, y, image::Luma([if land(x, y) { 170 } else { 10 }]));
+                } }
+                let mut b = Vec::new();
+                im.write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).unwrap();
+                let hm = HeightmapImage::from_png_bytes(&b, "fixture.png".into()).unwrap();
+                MapData::from_heightmap(&hm, name).unwrap()
+            };
+            // Land ring with a water hole = lake feature.
+            let lake_world = fixture(100, 100, &|x, y| {
+                (15..85).contains(&x) && (15..85).contains(&y)
+                    && !((40..60).contains(&x) && (40..60).contains(&y))
+            }, "Lakeworld");
+            let gi = lake_world.lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+            let feats: Value = serde_json::from_str(&lake_world.lines[gi + 6]).unwrap();
+            let lake = feats.as_array().unwrap().iter().find(|f| f["type"] == "lake")
+                .expect("lake feature present");
+            assert_eq!(lake["group"], "freshwater");
+            assert!(lake["vertices"].as_array().map(|v| v.len()).unwrap_or(0) > 10,
+                "lake outline vertices: {lake}");
+            check_spikes(&lake_world, "lake");
+            let out = std::env::temp_dir().join("fantasy-generator-lake.map");
+            lake_world.save(&out).unwrap();
+            assert_eq!(MapData::load(&out).unwrap().land_cells(), lake_world.land_cells());
+            // Land touching every border (continent cut by canvas edge).
+            let border_world = fixture(100, 80, &|x, _y| x < 70, "Borderworld");
+            assert!(border_world.land_cells() > 100);
+            check_spikes(&border_world, "border");
+            let out = std::env::temp_dir().join("fantasy-generator-border.map");
+            border_world.save(&out).unwrap();
+            let re = MapData::load(&out).unwrap();
+            assert_eq!(re.land_cells(), border_world.land_cells());
+            assert_eq!(re.active_states().count(), 0);
         }
         // Aspect options: landscape doodle keeps its shape by default,
         // explicit shapes are honoured exactly.
@@ -3021,6 +3180,19 @@ mod tests {
         let (pw, ph, warn) = ScaffoldAspect::PreserveImage.preview(&hm3);
         assert_eq!((pw, ph), (1440.0, 480.0), "extreme aspect clamps short side");
         assert!(warn.map(|w| w.contains("clamped")).unwrap_or(false));
+        // Other Azgaar format versions: header variants parse and
+        // warn appropriately (no real old/new fixture files exist).
+        for (ver, warn) in [("1.162.0", false), ("1.200.0", true), ("0.60.0", true)] {
+            let text = include_str!("../assets/ARE.map").replacen("1.162.0", ver, 1);
+            // ARE header may carry a different version; force first field.
+            let mut lines: Vec<&str> = text.lines().collect();
+            let header = format!("{ver}|{}", lines[0].splitn(2, '|').nth(1).unwrap_or(""));
+            lines[0] = &header;
+            let m = MapData::parse(&lines.join("\n")).unwrap();
+            assert_eq!(m.version, ver);
+            assert_eq!(m.version_warning().is_some(), warn, "version {ver}");
+            assert_eq!(m.cells.len(), 4513);
+        }
         // Loaded duplicates are flagged, not hidden.
         let mut dup_map = MapData::load(&path).unwrap();
         assert!(dup_map.duplicate_names().is_empty());

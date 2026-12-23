@@ -4,6 +4,7 @@
 //! shell (tool rail / inspector / presets), headless check/render/bench CLI.
 
 mod app;
+mod delaunay_js;
 mod labels;
 mod map;
 mod render;
@@ -23,6 +24,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --check <file.map>         parse and print a summary");
     eprintln!("  fantasy-generator --render <file.map> <out.png>  render a PNG headlessly");
     eprintln!("  fantasy-generator --bench <file.map>         time atlas render");
+    eprintln!("  fantasy-generator --spikes <file.map>        outline spike metric per feature");
+    eprintln!("  fantasy-generator --make-biome-test <in.map> <out.map>  paint Hot desert disc (Azgaar biome verify)");
     eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
     eprintln!("  fantasy-generator --heightmap <in.png> <out.png>  quantize doodle to 15-colour Azgaar heightmap");
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
@@ -99,6 +102,39 @@ fn main() -> ExitCode {
                 }
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
+        }
+        Some("--spikes") => {
+            let Some(path) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            match map::MapData::load(&PathBuf::from(path)) {
+                Ok(m) => {
+                    for (fid, ftype, n, seg, exc) in m.spike_report() {
+                        println!("feature {fid} {ftype}: {n} vertices, max segment {seg:.1}px, max excursion {exc:.1}px");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--make-biome-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let capital = m.capitals().into_iter().next().cloned()
+                    .ok_or("no capital to anchor the test")?;
+                let desert = m.biomes.iter().find(|b| b.name.to_lowercase().contains("hot desert"))
+                    .cloned().ok_or("no Hot desert biome in map")?;
+                let before = m.cells.iter().filter(|c| c.is_land() && c.biome == desert.id).count();
+                let painted = m.paint_biome(capital.x, capital.y, 90.0, desert.id);
+                if painted == 0 { return Err("biome paint ineffective".into()); }
+                let after = m.cells.iter().filter(|c| c.is_land() && c.biome == desert.id).count();
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("biome '{}' (id {}) painted {painted} cells in r=90 disc on capital {} ({:.0},{:.0}); land cells with biome: {before} -> {after}; saved {out}",
+                    desert.name, desert.id, capital.name, capital.x, capital.y))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }
         Some("--make-test-edit") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
