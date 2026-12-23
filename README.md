@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.21, pass 21 — icon, shortcuts/accessibility, performance):
+Working now (v0.22, pass 22 — modal focus trap, background export, caches):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -233,11 +233,15 @@ MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
 
 ## Roadmap
 
-Editor passes 1–21 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
-for the honest Azgaar-tool audit); pass 21 is the app icon wired
-into every package, a shortcut/accessibility audit (Tab trap and
-modifier-blind tool keys fixed, AccessKit on), and atlas/3D
-performance work with a `--bench` profile. Next: generator phase (rivers from drainage →
+Editor passes 1–22 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
+for the honest Azgaar-tool audit); pass 22 puts every dialog on
+egui::Modal (backdrop + Tab focus trap + initial focus, Esc still
+one-layer-per-press, backdrop clicks never dismiss), moves atlas/
+SVG/GeoJSON/JSON/3D exports to a background worker with phase
+progress, cooperative cancel and temp-file+rename (snapshot
+semantics: edits during export are not included), caches label
+glyph rasters, and splits the 3D sampled grid from orbit
+projection (orbit frame ~11 ms vs ~27 ms full scene on ARE). Next: generator phase (rivers from drainage →
 cultures/settlements/states by 1300s rules → routes), then signed
 Mac/Windows installers once CI runs.
 

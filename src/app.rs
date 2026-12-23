@@ -5,7 +5,7 @@
 use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, PALETTES};
-use crate::view3d::{build_scene, render_scene_png, ColourMode, Mode3d, Scene, View3d};
+use crate::view3d::{build_scene_with_grid, render_scene_png, sample_grid, ColourMode, Grid3d, Mode3d, Scene, View3d};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -174,6 +174,81 @@ pub struct App {
     /// Cached 3D scene keyed by view/layers/map checksum, so idle
     /// frames don't rebuild the mesh + sampler (pass 18).
     scene3d_cache: Option<(u64, std::rc::Rc<Scene>)>,
+    /// Orbit-invariant sampled grid (pass 22): yaw/pitch/zoom/
+    /// pan/light/exaggeration changes reuse it.
+    grid3d_cache: Option<(u64, std::rc::Rc<Grid3d>)>,
+    /// Background export worker (pass 22), if running.
+    export_job: Option<ExportJob>,
+    /// Topmost modal last frame + one-shot initial-focus flag:
+    /// focus is requested once on the open edge, never per frame
+    /// (that would fight Tab inside the dialog).
+    modal_prev_key: Option<&'static str>,
+    modal_focus_pending: bool,
+}
+
+/// Background export (pass 22): render/write off the UI thread
+/// from a cloned snapshot, phase progress, cooperative cancel,
+/// temp-file + rename so a cancelled export never truncates a
+/// good file. rfd dialogs stay on the UI thread (macOS).
+struct ExportJob {
+    label: String,
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Phase progress, permille 0..=1000.
+    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    phase: std::sync::Arc<std::sync::Mutex<String>>,
+}
+impl ExportJob {
+    fn set_phase(&self, frac: f32, phase: &str) {
+        self.progress.store((frac.clamp(0.0, 1.0) * 1000.0) as u32,
+            std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut p) = self.phase.lock() { *p = phase.to_string(); }
+    }
+}
+/// Worker-side progress handle passed to export closures.
+#[derive(Clone)]
+struct ExportProgress {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    phase: std::sync::Arc<std::sync::Mutex<String>>,
+    ctx: egui::Context,
+}
+impl ExportProgress {
+    /// Report phase fraction; false = cancelled, stop now.
+    fn report(&self, frac: f32, phase: &str) -> bool {
+        self.progress.store((frac.clamp(0.0, 1.0) * 1000.0) as u32,
+            std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut p) = self.phase.lock() { *p = phase.to_string(); }
+        self.ctx.request_repaint();
+        !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+fn export_temp_path(path: &std::path::Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".into());
+    path.with_file_name(format!(".{name}.fg-tmp-{}", std::process::id()))
+}
+/// Write bytes via temp file in the same directory + rename.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = export_temp_path(path);
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+/// Save an image via temp file (keeps .png suffix for format
+/// detection) + rename.
+fn save_image_atomic(img: &image::RgbImage, path: &std::path::Path) -> Result<(), String> {
+    let tmp = path.with_extension("fg-tmp.png");
+    img.save(&tmp).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 struct NamesDraft {
@@ -315,6 +390,10 @@ impl App {
                 .and_then(|v| Mode3d::from_str(&v)).unwrap_or(Mode3d::Atlas),
                 ..Default::default() },
             scene3d_cache: None,
+            grid3d_cache: None,
+            export_job: None,
+            modal_prev_key: None,
+            modal_focus_pending: false,
         };
         match initial {
             Some(path) => app.open(path),
@@ -364,7 +443,7 @@ impl App {
         self.selected_burg = None;
         self.selected_river = None;
         self.selected_route = None;
-        self.terrain_cache = None; self.scene3d_cache = None;
+        self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
         self.relief_cache = None;
         self.label_grid_cache = None;
         self.scene3d_cache = None;
@@ -547,35 +626,115 @@ impl App {
         }
     }
 
-    fn export_png(&mut self) {
-        if let Some(map) = &self.map {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("PNG image", &["png"])
-                .set_file_name(format!("{}-atlas.png", safe_file_stem(&map.name)))
-                .save_file()
-            {
-                self.status = match crate::render::render_png(map, self.layers, 1.5, &p) {
-                    Ok(()) => format!("Exported atlas PNG {}", p.display()),
-                    Err(e) => format!("export error: {e}"),
+    /// Start a background export; refuses while one is running
+    /// (same-target races). Work receives progress/cancel.
+    fn start_export(&mut self, ctx: &egui::Context, label: String,
+                    work: impl FnOnce(&ExportProgress) -> Result<String, String> + Send + 'static) {
+        if self.export_job.is_some() {
+            self.status = "An export is already running — cancel it first".into();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = ExportProgress {
+            cancel: Default::default(),
+            progress: Default::default(),
+            phase: std::sync::Arc::new(std::sync::Mutex::new("starting".into())),
+            ctx: ctx.clone(),
+        };
+        let job = ExportJob {
+            label: label.clone(),
+            rx,
+            cancel: progress.cancel.clone(),
+            progress: progress.progress.clone(),
+            phase: progress.phase.clone(),
+        };
+        self.status = format!("Exporting {label}… (snapshot; edits now are not included)");
+        self.export_job = Some(job);
+        std::thread::spawn(move || {
+            let result = work(&progress);
+            let _ = tx.send(result);
+            progress.ctx.request_repaint();
+        });
+    }
+
+    /// Poll the export worker; called every frame.
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.export_job else { return };
+        match job.rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.status = msg;
+                self.export_job = None;
+            }
+            Ok(Err(e)) => {
+                self.status = if e == "cancelled" {
+                    "Export cancelled — no file written".into()
+                } else {
+                    format!("export error: {e}")
                 };
+                self.export_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = "export error: worker stopped".into();
+                self.export_job = None;
             }
         }
     }
 
-    fn export_text(&mut self, kind: &str) {
+    fn export_png(&mut self, ctx: &egui::Context) {
+        self.commit_pending_rename();
         let Some(map) = &self.map else { return };
-        let (ext, label, body) = match kind {
-            "svg" => ("svg", "SVG atlas", map.export_svg_layers(self.layers)),
-            "geojson" => ("geojson", "GeoJSON", map.export_geojson()),
-            _ => ("json", "JSON summary", map.export_json()),
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("PNG image", &["png"])
+            .set_file_name(format!("{}-atlas.png", safe_file_stem(&map.name)))
+            .save_file()
+        else { return };
+        // Snapshot semantics: clone now; later edits excluded.
+        let (map, layers) = (map.clone(), self.layers);
+        self.start_export(ctx, "atlas PNG".into(), move |prog| {
+            let img = crate::render::render_image_progress(
+                &map, layers, 1.5, true,
+                &|frac| prog.report(frac * 0.85, "rendering atlas"))
+                .ok_or_else(|| "cancelled".to_string())?;
+            if !prog.report(0.88, "encoding PNG") { return Err("cancelled".into()); }
+            save_image_atomic(&img, &p)?;
+            if prog.cancelled() {
+                // Rename already landed; report honestly.
+                return Ok(format!("Exported atlas PNG {} (cancel arrived too late)", p.display()));
+            }
+            prog.report(1.0, "done");
+            Ok(format!("Exported atlas PNG {}", p.display()))
+        });
+    }
+
+    fn export_text(&mut self, ctx: &egui::Context, kind: &str) {
+        self.commit_pending_rename();
+        let Some(map) = &self.map else { return };
+        let (ext, label) = match kind {
+            "svg" => ("svg", "SVG atlas"),
+            "geojson" => ("geojson", "GeoJSON"),
+            _ => ("json", "JSON summary"),
         };
-        if let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext])
-            .set_file_name(format!("{}-atlas.{ext}", safe_file_stem(&map.name))).save_file() {
-            self.status = match std::fs::write(&p, body) {
-                Ok(()) => format!("Exported {label} {}", p.display()),
-                Err(e) => format!("export error: {e}"),
+        // Path first, generation in the worker (was: full SVG
+        // built before the dialog, paid even on cancel).
+        let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext])
+            .set_file_name(format!("{}-atlas.{ext}", safe_file_stem(&map.name))).save_file()
+        else { return };
+        let (map, layers, kind) = (map.clone(), self.layers, kind.to_string());
+        self.start_export(ctx, label.into(), move |prog| {
+            if !prog.report(0.1, "generating") { return Err("cancelled".into()); }
+            let body = match kind.as_str() {
+                "svg" => map.export_svg_layers(layers),
+                "geojson" => map.export_geojson(),
+                _ => map.export_json(),
             };
-        }
+            if !prog.report(0.85, "writing") { return Err("cancelled".into()); }
+            write_atomic(&p, body.as_bytes())?;
+            prog.report(1.0, "done");
+            Ok(format!("Exported {label} {}", p.display()))
+        });
     }
 
     fn import_heightmap_dialog(&mut self) {
@@ -762,7 +921,7 @@ impl App {
                 Some((changed, lo, hi)) => {
                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                     self.dirty = true;
-                    self.terrain_cache = None; self.scene3d_cache = None;
+                    self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                     self.status = if draft.recompute_biomes {
                         format!("World applied · temp {lo:.0}–{hi:.0}°C · {changed} biome cells re-derived")
                     } else if draft.recompute_climate {
@@ -786,7 +945,7 @@ impl App {
                 // Keep any unapplied climate draft open on the
                 // transformed map instead of discarding it silently.
                 self.dirty = true;
-                self.terrain_cache = None; self.scene3d_cache = None;
+                self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
                 self.draft_river = None;
@@ -819,7 +978,7 @@ impl App {
                 self.path = None;
                 self.world_draft = None;
                 self.dirty = true;
-                self.terrain_cache = None; self.scene3d_cache = None;
+                self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
                 self.draft_river = None;
@@ -854,7 +1013,7 @@ impl App {
             self.layers.relief_size = map.relief_size;
             self.layers.palette = map.palette;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
-            self.terrain_cache = None; self.scene3d_cache = None;
+            self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
             self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Undo".into();
@@ -874,7 +1033,7 @@ impl App {
             self.layers.relief_size = map.relief_size;
             self.layers.palette = map.palette;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
-            self.terrain_cache = None; self.scene3d_cache = None;
+            self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
             self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Redo".into();
@@ -1038,6 +1197,44 @@ fn primary_maybe(ui: &mut egui::Ui, label: &str, gold: bool) -> egui::Response {
             .corner_radius(CornerRadius::same(6)).fill(CARD2).stroke(Stroke::NONE))
     }
 }
+/// Modal dialog via egui::Modal (pass 22): backdrop blocks
+/// pointer input and egui limits Tab focus to the top modal
+/// layer, so focus cannot escape into the chrome. Esc stays
+/// single-owner: the hand-ordered chain in ui() handles it and
+/// ModalResponse::should_close() is never called — backdrop
+/// clicks therefore do NOT dismiss (wrong for unsaved-changes,
+/// delete and draft dialogs).
+fn modal<R>(ctx: &egui::Context, id: &'static str, title: &str,
+            content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let frame = egui::Frame::new().fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(16));
+    egui::Modal::new(egui::Id::unique(id))
+        .backdrop_color(Color32::from_black_alpha(110))
+        .frame(frame)
+        .show(ctx, |ui| {
+            if !title.is_empty() {
+                ui.label(egui::RichText::new(title).strong().size(15.0));
+                ui.add_space(8.0);
+            }
+            content(ui)
+        })
+        .inner
+}
+/// Primary button that takes initial focus on the modal's
+/// opening frame only (`focus` true for exactly one frame).
+fn primary_focus(ui: &mut egui::Ui, label: &str, focus: bool) -> egui::Response {
+    let resp = primary(ui, label);
+    if focus { resp.request_focus(); }
+    resp
+}
+fn button_focus(ui: &mut egui::Ui, label: &str, focus: bool) -> egui::Response {
+    let resp = ui.button(label);
+    if focus { resp.request_focus(); }
+    resp
+}
+
 fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(16.0);
     ui.label(egui::RichText::new(label).color(MUTED).size(12.0).strong());
@@ -1131,6 +1328,7 @@ impl eframe::App for App {
             self.fonts_installed = true;
         }
         let ctx = ui.ctx().clone();
+        self.poll_export(&ctx);
 
         // Any modal blocks input to everything beneath it: pointer
         // via the scrim below, keyboard (incl. Ctrl+S) gated here,
@@ -1154,7 +1352,7 @@ impl eframe::App for App {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {});
             // Screenshot hook: open once at startup.
-            if self.undo.is_empty() && !self.dirty { self.open_world(); }
+            if self.undo.is_empty() && !self.dirty { self.show_welcome = false; self.open_world(); }
         }
         let modal_open = self.show_welcome || self.heightmap.is_some()
             || self.confirm_close || self.pending_open.is_some()
@@ -1192,6 +1390,11 @@ impl eframe::App for App {
         }
 
         // Dirty-close guard.
+        if ctx.input(|i| i.viewport().close_requested()) && self.export_job.is_some()
+            && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Export running — cancel it before closing".into();
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // Don't stack the close dialog (second gold CTA) over
@@ -1227,7 +1430,7 @@ impl eframe::App for App {
         if keys.2 && !modal_open { self.save(); }
         if keys.3 && !typing && !modal_open { self.save_as(); }
         if keys.4 && !typing && !modal_open { self.open_dialog(); }
-        if keys.5 && !typing && !modal_open { self.export_png(); }
+        if keys.5 && !typing && !modal_open { self.export_png(&ctx); }
         if keys.6 && !typing && !modal_open { self.search_focus = true; }
         if keys.7 && !typing && !modal_open { self.fit_pending = true; }
         if keys.8 {
@@ -1315,7 +1518,11 @@ impl eframe::App for App {
             self.show_chrome = !self.show_chrome;
         }
         if keys.10 && !typing && !modal_open {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.export_job.is_some() {
+                self.status = "Export running — cancel it before quitting".into();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if keys.11 && !typing && !modal_open {
             self.import_heightmap_dialog();
@@ -1427,10 +1634,10 @@ impl eframe::App for App {
                         if ui.button("Open ARE sample").clicked() { self.request_open(None); ui.close(); }
                         if ui.button(&format!("Save  ({MOD}+S)")).clicked() { self.save(); ui.close(); }
                         if ui.button(&format!("Save as…  ({MOD}+Shift+S)")).clicked() { self.save_as(); ui.close(); }
-                        if ui.button(&format!("Export atlas PNG  ({MOD}+E)")).clicked() { self.export_png(); ui.close(); }
-                        if ui.button("Export atlas SVG…").clicked() { self.export_text("svg"); ui.close(); }
-                        if ui.button("Export GeoJSON…").clicked() { self.export_text("geojson"); ui.close(); }
-                        if ui.button("Export JSON summary…").clicked() { self.export_text("json"); ui.close(); }
+                        if ui.button(&format!("Export atlas PNG  ({MOD}+E)")).clicked() { self.export_png(&ctx); ui.close(); }
+                        if ui.button("Export atlas SVG…").clicked() { self.export_text(&ctx, "svg"); ui.close(); }
+                        if ui.button("Export GeoJSON…").clicked() { self.export_text(&ctx, "geojson"); ui.close(); }
+                        if ui.button("Export JSON summary…").clicked() { self.export_text(&ctx, "json"); ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("World climate & coordinates…").clicked() { self.open_world(); ui.close(); }
@@ -1526,7 +1733,7 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("?").on_hover_text("Keyboard shortcuts (?)").clicked() { self.show_help = !self.show_help; }
                         if primary_maybe(ui, "Save", !modal_open).clicked() { self.save(); }
-                        if pill(ui, "Export", false).clicked() { self.export_png(); }
+                        if pill(ui, "Export", false).clicked() { self.export_png(&ctx); }
                         ui.separator();
                         if ui.button("Redo").on_hover_text(&format!("Redo ({MOD}+Shift+Z)")).clicked() { self.do_redo(); }
                         if ui.button("Undo").on_hover_text(&format!("Undo ({MOD}+Z)")).clicked() { self.do_undo(); }
@@ -1611,18 +1818,47 @@ impl eframe::App for App {
             });
         let _ = canvas_rect;
 
-        // ---- Modals (scrim blocks all input beneath) ----
-        if modal_open {
-            let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::unique("modal-scrim"))
-                .fixed_pos(screen.min).order(egui::Order::Middle)
-                .show(&ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-                });
+        // ---- Modals (egui::Modal: backdrop + Tab focus trap;
+        // Esc single-owner in the chain above) ----
+        // Topmost = last rendered active modal; initial focus
+        // is requested once when it changes (open edge).
+        let modal_top: Option<&'static str> =
+            if self.pending_untitled_recovery.is_some() { Some("untitled-recovery") }
+            else if self.pending_recovery.is_some() { Some("recovery") }
+            else if self.heightmap.is_some() && !self.pending_scaffold { Some("heightmap") }
+            else if self.show_welcome && self.map.is_some() { Some("welcome") }
+            else if self.names_draft.is_some() { Some("names") }
+            else if self.label_draft.is_some() { Some("labels") }
+            else if self.world_draft.is_some() { Some("world") }
+            else if self.pending_scaffold { Some("unsaved-scaffold") }
+            else if self.pending_open.is_some() { Some("unsaved-open") }
+            else if self.confirm_close { Some("unsaved-close") }
+            else if self.confirm_delete_kingdom.is_some() { Some("delete-kingdom") }
+            else if self.show_help { Some("help") }
+            else { None };
+        if modal_top != self.modal_prev_key {
+            self.modal_prev_key = modal_top;
+            self.modal_focus_pending = modal_top.is_some();
         }
+        let pending = self.modal_focus_pending;
+        let (f_help, f_delete, f_close, f_open, f_scaffold, f_world,
+             f_welcome, f_heightmap, f_recovery) = (
+            pending && modal_top == Some("help"),
+            pending && modal_top == Some("delete-kingdom"),
+            pending && modal_top == Some("unsaved-close"),
+            pending && modal_top == Some("unsaved-open"),
+            pending && modal_top == Some("unsaved-scaffold"),
+            pending && modal_top == Some("world"),
+            pending && modal_top == Some("welcome"),
+            pending && modal_top == Some("heightmap"),
+            pending && modal_top == Some("recovery"),
+        );
+        let (f_labels, f_names) = (pending && modal_top == Some("labels"),
+                                   pending && modal_top == Some("names"));
+        let _ = (f_labels, f_names, f_help, f_delete, f_close, f_open, f_scaffold, f_world,
+                 f_welcome, f_heightmap, f_recovery);
         if self.show_help {
-            egui::Window::new("Shortcuts").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-help", "Shortcuts", |ui| {
                 for (k, v) in [
                     ("V B C H T F I M L R U P E".to_string(), "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome"),
                     ("D".into(), "Toggle 3D visualisation"),
@@ -1647,11 +1883,11 @@ impl eframe::App for App {
                         ui.label(v);
                     });
                 }
-                if ui.button("Close").clicked() { self.show_help = false; }
+                if button_focus(ui, "Close", f_help).clicked() { self.show_help = false; }
             });
         }
         if let Some(id) = self.confirm_delete_kingdom {
-            egui::Window::new("Delete kingdom?").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-delete-kingdom", "Delete kingdom?", |ui| {
                 ui.label("Territory becomes Neutrals, towns stay. Undo can bring it back.");
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
@@ -1669,14 +1905,14 @@ impl eframe::App for App {
                         self.confirm_delete_kingdom = None;
                         self.status = "Kingdom deleted (undo available)".into();
                     }
-                    if ui.button("Cancel").clicked() {
+                    if button_focus(ui, "Cancel", f_delete).clicked() {
                         self.confirm_delete_kingdom = None;
                     }
                 });
             });
         }
         if self.confirm_close {
-            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-unsaved-close", "Unsaved changes", |ui| {
                 ui.label("Save before closing?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1700,14 +1936,14 @@ impl eframe::App for App {
                         self.confirm_close = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if button_focus(ui, "Cancel", f_close).clicked() {
                         self.confirm_close = false;
                     }
                 });
             });
         }
         if let Some(target) = self.pending_open.clone() {
-            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-unsaved-open", "Unsaved changes", |ui| {
                 ui.label("Save current map before opening another?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1728,12 +1964,12 @@ impl eframe::App for App {
                         self.pending_open = None;
                         match target.clone() { Some(p) => self.open(p), None => self.load_sample() }
                     }
-                    if ui.button("Cancel").clicked() { self.pending_open = None; }
+                    if button_focus(ui, "Cancel", f_open).clicked() { self.pending_open = None; }
                 });
             });
         }
         if self.pending_scaffold {
-            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-unsaved-scaffold", "Unsaved changes", |ui| {
                 ui.label("Save current map before creating a new one from the heightmap?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1748,7 +1984,7 @@ impl eframe::App for App {
                         }
                         self.create_scaffold();
                     }
-                    if ui.button("Cancel").clicked() { self.pending_scaffold = false; }
+                    if button_focus(ui, "Cancel", f_scaffold).clicked() { self.pending_scaffold = false; }
                 });
             });
         }
@@ -1758,10 +1994,7 @@ impl eframe::App for App {
             let mut transform: Option<Transform> = None;
             let mut submap: Option<(Option<[f64; 4]>, f64)> = None;
             let screen = ctx.content_rect();
-            egui::Window::new("World climate & coordinates").order(egui::Order::Foreground)
-                .collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(&ctx, |ui| {
+            modal(&ctx, "modal-world", "World climate & coordinates", |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(300.0, 460.0));
                     egui::ScrollArea::vertical()
                         .max_height(screen.height() - 80.0)
@@ -1770,7 +2003,8 @@ impl eframe::App for App {
                         let w = &mut d.settings;
                         ui.label(egui::RichText::new("COORDINATES").color(MUTED).size(12.0).strong());
                         egui::Grid::new("world-coords").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
-                            ui.label("North lat"); ui.add(egui::DragValue::new(&mut w.lat_n).range(-90.0..=90.0).speed(0.1).suffix("°"));
+                            ui.label("North lat"); let r = ui.add(egui::DragValue::new(&mut w.lat_n).range(-90.0..=90.0).speed(0.1).suffix("°"));
+                            if f_world { r.request_focus(); }
                             ui.label("South lat"); ui.add(egui::DragValue::new(&mut w.lat_s).range(-90.0..=90.0).speed(0.1).suffix("°")); ui.end_row();
                             ui.label("West lon"); ui.add(egui::DragValue::new(&mut w.lon_w).range(-180.0..=180.0).speed(0.1).suffix("°"));
                             ui.label("East lon"); ui.add(egui::DragValue::new(&mut w.lon_e).range(-180.0..=180.0).speed(0.1).suffix("°")); ui.end_row();
@@ -1867,10 +2101,7 @@ impl eframe::App for App {
             let mut cancel = false;
             let mut reset = false;
             let screen = ctx.content_rect();
-            egui::Window::new("Label style").order(egui::Order::Foreground)
-                .collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(&ctx, |ui| {
+            modal(&ctx, "modal-labels", "Label style", |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(320.0, 520.0));
                     ui.label(egui::RichText::new(
                         "Size, ink and halo per label group. Saved into the .map style record, so Azgaar shows the same styling.")
@@ -1885,11 +2116,13 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new("HALO").color(MUTED).size(12.0).strong());
                             ui.label(egui::RichText::new("HALO COLOUR").color(MUTED).size(12.0).strong());
                             ui.end_row();
-                            for (name, g) in d.groups_mut() {
+                            for (gi, (name, g)) in d.groups_mut().into_iter().enumerate() {
                                 ui.label(name);
                                 let mut scale = g.scale as f32;
-                                if ui.add(egui::Slider::new(&mut scale, 0.6..=1.8)
-                                    .fixed_decimals(2)).changed() {
+                                let slider = ui.add(egui::Slider::new(&mut scale, 0.6..=1.8)
+                                    .fixed_decimals(2));
+                                if gi == 0 && f_labels { slider.request_focus(); }
+                                if slider.changed() {
                                     g.scale = scale as f64;
                                 }
                                 ui.color_edit_button_srgb(&mut g.color);
@@ -1928,10 +2161,7 @@ impl eframe::App for App {
             let mut cancel = false;
             let mut refresh = false;
             let screen = ctx.content_rect();
-            egui::Window::new("Generate names").order(egui::Order::Foreground)
-                .collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(&ctx, |ui| {
+            modal(&ctx, "modal-names", "Generate names", |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(340.0, 560.0));
                     ui.label(egui::RichText::new(
                         "Culture-flavoured names from each place's own culture (fjord, highland, riverine, southern, desert…). Preview first — nothing changes until Apply, and Apply is undoable.")
@@ -1939,7 +2169,9 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                     if let Some(d) = &mut self.names_draft {
                         ui.horizontal_wrapped(|ui| {
-                            refresh |= ui.checkbox(&mut d.kingdoms, "Kingdoms").changed();
+                            let first = ui.checkbox(&mut d.kingdoms, "Kingdoms");
+                            if f_names { first.request_focus(); }
+                            refresh |= first.changed();
                             refresh |= ui.checkbox(&mut d.towns, "Towns").changed();
                             refresh |= ui.checkbox(&mut d.cultures, "Cultures").changed();
                             refresh |= ui.checkbox(&mut d.rivers, "Rivers").changed();
@@ -1993,10 +2225,7 @@ impl eframe::App for App {
             let is_sample = self.path.is_none();
             // Centered modal + scrim, sans, no duplicate metrics.
             let screen = ctx.content_rect();
-            egui::Window::new("Welcome").order(egui::Order::Foreground)
-                .collapsible(false).resizable(false).title_bar(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(&ctx, |ui| {
+            modal(&ctx, "modal-welcome", "", |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(260.0, 360.0));
                     ui.label(egui::RichText::new(format!("{name} is loaded")).strong().size(18.0));
                     ui.add_space(8.0);
@@ -2007,7 +2236,7 @@ impl eframe::App for App {
                     }).color(MUTED).size(13.0));
                     ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        if primary(ui, "Start painting").clicked() {
+                        if primary_focus(ui, "Start painting", f_welcome).clicked() {
                             self.tool = Tool::Kingdom;
                             self.show_welcome = false; dismiss_welcome();
                         }
@@ -2038,7 +2267,7 @@ impl eframe::App for App {
                     self.heightmap_texture = Some(ctx.load_texture("heightmap-preview", image, egui::TextureOptions::LINEAR));
                 }
             }
-            egui::Window::new("Import heightmap").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-heightmap", "Import heightmap", |ui| {
                 if let Some(hm) = &self.heightmap {
                     ui.label(egui::RichText::new(hm.summary()).strong());
                     ui.label(egui::RichText::new(
@@ -2093,7 +2322,7 @@ impl eframe::App for App {
                     }
                 }
                 ui.horizontal(|ui| {
-                    if primary(ui, "Apply to map").clicked() { apply = true; }
+                    if primary_focus(ui, "Apply to map", f_heightmap).clicked() { apply = true; }
                     if pill(ui, "Create new map", false).clicked() { scaffold = true; }
                     if pill(ui, "Export 15-colour PNG", false).clicked() { export15 = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
@@ -2128,17 +2357,17 @@ impl eframe::App for App {
                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                         self.dirty = true;
                     }
-                    self.terrain_cache = None; self.scene3d_cache = None;
+                    self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                     self.status = format!(
                         "Heightmap applied: {changed} grid points moved, {clamped} coastline crossings clamped. Dialog stays open to tweak strength; Cancel closes. Note: climate/biomes/rivers are not recomputed.");
                 }
             }
         }
         if let Some((path, auto)) = self.pending_recovery.clone() {
-            egui::Window::new("Recovery autosave found").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
+            modal(&ctx, "modal-recovery", "Recovery autosave found", |ui| {
                 ui.label(format!("An autosave newer than {} exists.", path.display()));
                 ui.horizontal(|ui| {
-                    if primary(ui, "Restore autosave").clicked() {
+                    if primary_focus(ui, "Restore autosave", f_recovery).clicked() {
                         self.pending_recovery = None;
                         // Load autosave content but keep saving to the real file.
                         match MapData::load(&auto) {
@@ -2161,16 +2390,55 @@ impl eframe::App for App {
             });
         }
         self.untitled_recovery_modal(&ctx);
+        self.modal_focus_pending = false;
+        self.export_overlay(&ctx);
     }
 }
 
 impl App {
+    /// Export progress overlay (bottom-left, above canvas):
+    /// phase + bar + Cancel. Not a modal — editing continues
+    /// on the live map while the snapshot exports.
+    fn export_overlay(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.export_job else { return };
+        let frac = job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let phase = job.phase.lock().map(|p| p.clone()).unwrap_or_default();
+        let label = job.label.clone();
+        let mut cancel = false;
+        egui::Area::new(egui::Id::unique("export-progress"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -48.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new().fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(280.0);
+                        ui.label(egui::RichText::new(format!("Exporting {label}"))
+                            .strong().size(13.0));
+                        ui.label(egui::RichText::new(format!(
+                            "{phase} · {:.0}% · snapshot, edits not included",
+                            frac * 100.0)).color(MUTED).size(12.0));
+                        ui.add(egui::ProgressBar::new(frac).desired_width(280.0));
+                        if ui.button("Cancel export").clicked() { cancel = true; }
+                    });
+            });
+        if cancel {
+            if let Some(job) = &self.export_job {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                job.set_phase(frac, "cancelling");
+            }
+            self.status = "Cancelling export…".into();
+        }
+    }
+
     fn untitled_recovery_modal(&mut self, ctx: &egui::Context) {
         if let Some(auto) = self.pending_untitled_recovery.clone() {
-            egui::Window::new("Unsaved world found").order(egui::Order::Foreground).collapsible(false).resizable(false).show(ctx, |ui| {
+            modal(ctx, "modal-untitled-recovery", "Unsaved world found", |ui| {
                 ui.label("A previous session left an unsaved scaffold world. Restore it?");
                 ui.horizontal(|ui| {
-                    if primary(ui, "Restore").clicked() {
+                    if primary_focus(ui, "Restore", self.modal_focus_pending).clicked() {
                         self.pending_untitled_recovery = None;
                         match MapData::load(&auto) {
                             Ok(map) => {
@@ -3275,7 +3543,7 @@ impl App {
                                 self.dirty = true;
                             }
                             self.layers.palette = i;
-                            self.terrain_cache = None; self.scene3d_cache = None;
+                            self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                             self.status = format!("Palette {} — saved as Azgaar heightmap scheme on save", pal.name);
                         }
                         let (rect, _) = ui.allocate_exact_size(
@@ -3405,7 +3673,7 @@ impl App {
                             self.dirty = true;
                         }
                         self.layers.palette = i;
-                        self.terrain_cache = None; self.scene3d_cache = None;
+                        self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                         self.scene3d_cache = None;
                         self.status = format!(
                             "Palette {} — exact in Azgaar on save (no sepia/blur)", pal.name);
@@ -3469,17 +3737,23 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.button("Snapshot 3D PNG…").clicked() {
+                self.commit_pending_rename();
                 if let Some(map) = &self.map {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("PNG image", &["png"])
                         .set_file_name(format!("{}-3d.png", safe_file_stem(&map.name)))
                         .save_file()
                     {
-                        let img = render_scene_png(map, self.layers, &self.view3d, 1400, 1050);
-                        self.status = match img.save(&p) {
-                            Ok(()) => format!("Exported 3D snapshot {}", p.display()),
-                            Err(e) => format!("export error: {e}"),
-                        };
+                        let (map, layers, view) = (map.clone(), self.layers, self.view3d);
+                        let ctx = ui.ctx().clone();
+                        self.start_export(&ctx, "3D snapshot".into(), move |prog| {
+                            if !prog.report(0.1, "rendering 3D") { return Err("cancelled".into()); }
+                            let img = render_scene_png(&map, layers, &view, 1400, 1050);
+                            if !prog.report(0.85, "encoding PNG") { return Err("cancelled".into()); }
+                            save_image_atomic(&img, &p)?;
+                            prog.report(1.0, "done");
+                            Ok(format!("Exported 3D snapshot {}", p.display()))
+                        });
                     }
                 }
             }
@@ -3520,70 +3794,89 @@ impl App {
                 egui::FontId::proportional(20.0), Color32::DARK_GRAY);
             return;
         };
-        // Cached scene: build_scene only on view/layers/map
-        // change (egui mesh still rebuilt per frame).
+        // Cached grid + scene (pass 22 split): sampling the
+        // terrain grid is orbit-invariant and cached separately;
+        // orbit/zoom/pan/light/exaggeration only re-project.
         let scene = {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            let v = &self.view3d;
-            (v.mode as u8).hash(&mut hasher);
-            for f in [v.yaw, v.pitch, v.zoom, v.pan.0, v.pan.1,
-                      v.exaggeration, v.light_azimuth, v.light_elevation,
-                      v.section_y, rect.width() as f64, rect.height() as f64] {
-                f.to_bits().hash(&mut hasher);
-            }
-            (v.colour as u8, v.rivers, v.routes, v.towns, v.labels,
-             self.layers.palette, self.layers.terrain,
-             self.layers.hillshade, self.layers.kingdom_alpha.to_bits())
-                .hash(&mut hasher);
-            map.name.hash(&mut hasher);
-            // Cheap map checksum: edits that change the 3D picture.
+            // Map checksum: edits that change the 3D picture.
+            // Pass 22 critic: distance scale, route group, world
+            // frame and canvas geometry were missing (stale km
+            // readout / searoute colour / globe patch).
             let mut checksum: u64 = 0;
-            for c in &map.cells {
-                checksum = checksum.wrapping_mul(1099511628211)
-                    ^ (c.height.to_bits() ^ (c.state as u64) << 8
-                       ^ (c.biome as u64) << 24 ^ (c.culture as u64) << 40);
+            let mut mix = |v: u64| {
+                checksum = checksum.wrapping_mul(1099511628211) ^ v;
+            };
+            for f in [map.width, map.height, map.spacing, map.distance_scale,
+                      map.world.lat_n, map.world.lat_s,
+                      map.world.lon_w, map.world.lon_e] {
+                mix(f.to_bits());
             }
-            // Colours + overlay geometry/names also change the
-            // picture (recolour, rename, waypoint edits).
+            for c in &map.cells {
+                mix(c.height.to_bits() ^ (c.state as u64) << 8
+                    ^ (c.biome as u64) << 24 ^ (c.culture as u64) << 40
+                    ^ c.x.to_bits().rotate_left(7) ^ c.y.to_bits().rotate_left(29));
+            }
             for st in map.active_states() {
-                checksum = checksum.wrapping_mul(1099511628211)
-                    ^ u64::from_le_bytes([st.color[0], st.color[1], st.color[2], 0, 0, 0, 0, 0])
-                    ^ (st.id as u64) << 32;
+                mix(u64::from_le_bytes([st.color[0], st.color[1], st.color[2], 0, 0, 0, 0, 0])
+                    ^ (st.id as u64) << 32);
             }
             for b in &map.biomes {
-                checksum = checksum.wrapping_mul(1099511628211)
-                    ^ u64::from_le_bytes([b.color[0], b.color[1], b.color[2], 0, 0, 0, 0, 0])
-                    ^ (b.id as u64) << 32;
+                mix(u64::from_le_bytes([b.color[0], b.color[1], b.color[2], 0, 0, 0, 0, 0])
+                    ^ (b.id as u64) << 32);
             }
             for burg in map.active_burgs() {
-                checksum = checksum.wrapping_mul(1099511628211)
-                    ^ burg.x.to_bits() ^ burg.y.to_bits().rotate_left(17)
-                    ^ (burg.capital as u64) << 60;
-                for byte in burg.name.bytes() {
-                    checksum = checksum.wrapping_mul(1099511628211) ^ byte as u64;
-                }
+                mix(burg.x.to_bits() ^ burg.y.to_bits().rotate_left(17)
+                    ^ (burg.capital as u64) << 60);
+                for byte in burg.name.bytes() { mix(byte as u64); }
             }
             for river in map.active_rivers() {
-                for &c in &river.cells {
-                    checksum = checksum.wrapping_mul(1099511628211) ^ c as u64;
-                }
+                for &c in &river.cells { mix(c as u64); }
             }
             for route in map.active_routes() {
+                for byte in route.group.bytes() { mix(byte as u64); }
                 for &(x, y) in &route.points {
-                    checksum = checksum.wrapping_mul(1099511628211)
-                        ^ x.to_bits() ^ y.to_bits().rotate_left(23);
+                    mix(x.to_bits() ^ y.to_bits().rotate_left(23));
                 }
             }
-            checksum.hash(&mut hasher);
-            let key = hasher.finish();
+            let v = &self.view3d;
+            // Grid key: map content + colour inputs only. Mode
+            // is excluded (grid is map-space; globe/flat/true
+            // all project from it), as are orbit/light/exagg.
+            let grid_key = {
+                let mut hasher = DefaultHasher::new();
+                (v.colour as u8, self.layers.palette, self.layers.terrain,
+                 self.layers.hillshade, self.layers.kingdom_alpha.to_bits(),
+                 checksum).hash(&mut hasher);
+                hasher.finish()
+            };
+            let grid = match &self.grid3d_cache {
+                Some((k, grid)) if *k == grid_key => grid.clone(),
+                _ => {
+                    let grid = std::rc::Rc::new(sample_grid(map, self.layers, &self.view3d));
+                    self.grid3d_cache = Some((grid_key, grid.clone()));
+                    grid
+                }
+            };
+            let key = {
+                let mut hasher = DefaultHasher::new();
+                (v.mode as u8).hash(&mut hasher);
+                for f in [v.yaw, v.pitch, v.zoom, v.pan.0, v.pan.1,
+                          v.exaggeration, v.light_azimuth, v.light_elevation,
+                          v.section_y, rect.width() as f64, rect.height() as f64] {
+                    f.to_bits().hash(&mut hasher);
+                }
+                (v.rivers, v.routes, v.towns, v.labels, grid_key).hash(&mut hasher);
+                map.name.hash(&mut hasher);
+                hasher.finish()
+            };
             match &self.scene3d_cache {
                 Some((k, scene)) if *k == key => scene.clone(),
                 _ => {
-                    let scene = std::rc::Rc::new(build_scene(
+                    let scene = std::rc::Rc::new(build_scene_with_grid(
                         map, self.layers, &self.view3d,
-                        rect.width() as f64, rect.height() as f64));
+                        rect.width() as f64, rect.height() as f64, &grid));
                     self.scene3d_cache = Some((key, scene.clone()));
                     scene
                 }
@@ -4680,5 +4973,39 @@ impl App {
             Color32::from_gray(45),
         );
         self.frame_ms = self.frame_ms * 0.9 + canvas_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn export_atomic_write_and_cancel_semantics() {
+        let dir = std::env::temp_dir().join("fg-export-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("atlas.svg");
+        std::fs::write(&path, "old good export").unwrap();
+        write_atomic(&path, b"new export").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new export");
+        // No temp file left behind.
+        assert!(!export_temp_path(&path).exists());
+        // Image atomic save lands a real PNG.
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        let png = dir.join("atlas.png");
+        save_image_atomic(&img, &png).unwrap();
+        assert!(png.exists() && !png.with_extension("fg-tmp.png").exists());
+        // Cancelled render returns None (no partial image).
+        let map = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
+        let cancelled = crate::render::render_image_progress(
+            &map, Layers::default(), 0.5, true, &|_| false);
+        assert!(cancelled.is_none());
+        let phases = std::cell::RefCell::new(Vec::new());
+        let done = crate::render::render_image_progress(
+            &map, Layers::default(), 0.5, true,
+            &|f| { phases.borrow_mut().push(f); true });
+        assert!(done.is_some());
+        let phases = phases.borrow();
+        assert!(phases.windows(2).all(|w| w[0] <= w[1]), "progress monotonic: {phases:?}");
+        assert!(*phases.last().unwrap() > 0.9);
     }
 }

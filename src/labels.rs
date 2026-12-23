@@ -12,55 +12,153 @@ const GARAMOND: &[u8] = include_bytes!("../assets/fonts/EBGaramond-SemiBold.ttf"
 const INK: [u8;3] = [43,38,30];
 const HALO: [u8;3] = [246,241,226];
 
-fn garamond() -> Option<FontRef<'static>> { FontRef::try_from_slice(GARAMOND).ok() }
-
-fn font() -> Option<FontRef<'static>> {
-    // Bundled Cinzel is a variable font defaulting to Regular (400);
-    // atlas labels want Bold.
-    let mut f = FontRef::try_from_slice(CINZEL).ok()?;
-    f.set_variation(b"wght", 700.0);
-    Some(f)
+/// Explicit label font identity (pass 22 critic: a fingerprint
+/// key would silently serve wrong glyphs if a second weight or
+/// a same-count font ever appeared).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LabelFont { Cinzel, Garamond }
+impl LabelFont {
+    fn kind(self) -> u8 { match self { LabelFont::Cinzel => 0, LabelFont::Garamond => 1 } }
+    fn font(self) -> Option<FontRef<'static>> {
+        match self {
+            // Bundled Cinzel is a variable font defaulting to
+            // Regular (400); atlas labels want Bold.
+            LabelFont::Cinzel => {
+                let mut f = FontRef::try_from_slice(CINZEL).ok()?;
+                f.set_variation(b"wght", 700.0);
+                Some(f)
+            }
+            LabelFont::Garamond => FontRef::try_from_slice(GARAMOND).ok()
+                .or_else(|| LabelFont::Cinzel.font()),
+        }
+    }
 }
 
-pub fn text_width(f: &FontRef, text: &str, px: f32, tracking: f32) -> f32 {
-    let sf = f.as_scaled(PxScale::from(px));
-    text.chars().map(|c| sf.h_advance(f.glyph_id(c)) + tracking).sum()
+/// Rasterised glyph cache (pass 22): atlas labels re-rasterised
+/// every glyph on every render (labels were ~20 ms of the atlas
+/// bench). Keyed by font + glyph + pixel size; coverage bitmaps
+/// are shared across halo passes, labels and renders on a thread.
+/// Bounded: cleared wholesale past 4096 entries (a few MB).
+struct CachedGlyph {
+    min_x: i32,
+    min_y: i32,
+    width: usize,
+    height: usize,
+    coverage: std::rc::Rc<Vec<u8>>,
+}
+thread_local! {
+    static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<(u8, u16, u32), std::rc::Rc<CachedGlyph>>>
+        = std::cell::RefCell::new(std::collections::HashMap::new());
+    static ADVANCE_CACHE: std::cell::RefCell<std::collections::HashMap<(u8, u16, u32), f32>>
+        = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn cached_glyph(choice: LabelFont, f: &FontRef, ch: char, px: f32) -> Option<std::rc::Rc<CachedGlyph>> {
+    let gid = f.glyph_id(ch);
+    let key = (choice.kind(), gid.0, px.to_bits());
+    if let Some(g) = GLYPH_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(g);
+    }
+    // Rasterise at the origin; blitting rounds the pen position
+    // to whole pixels (<1 px shift vs fractional placement).
+    let glyph = gid.with_scale_and_position(PxScale::from(px), ab_glyph::point(0.0, 0.0));
+    let outlined = f.outline_glyph(glyph)?;
+    let bounds = outlined.px_bounds();
+    let (width, height) = (bounds.width().ceil() as usize, bounds.height().ceil() as usize);
+    let mut coverage = vec![0u8; width * height];
+    outlined.draw(|gx, gy, cov| {
+        let (gx, gy) = (gx as usize, gy as usize);
+        if gx < width && gy < height {
+            coverage[gy * width + gx] = (cov.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    });
+    let glyph = std::rc::Rc::new(CachedGlyph {
+        min_x: bounds.min.x.floor() as i32,
+        min_y: bounds.min.y.floor() as i32,
+        width, height,
+        coverage: std::rc::Rc::new(coverage),
+    });
+    GLYPH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 4096 { c.clear(); }
+        c.insert(key, glyph.clone());
+    });
+    Some(glyph)
+}
+fn cached_advance(choice: LabelFont, f: &FontRef, ch: char, px: f32) -> f32 {
+    let gid = f.glyph_id(ch);
+    let key = (choice.kind(), gid.0, px.to_bits());
+    if let Some(a) = ADVANCE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return a;
+    }
+    let a = f.as_scaled(PxScale::from(px)).h_advance(gid);
+    ADVANCE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 8192 { c.clear(); }
+        c.insert(key, a);
+    });
+    a
 }
 
-fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: bool) {
-    draw_text_halo(img, f, text, cx, cy, px, tracking, color, halo.then_some(HALO))
+pub fn text_width(choice: LabelFont, text: &str, px: f32, tracking: f32) -> f32 {
+    let Some(f) = choice.font() else { return 0.0 };
+    text.chars().map(|c| cached_advance(choice, &f, c, px) + tracking).sum()
 }
-fn draw_text_halo(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: Option<[u8;3]>) {
-    let w = text_width(f, text, px, tracking) as f64;
+
+fn draw_text(img: &mut RgbImage, choice: LabelFont, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: bool) {
+    draw_text_halo(img, choice, text, cx, cy, px, tracking, color, halo.then_some(HALO))
+}
+fn draw_text_halo(img: &mut RgbImage, choice: LabelFont, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: Option<[u8;3]>) {
+    let Some(f) = choice.font() else { return };
+    let w = text_width(choice, text, px, tracking) as f64;
     let sf = f.as_scaled(PxScale::from(px));
     let mut x = cx - w/2.0;
     let baseline = cy + (sf.ascent() + sf.descent()) as f64 / 2.0;
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
     for ch in text.chars() {
-        let gid = f.glyph_id(ch);
-        let glyph = gid.with_scale_and_position(PxScale::from(px), ab_glyph::point(x as f32, baseline as f32));
-        if let Some(outlined) = f.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            let halo_col = halo.unwrap_or(color);
-            let passes: &[(i32,i32,[u8;3])] = if halo.is_some() {
-                &[(-1,0,halo_col),(1,0,halo_col),(0,-1,halo_col),(0,1,halo_col),(0,0,color)]
-            } else { &[(0,0,color)] };
-            for &(dx,dy,col) in passes {
-                outlined.draw(|gx, gy, cov| {
-                    if cov < 0.25 { return; }
-                    let px_ = bounds.min.x as i32 + gx as i32 + dx;
-                    let py_ = bounds.min.y as i32 + gy as i32 + dy;
-                    if px_ >= 0 && py_ >= 0 && (px_ as u32) < img.width() && (py_ as u32) < img.height() {
-                        let old = img.get_pixel(px_ as u32, py_ as u32).0;
-                        let a = cov as f64;
-                        img.put_pixel(px_ as u32, py_ as u32, Rgb([
-                            (old[0] as f64*(1.0-a)+col[0] as f64*a) as u8,
-                            (old[1] as f64*(1.0-a)+col[1] as f64*a) as u8,
-                            (old[2] as f64*(1.0-a)+col[2] as f64*a) as u8]));
+        if let Some(glyph) = cached_glyph(choice, &f, ch, px) {
+            // One pass instead of five (4 halo shifts + ink):
+            // sequential same-colour blends compose to
+            // alpha = 1 - prod(1 - a_i), so halo alpha is exact.
+            let origin_x = x.round() as i32 + glyph.min_x;
+            let origin_y = baseline.round() as i32 + glyph.min_y;
+            let (gw, gh) = (glyph.width as i32, glyph.height as i32);
+            let cov_at = |gx: i32, gy: i32| -> f64 {
+                if gx < 0 || gy < 0 || gx >= gw || gy >= gh { return 0.0; }
+                let c = glyph.coverage[(gy * gw + gx) as usize];
+                if c < 64 { 0.0 } else { c as f64 / 255.0 }
+            };
+            let pad = if halo.is_some() { 1 } else { 0 };
+            let buf = img.as_mut();
+            for gy in -pad..gh + pad {
+                let py_ = origin_y + gy;
+                if py_ < 0 || py_ >= ih { continue; }
+                for gx in -pad..gw + pad {
+                    let px_ = origin_x + gx;
+                    if px_ < 0 || px_ >= iw { continue; }
+                    let ink_a = cov_at(gx, gy);
+                    let halo_a = if halo.is_some() {
+                        1.0 - (1.0 - cov_at(gx - 1, gy)) * (1.0 - cov_at(gx + 1, gy))
+                            * (1.0 - cov_at(gx, gy - 1)) * (1.0 - cov_at(gx, gy + 1))
+                    } else { 0.0 };
+                    if ink_a == 0.0 && halo_a == 0.0 { continue; }
+                    let i = (py_ as usize * iw as usize + px_ as usize) * 3;
+                    if halo_a > 0.0 {
+                        let col = halo.unwrap();
+                        for k in 0..3 {
+                            buf[i + k] = (buf[i + k] as f64 * (1.0 - halo_a)
+                                + col[k] as f64 * halo_a) as u8;
+                        }
                     }
-                });
+                    if ink_a > 0.0 {
+                        for k in 0..3 {
+                            buf[i + k] = (buf[i + k] as f64 * (1.0 - ink_a)
+                                + color[k] as f64 * ink_a) as u8;
+                        }
+                    }
+                }
             }
         }
-        x += (sf.h_advance(gid) + tracking) as f64;
+        x += (cached_advance(choice, &f, ch, px) + tracking) as f64;
     }
 }
 
@@ -104,7 +202,7 @@ impl LandGrid {
 }
 
 pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
-    let Some(f) = font() else { return };
+    let f = LabelFont::Cinzel;
     let pt = |x: f64, y: f64| (margin + x*scale, top + y*scale);
     // Frame
     let (iw, ih) = (img.width() as i32, img.height() as i32);
@@ -114,10 +212,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     }
     // Title
     let title_px = (44.0*scale.max(0.6)) as f32;
-    draw_text(img, &f, &map.name.to_uppercase(), iw as f64/2.0, top*0.48, title_px, title_px*0.22, INK, false);
+    draw_text(img, f, &map.name.to_uppercase(), iw as f64/2.0, top*0.48, title_px, title_px*0.22, INK, false);
     // Compass
     let (cx, cy) = (iw as f64 - margin*1.35, top + 46.0*scale.max(0.6));
-    draw_text(img, &f, "N", cx, cy-34.0*scale.max(0.6), (20.0*scale.max(0.6)) as f32, 0.0, INK, false);
+    draw_text(img, f, "N", cx, cy-34.0*scale.max(0.6), (20.0*scale.max(0.6)) as f32, 0.0, INK, false);
     crate::render::line_w(img,(cx,cy+22.0*scale.max(0.6)),(cx,cy-18.0*scale.max(0.6)),INK,1.4);
     crate::render::line_w(img,(cx-7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
     crate::render::line_w(img,(cx+7.0*scale.max(0.6),cy-6.0*scale.max(0.6)),(cx,cy-20.0*scale.max(0.6)),INK,1.4);
@@ -138,11 +236,11 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     crate::render::line_w(img,(bx,by+6.0),(bx+bw,by+6.0),INK,0.8);
     crate::render::line_w(img,(bx,by),(bx,by+6.0),INK,0.8);
     crate::render::line_w(img,(bx+bw,by),(bx+bw,by+6.0),INK,0.8);
-    draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
-    draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,LabelFont::Garamond,&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
+    draw_text(img,LabelFont::Garamond,&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
     if layers.legend {
-        let gf = garamond().unwrap_or_else(|| f.clone());
+        let gf = LabelFont::Garamond;
         let entries: Vec<(String, [u8; 3])> = if layers.biomes {
             map.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
         } else if layers.cultures {
@@ -154,7 +252,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         let sw = 13.0 * scale.max(0.6);
         let (mut lx, mut ly) = (margin, top + map.height * scale + 24.0 * scale.max(0.6));
         for (name, color) in &entries {
-            let tw = text_width(&gf, name, px, 0.3) as f64;
+            let tw = text_width(gf, name, px, 0.3) as f64;
             let ew = sw + 6.0 + tw + 22.0;
             if lx + ew > margin + map.width * scale && lx > margin {
                 lx = margin;
@@ -166,7 +264,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
                     img.put_pixel(x as u32, y as u32, Rgb(*color));
                 }
             } }
-            draw_text(img, &gf, name, lx + sw + 6.0 + tw / 2.0, ly, px, 0.3, INK, false);
+            draw_text(img, gf, name, lx + sw + 6.0 + tw / 2.0, ly, px, 0.3, INK, false);
             lx += ew;
         }
     }
@@ -193,7 +291,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             let (sx,sy) = pt(x,y);
             let px = (30.0*scale.max(0.55)*layers.label_style.kingdom.scale) as f32;
             let name = s.name.to_uppercase();
-            let w = text_width(&f,&name,px,px*0.18) as f64;
+            let w = text_width(f,&name,px,px*0.18) as f64;
             let h = px as f64 + 8.0;
             let mut best: Option<(f64,f64,f64,f64)> = None;
             for (dx,dy) in [(0.0,0.0),(0.0,-34.0),(0.0,34.0),(-58.0,0.0),(58.0,0.0),
@@ -215,14 +313,14 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             let (_,lx,ly,overlap) = best.unwrap();
             let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
             if scale < 0.85 && cells < 160 && overlap > (w+10.0)*h*0.30 { continue; }
-            draw_text_halo(img,&f,&name,lx,ly,px,px*0.18,layers.label_style.kingdom.color,
+            draw_text_halo(img,f,&name,lx,ly,px,px*0.18,layers.label_style.kingdom.color,
                 layers.label_style.kingdom.halo.then_some(layers.label_style.kingdom.halo_color));
             placed.push(Placed{x:lx,y:ly,w:w+10.0,h});
         }
     }
     // Capitals then towns: 8 candidate anchors, scored by collision
     // and by staying inside the sea panel (Ja used to clip off-map).
-    let gf = garamond().unwrap_or_else(|| f.clone());
+    let gf = LabelFont::Garamond;
     let panel = (margin, top, margin + map.width * scale, top + map.height * scale);
     let mut burgs: Vec<_> = map.active_burgs().collect();
     burgs.sort_by(|a,b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
@@ -232,7 +330,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         // Garamond has a small x-height: size up vs Cinzel.
         let gstyle = if b.capital { layers.label_style.capital } else { layers.label_style.town };
         let px = (if b.capital { 30.0 } else { 22.0 } * scale.max(0.55) * gstyle.scale) as f32;
-        let w = text_width(&gf,&b.name,px,0.3) as f64;
+        let w = text_width(gf,&b.name,px,0.3) as f64;
         let h = px as f64 * 0.72;
         let mut cands: Vec<(f64,f64)> = Vec::new();
         for gap in [9.0f64, 24.0, 46.0] {
@@ -273,7 +371,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             lx = lx.clamp(w/2.0 + 14.0, img.width() as f64 - w/2.0 - 14.0);
             ly = ly.clamp(h/2.0 + 14.0, img.height() as f64 - h/2.0 - 14.0);
         }
-        draw_text_halo(img,&gf,&b.name,lx,ly,px,0.3,gstyle.color,gstyle.halo.then_some(gstyle.halo_color));
+        draw_text_halo(img,gf,&b.name,lx,ly,px,0.3,gstyle.color,gstyle.halo.then_some(gstyle.halo_color));
         placed.push(Placed{x:lx,y:ly,w:w+4.0,h:h+2.0});
     }
 
@@ -294,10 +392,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
                 let mid = river.cells[river.cells.len() / 2];
                 let Some(c) = map.cells.get(mid) else { continue };
                 let (sx, sy) = pt(c.x, c.y - 5.0);
-                let w = text_width(&gf, &river.name, px, 0.3) as f64;
+                let w = text_width(gf, &river.name, px, 0.3) as f64;
                 let h = px as f64 * 0.72;
                 if overlap_area(&placed, sx, sy, w + 4.0, h + 2.0) > 0.0 { continue; }
-                draw_text_halo(img, &gf, &river.name, sx, sy, px, 0.3,
+                draw_text_halo(img, gf, &river.name, sx, sy, px, 0.3,
                     g.color, g.halo.then_some(g.halo_color));
                 placed.push(Placed { x: sx, y: sy, w: w + 4.0, h: h + 2.0 });
                 drawn += 1;
@@ -314,10 +412,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
                 if drawn >= 24 { break; }
                 let mid = route.points[route.points.len() / 2];
                 let (sx, sy) = pt(mid.0, mid.1 - 5.0);
-                let w = text_width(&gf, &route.name, px, 0.3) as f64;
+                let w = text_width(gf, &route.name, px, 0.3) as f64;
                 let h = px as f64 * 0.72;
                 if overlap_area(&placed, sx, sy, w + 4.0, h + 2.0) > 0.0 { continue; }
-                draw_text_halo(img, &gf, &route.name, sx, sy, px, 0.3,
+                draw_text_halo(img, gf, &route.name, sx, sy, px, 0.3,
                     g.color, g.halo.then_some(g.halo_color));
                 placed.push(Placed { x: sx, y: sy, w: w + 4.0, h: h + 2.0 });
                 drawn += 1;
@@ -328,33 +426,56 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
 
 /// Title + readout caption for 3D snapshot PNGs (dark background).
 pub fn draw_caption(img: &mut RgbImage, title: &str, readout: &str) {
-    if let Some(f) = font() {
-        draw_text_halo(img, &f, title, img.width() as f64 / 2.0, 30.0, 30.0, 2.0,
+    {
+        draw_text_halo(img, LabelFont::Cinzel, title, img.width() as f64 / 2.0, 30.0, 30.0, 2.0,
             [240, 236, 224], Some([16, 20, 26]));
     }
-    if let Some(f) = garamond() {
+    {
+        let f = LabelFont::Garamond;
         // Wrap readout to width at ~17px.
         let max_w = img.width() as f64 - 60.0;
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in readout.split_whitespace() {
             let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if text_width(&f, &trial, 17.0, 0.0) as f64 > max_w && !cur.is_empty() {
+            if text_width(f, &trial, 17.0, 0.0) as f64 > max_w && !cur.is_empty() {
                 lines.push(cur); cur = word.to_string();
             } else { cur = trial; }
         }
         if !cur.is_empty() { lines.push(cur); }
         let base = img.height() as f64 - 18.0 - (lines.len() as f64 - 1.0) * 21.0;
         for (i, line) in lines.iter().enumerate() {
-            draw_text_halo(img, &f, line, img.width() as f64 / 2.0,
+            draw_text_halo(img, f, line, img.width() as f64 / 2.0,
                 base + i as f64 * 21.0, 17.0, 0.0, [225, 222, 210], Some([16, 20, 26]));
         }
     }
 }
 
 pub fn draw_dot_label(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
-    if let Some(f) = garamond() {
-        draw_text_halo(img, &f, text, pos.0, pos.1 - 12.0, 15.0, 0.0,
+    {
+        draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1 - 12.0, 15.0, 0.0,
             [240, 236, 224], Some([16, 20, 26]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn glyph_cache_is_deterministic_and_populated() {
+        let (f, g) = (LabelFont::Cinzel, LabelFont::Garamond);
+        assert_ne!(f.kind(), g.kind());
+        let mut a = RgbImage::from_pixel(300, 80, Rgb([240, 238, 230]));
+        let mut b = RgbImage::from_pixel(300, 80, Rgb([240, 238, 230]));
+        draw_text(&mut a, f, "ALDENMERE", 150.0, 40.0, 30.0, 4.0, INK, true);
+        draw_text(&mut b, f, "ALDENMERE", 150.0, 40.0, 30.0, 4.0, INK, true);
+        assert_eq!(a.as_raw(), b.as_raw(), "cached render must be identical");
+        assert!(a.as_raw().iter().any(|&v| v < 100), "ink drawn");
+        let n = GLYPH_CACHE.with(|c| c.borrow().len());
+        assert!(n >= 7, "glyphs cached: {n}");
+        // Same glyph at a different size is a different entry.
+        draw_text(&mut a, g, "Aldenford", 150.0, 40.0, 22.0, 0.3, INK, true);
+        assert!(GLYPH_CACHE.with(|c| c.borrow().len()) > n);
+        assert!(text_width(f, "ARE", 30.0, 0.0) > 0.0);
     }
 }

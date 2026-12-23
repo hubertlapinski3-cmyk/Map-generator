@@ -36,7 +36,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 | Religions / markers / military / emblems / wars / chronicle / zones | 🚫 | Hubert: skip (zones are event/hazard-adjacent) |
 | Generator (climate→rivers→cultures→states) | ❌ | Later, per spec. Heightmap scaffold is the seed |
 
-## Done so far (passes 1–20)
+## Done so far (passes 1–22)
 
 - [x] Exact pack geometry (JS Delaunator port, ARE outlines byte-exact)
 - [x] Editor shell: docked panels, grouped verb tools, segmented views,
@@ -52,9 +52,10 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] 3D visualisation (atlas/true-scale/globe/cross-section) + topography palettes (pass 17)
 - [x] Exact palette rendering in Azgaar (no Ancient sepia/blur/opacity), globe backface culling + depth overlays, cached/smoother 3D mesh, dedicated palette/3D panel (pass 18)
 - [x] Submap crop + canvas resample safe subset (pass 19)
-- [x] Azgaar reload verification for edit classes through pass 18 (pass-19 submap pending)
+- [x] Azgaar reload verification for edit classes through pass 19 (submap verified: 3 states/29 burgs/43 rivers/19 routes)
 - [x] Docs/packaging: README install/run (Mac/Windows/Linux), CI macOS .app bundle zip + Windows zip + Linux tarball, v0.20.0 (pass 20; CI itself still never run)
 - [x] Icon (SVG/PNG/.icns/.ico, window + mac bundle + Windows exe resource + Linux desktop/hicolor, universal2 mac), shortcut audit (Tab trap, modifier-blind keys, ?-close, Cmd/Ctrl labels, arrows/+/-/D/F11), AccessKit + named custom controls, atlas/3D perf (span fills, glyph/sampler/colour caches) + `--bench` profile, v0.21.0 (pass 21)
+- [x] egui::Modal dialogs (backdrop, Tab focus trap, initial focus on open edge, Cancel focused on destructive dialogs, single-owner Esc, no backdrop-dismiss), background export worker (snapshot clone, phase progress, cooperative cancel, temp+rename, close/quit guard), label glyph raster+advance cache (explicit font id, one-pass halo), 3D grid/orbit cache split (map-space grid, corrected key: distance scale/route group/world frame), v0.22.0 (pass 22)
 
 ## Next candidates (in value order)
 

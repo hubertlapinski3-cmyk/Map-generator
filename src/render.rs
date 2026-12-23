@@ -634,6 +634,21 @@ pub fn render_png(map: &MapData, layers: Layers, scale: f64, out: &Path) -> Resu
 }
 
 pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> RgbImage {
+    render_image_progress(map, layers, scale, atlas, &|_| true)
+        .expect("progress callback never cancels")
+}
+
+/// Atlas render with phase progress + cooperative cancel
+/// (pass 22 export worker). `progress(fraction)` returns false
+/// to cancel; fractions are phase-based (terrain, borders,
+/// relief, routes/rivers, towns, labels), not time estimates.
+/// Returns None when cancelled — no partial image escapes.
+pub fn render_image_progress(map: &MapData, layers: Layers, scale: f64, atlas: bool,
+                             progress: &dyn Fn(f32) -> bool) -> Option<RgbImage> {
+    macro_rules! check {
+        ($f:expr) => { if !progress($f) { return None; } };
+    }
+    check!(0.02);
     let margin = if atlas { 46.0 * scale.max(0.6) } else { 0.0 };
     let top = if atlas { 74.0 * scale.max(0.6) } else { 0.0 };
     let w = (map.width * scale + margin * 2.0).ceil() as u32;
@@ -675,6 +690,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    check!(0.08);
     // Shallow-water halo: soft discs around coastal land, under land fill.
     if layers.terrain {
         for cell in &map.cells {
@@ -703,12 +719,14 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             fill_polygon(&mut img, &poly, color);
         }
     }
+    check!(0.22);
     // Land cells (smoothed terrain + hillshade + thematic wash)
     for (idx, cell) in map.cells.iter().enumerate() {
         if cell.polygon.len() < 3 || !cell.is_land() { continue; }
         let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
         fill_polygon(&mut img, &poly, cell_color(map, idx, layers));
     }
+    check!(0.42);
     // Contours: shared edges crossing a 10-unit height band.
     if layers.contours {
         for (i, cell) in map.cells.iter().enumerate() {
@@ -725,6 +743,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    check!(0.48);
     // Coast + kingdom borders as shared Voronoi edges
     if layers.borders || layers.terrain {
         for (i, cell) in map.cells.iter().enumerate() {
@@ -751,9 +770,11 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    check!(0.6);
     if layers.relief {
         draw_relief(&mut img, map, layers, scale, margin, top);
     }
+    check!(0.68);
     if layers.routes {
         for route in map.active_routes() {
             let sea = route.group == "searoutes";
@@ -763,6 +784,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    check!(0.74);
     if layers.rivers {
         for river in map.active_rivers() {
             let raw: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
@@ -776,6 +798,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    check!(0.82);
     if layers.towns {
         for burg in map.active_burgs() {
             let (x,y) = pt(burg.x, burg.y);
@@ -803,10 +826,12 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             gy += step;
         }
     }
+    check!(0.88);
     if atlas {
         crate::labels::draw_atlas(&mut img, map, layers, scale, margin, top);
     }
-    img
+    check!(0.97);
+    Some(img)
 }
 
 /// Chaikin corner-cutting: turns angular cell-centre polylines into

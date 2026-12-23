@@ -144,7 +144,7 @@ fn main() -> ExitCode {
                         std::hint::black_box(acc);
                         println!("{name}: {:.1} ms/frame avg over {n}",
                             t.elapsed().as_secs_f64() * 1000.0 / n as f64);
-                    };
+                    }
                     bench("atlas render", 20, || {
                         render::render_image(&m, layers, 0.75, true).width() as usize });
                     let mut no_relief = layers; no_relief.relief = false;
@@ -152,6 +152,17 @@ fn main() -> ExitCode {
                         render::render_image(&m, no_relief, 0.75, true).width() as usize });
                     bench("atlas no-labels", 20, || {
                         render::render_image(&m, layers, 0.75, false).width() as usize });
+                    {
+                        // Orbit frame with cached grid (pass 22):
+                        // yaw changes every call, grid sampled once.
+                        let view = view3d::View3d::default();
+                        let grid = view3d::sample_grid(&m, layers, &view);
+                        let mut yaw = 0.0f64;
+                        bench("3d orbit (cached grid)", 20, || {
+                            yaw += 0.05;
+                            let v = view3d::View3d { yaw, ..view };
+                            view3d::build_scene_with_grid(&m, layers, &v, 1200.0, 900.0, &grid).tris.len() });
+                    }
                     bench("relief icons", 50, || {
                         render::relief_icons_with(&m, layers.relief_density, layers.relief_size).len() });
                     for mode in [view3d::Mode3d::Atlas, view3d::Mode3d::TrueScale,

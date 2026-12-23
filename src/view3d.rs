@@ -246,28 +246,43 @@ fn globe_view_dir(v: [f64; 3], view: &View3d) -> [f64; 3] {
     rot_x(rot_y(rot_x(v, -0.55), view.yaw + 0.5), view.pitch - 0.95)
 }
 
-/// Build the projected scene for a viewport of w x h pixels.
-pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64) -> Scene {
+
+/// Sampled terrain grid + overlay surface points (pass 22):
+/// the orbit-invariant half of scene building. Sampling
+/// (bucket index, per-cell colours, 141x~211 weighted samples,
+/// overlay heights) used to rerun on every orbit drag frame;
+/// now the GUI caches this and only projection/culling/shading/
+/// sorting rerun per frame. Vertices stay in map space
+/// (mx, my, raw height) — globe points are NOT pre-orbited,
+/// so re-orbiting cannot double-rotate, and exaggeration /
+/// light / pan / zoom changes do not invalidate the grid.
+pub struct Grid3d {
+    pub nx: usize,
+    pub ny: usize,
+    /// (mx, my, height, colour, land), row-major (ny+1) x (nx+1).
+    pub verts: Vec<(f64, f64, f64, [u8; 3], bool)>,
+    pub lines: Vec<GridLine>,
+    pub dots: Vec<GridDot>,
+    pub max_m: f64,
+}
+pub struct GridLine {
+    /// (mx, my, surface height) per point.
+    pub pts: Vec<(f64, f64, f64)>,
+    pub color: [u8; 3],
+    pub width: f64,
+    pub river: bool,
+}
+pub struct GridDot {
+    pub mx: f64,
+    pub my: f64,
+    pub height: f64,
+    pub capital: bool,
+    pub label: Option<String>,
+}
+
+pub fn sample_grid(map: &MapData, layers: Layers, view: &View3d) -> Grid3d {
     let sampler = Sampler::new(map);
-    let km_per_px = if map.distance_scale > 0.0 { map.distance_scale } else { 1.0 };
-    let width_km = map.width * km_per_px;
-    let height_km = map.height * km_per_px;
     let max_h = map.cells.iter().map(|c| c.height).fold(0.0f64, f64::max);
-    let max_m = height_metres(max_h);
-
-    if view.mode == Mode3d::CrossSection {
-        return cross_section(map, layers, view, w, h, &sampler);
-    }
-
-    // World coords: x east, y south, z up — all in km.
-    // Atlas exaggerates z; TrueScale is honest; Globe puts the
-    // patch on a 6371 km sphere at its lat/lon frame.
-    let exagg = match view.mode {
-        Mode3d::TrueScale => 1.0,
-        _ => view.exaggeration.max(0.1),
-    };
-    let z_km = |height: f64| height_metres(height) / 1000.0 * exagg;
-
     let nx = 140usize;
     let ny = ((140.0 * map.height / map.width) as usize).clamp(50, 220);
     let mut l = layers;
@@ -276,43 +291,105 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
         ColourMode::Kingdom => { l.kingdoms = true; l.biomes = false; l.cultures = false; l.provinces = false; l.kingdom_alpha = 0.55; }
         ColourMode::Biome => { l.biomes = true; l.kingdoms = false; l.cultures = false; l.provinces = false; }
     }
-    // Palette ramp direct (depth gradation preserved); only a
-    // slight temper so shallow stops don't glow on dark chrome.
     let water_of = |height: f64| blend(
         terrain_color_palette(palette(layers.palette), height),
         [62, 102, 142], 0.18);
-    // Per-cell colours once: cell_color was recomputed up to 4x
-    // per grid vertex (pass 21).
     let cell_colors: Vec<[u8; 3]> = map.cells.iter().enumerate()
         .map(|(ci, cell)| if cell.is_land() { cell_color(map, ci, l) }
              else { water_of(cell.height) })
         .collect();
-    let mut grid: Vec<Vec<([f64; 3], [u8; 3], bool)>> = Vec::with_capacity(ny + 1);
+    let mut verts = Vec::with_capacity((nx + 1) * (ny + 1));
     for j in 0..=ny {
-        let mut row = Vec::with_capacity(nx + 1);
         for i in 0..=nx {
             let mx = map.width * i as f64 / nx as f64;
             let my = map.height * j as f64 / ny as f64;
-            // Weighted sample: height/colour blend across the
-            // nearest cells, so coasts slope smoothly (pass 18).
             let (height, weights, weights_n) = sampler.smooth(mx, my);
             let land = height >= crate::map::SEA_LEVEL;
-            let z = z_km(height).clamp(-3.0 * exagg.max(1.0), f64::MAX);
             let mut acc = [0.0f64; 3];
             for (ci, w) in &weights[..weights_n] {
                 let c = cell_colors[*ci];
                 for k in 0..3 { acc[k] += w * c[k] as f64; }
             }
             let color = [0, 1, 2].map(|k| acc[k].clamp(0.0, 255.0) as u8);
+            verts.push((mx, my, height, color, land));
+        }
+    }
+    // Overlay surface heights sampled once, all toggles stored;
+    // view.rivers/routes/towns/labels filter at projection time.
+    let height_at = |mx: f64, my: f64| sampler.smooth(mx, my).0;
+    let mut lines = Vec::new();
+    for river in map.active_rivers() {
+        let pts: Vec<_> = river.cells.iter()
+            .filter_map(|&c| map.cells.get(c))
+            .map(|c| (c.x, c.y, height_at(c.x, c.y))).collect();
+        lines.push(GridLine { pts, color: [52, 102, 186], width: 1.4, river: true });
+    }
+    for route in map.active_routes() {
+        let mut map_pts: Vec<(f64, f64)> = Vec::new();
+        for pair in route.points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / 18.0)
+                .ceil().max(1.0) as usize;
+            for i in 0..steps {
+                let t = i as f64 / steps as f64;
+                map_pts.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        if let Some(&last) = route.points.last() { map_pts.push(last); }
+        let pts: Vec<_> = map_pts.iter()
+            .map(|&(x, y)| (x, y, height_at(x, y))).collect();
+        let color = if route.group == "searoutes" { [120, 160, 220] } else { [150, 105, 60] };
+        lines.push(GridLine { pts, color, width: 1.1, river: false });
+    }
+    let dots = map.active_burgs().map(|burg| GridDot {
+        mx: burg.x, my: burg.y, height: height_at(burg.x, burg.y),
+        capital: burg.capital,
+        label: if burg.capital { Some(burg.name.clone()) } else { None },
+    }).collect();
+    Grid3d { nx, ny, verts, lines, dots, max_m: height_metres(max_h) }
+}
+
+/// Build the projected scene for a viewport of w x h pixels.
+pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64) -> Scene {
+    if view.mode == Mode3d::CrossSection {
+        return cross_section(map, layers, view, w, h, &Sampler::new(map));
+    }
+    let grid = sample_grid(map, layers, view);
+    build_scene_with_grid(map, layers, view, w, h, &grid)
+}
+
+/// Project a cached grid (orbit/zoom/pan/light/exaggeration may
+/// change freely; the grid only depends on map content, colour
+/// mode, palette and terrain/hillshade layers).
+pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
+                             w: f64, h: f64, grid3d: &Grid3d) -> Scene {
+    let km_per_px = if map.distance_scale > 0.0 { map.distance_scale } else { 1.0 };
+    let width_km = map.width * km_per_px;
+    let height_km = map.height * km_per_px;
+    let max_m = grid3d.max_m;
+    if view.mode == Mode3d::CrossSection {
+        return cross_section(map, layers, view, w, h, &Sampler::new(map));
+    }
+    let exagg = match view.mode {
+        Mode3d::TrueScale => 1.0,
+        _ => view.exaggeration.max(0.1),
+    };
+    let z_km = |height: f64| height_metres(height) / 1000.0 * exagg;
+    let (nx, ny) = (grid3d.nx, grid3d.ny);
+    // Map-space verts -> world coords for this orbit. Globe
+    // points are computed pre-orbit here, never cached orbited.
+    let grid: Vec<Vec<([f64; 3], [u8; 3], bool)>> = (0..=ny).map(|j| {
+        (0..=nx).map(|i| {
+            let (mx, my, height, color, land) = grid3d.verts[j * (nx + 1) + i];
+            let z = z_km(height).clamp(-3.0 * exagg.max(1.0), f64::MAX);
             let p = match view.mode {
                 Mode3d::Globe => globe_view(globe_point(map, mx, my, z), view),
                 _ => [(mx - map.width / 2.0) * km_per_px,
                       (my - map.height / 2.0) * km_per_px, z],
             };
-            row.push((p, color, land));
-        }
-        grid.push(row);
-    }
+            (p, color, land)
+        }).collect()
+    }).collect();
 
     // Projection: yaw around z, pitch tilt, orthographic.
     let (sy, cy) = view.yaw.sin_cos();
@@ -405,8 +482,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     // depth + facing: on the globe, far-side points (surface
     // normal away from camera) are culled instead of drawing
     // through the Earth; segments/dots depth-sort (pass 18).
-    let surface = |mx: f64, my: f64| -> ((f64, f64), f64, bool) {
-        let (height, _, _) = sampler.smooth(mx, my);
+    let surface = |mx: f64, my: f64, height: f64| -> ((f64, f64), f64, bool) {
         let z = z_km(height).max(0.0) + if view.mode == Mode3d::TrueScale { 0.05 } else { 1.0 };
         let p = match view.mode {
             Mode3d::Globe => globe_view(globe_point(map, mx, my, z), view),
@@ -437,44 +513,21 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
                 depth: (pair[0].1 + pair[1].1) / 2.0, color, width });
         }
     };
-    if view.rivers {
-        for river in map.active_rivers() {
-            let pts: Vec<_> = river.cells.iter()
-                .filter_map(|&c| map.cells.get(c))
-                .map(|c| surface(c.x, c.y)).collect();
-            push_line(pts, [52, 102, 186], 1.4, &mut lines);
-        }
-    }
-    if view.routes {
-        for route in map.active_routes() {
-            // Subdivide long route legs so limb culling follows
-            // the surface instead of dropping whole chords.
-            let mut map_pts: Vec<(f64, f64)> = Vec::new();
-            for pair in route.points.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / 18.0)
-                    .ceil().max(1.0) as usize;
-                for i in 0..steps {
-                    let t = i as f64 / steps as f64;
-                    map_pts.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-                }
-            }
-            if let Some(&last) = route.points.last() { map_pts.push(last); }
-            let pts: Vec<_> = map_pts.iter()
-                .map(|&(x, y)| surface(x, y)).collect();
-            let color = if route.group == "searoutes" { [120, 160, 220] } else { [150, 105, 60] };
-            push_line(pts, color, 1.1, &mut lines);
-        }
+    for line in &grid3d.lines {
+        if (line.river && !view.rivers) || (!line.river && !view.routes) { continue; }
+        let pts: Vec<_> = line.pts.iter()
+            .map(|&(x, y, height)| surface(x, y, height)).collect();
+        push_line(pts, line.color, line.width, &mut lines);
     }
     lines.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
     let mut dots = Vec::new();
     if view.towns {
-        for burg in map.active_burgs() {
-            if !burg.capital && view.mode == Mode3d::Globe { continue; }
-            let (pos, depth, visible) = surface(burg.x, burg.y);
+        for dot in &grid3d.dots {
+            if !dot.capital && view.mode == Mode3d::Globe { continue; }
+            let (pos, depth, visible) = surface(dot.mx, dot.my, dot.height);
             if !visible { continue; }
-            dots.push(Dot { pos, depth, capital: burg.capital,
-                label: if view.labels && burg.capital { Some(burg.name.clone()) } else { None } });
+            dots.push(Dot { pos, depth, capital: dot.capital,
+                label: if view.labels { dot.label.clone() } else { None } });
         }
     }
     dots.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
@@ -788,6 +841,26 @@ mod tests {
             "limb tris {}", s.tris.len());
         assert!(s.tris.iter().all(|t| t.pts.iter()
             .all(|p| p.0.is_finite() && p.1.is_finite())));
+        // Cached grid re-orbited == fresh build (pass 22 split):
+        // no double rotation on the globe, same tris/readout.
+        for mode in [Mode3d::Atlas, Mode3d::Globe] {
+            let v1 = View3d { mode, ..Default::default() };
+            let grid = sample_grid(&map, Layers::default(), &v1);
+            let v2 = View3d { mode, yaw: 0.7, pitch: 0.6, zoom: 1.4,
+                exaggeration: 40.0, ..Default::default() };
+            let cached = build_scene_with_grid(&map, Layers::default(), &v2, 900.0, 700.0, &grid);
+            let fresh = build_scene(&map, Layers::default(), &v2, 900.0, 700.0);
+            assert_eq!(cached.tris.len(), fresh.tris.len(), "{mode:?} tris");
+            assert_eq!(cached.lines.len(), fresh.lines.len(), "{mode:?} lines");
+            assert_eq!(cached.dots.len(), fresh.dots.len(), "{mode:?} dots");
+            assert_eq!(cached.readout, fresh.readout);
+            for (a, b) in cached.tris.iter().zip(&fresh.tris) {
+                assert_eq!(a.color, b.color);
+                for (pa, pb) in a.pts.iter().zip(&b.pts) {
+                    assert!((pa.0 - pb.0).abs() < 1e-9 && (pa.1 - pb.1).abs() < 1e-9);
+                }
+            }
+        }
         // True scale relief must be tiny vs atlas.
         let true_view = View3d { mode: Mode3d::TrueScale, ..Default::default() };
         let s = build_scene(&map, Layers::default(), &true_view, 900.0, 700.0);
