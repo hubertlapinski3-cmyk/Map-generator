@@ -1,0 +1,6 @@
+/target
+*.map
+!tests/*.map
+!assets/*.map
+*.png
+.DS_Store

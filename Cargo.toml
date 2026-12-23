@@ -1,0 +1,16 @@
+[package]
+name = "fantasy-generator"
+version = "0.1.0"
+edition = "2021"
+description = "ARE-first fantasy map editor in pure Rust (egui), with Azgaar .map compatibility"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.37.0"
+serde_json = "1"
+delaunator = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
