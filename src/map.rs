@@ -455,7 +455,7 @@ impl MapData {
             cell.polygon = polygons[i].clone();
         }
 
-        Ok(MapData {
+        let mut map = MapData {
             name,
             version,
             width,
@@ -492,7 +492,24 @@ impl MapData {
             states_line: grid_line + 8,
             burgs_line: grid_line + 9,
             lines,
-        })
+        };
+        // Repair legacy desync instead of bricking save: dead/mismatched
+        // province refs cleared, marine biome on land -> commonest land biome.
+        map.reconcile_provinces();
+        if !map.biomes.is_empty() {
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for c in map.cells.iter().filter(|c| c.is_land() && c.biome != 0) {
+                *counts.entry(c.biome).or_default() += 1;
+            }
+            let fallback = counts.iter().max_by_key(|(_, &n)| n).map(|(&b, _)| b)
+                .unwrap_or_else(|| map.biomes.iter().find(|b| b.id != 0).map(|b| b.id).unwrap_or(0));
+            if fallback != 0 {
+                for c in &mut map.cells {
+                    if c.is_land() && c.biome == 0 { c.biome = fallback; }
+                }
+            }
+        }
+        Ok(map)
     }
 
     pub fn active_states(&self) -> impl Iterator<Item = &State> {
@@ -596,8 +613,9 @@ impl MapData {
         for c in &self.cells {
             if !self.state_is_active(c.state) { return Some(format!("cell points at removed kingdom {}", c.state)); }
             if !self.culture_is_active(c.culture) { return Some(format!("cell points at removed culture {}", c.culture)); }
-            if c.province != 0 && !self.provinces.iter().any(|p| p.id == c.province && !p.removed) {
-                return Some(format!("cell points at removed province {}", c.province));
+            if c.province != 0 && !self.provinces.iter().any(|p| p.id == c.province && !p.removed
+                && p.state == c.state && p.state != 0) {
+                return Some(format!("cell province {} does not belong to its kingdom", c.province));
             }
             if c.is_land() && c.biome == 0 && !self.biomes.is_empty() {
                 // Marine biome on land renders as ocean in Azgaar.
@@ -628,6 +646,22 @@ impl MapData {
 
     /// Paint land cells within `radius` (map units) of (x, y) into a state.
     /// Returns how many cells changed.
+    /// Province invariant: a cell's province must belong to the cell's
+    /// kingdom. Repair after any territory change (and on load, so
+    /// legacy desync is fixed instead of bricking save).
+    pub fn reconcile_provinces(&mut self) {
+        let owners: std::collections::HashMap<u32, u32> = self.provinces.iter()
+            .filter(|p| !p.removed).map(|p| (p.id, p.state)).collect();
+        for cell in &mut self.cells {
+            if cell.province != 0 {
+                match owners.get(&cell.province) {
+                    Some(&owner) if owner == cell.state && owner != 0 => {}
+                    _ => cell.province = 0,
+                }
+            }
+        }
+    }
+
     pub fn paint(&mut self, x: f64, y: f64, radius: f64, state_id: u32) -> usize {
         if !self.state_is_active(state_id) { return 0; }
         let mut changed = 0;
@@ -640,7 +674,7 @@ impl MapData {
                 changed += 1;
             }
         }
-        if changed > 0 { self.reconcile_capitals(); }
+        if changed > 0 { self.reconcile_provinces(); self.reconcile_capitals(); }
         changed
     }
 
@@ -666,6 +700,12 @@ impl MapData {
         let province_idx = self.grid_line + 21;
         if biome_idx >= lines.len() || province_idx >= lines.len() {
             return Err(MapError::Format("save aborted: biome/province record missing".into()));
+        }
+        for (name, idx) in [("biome", biome_idx), ("province", province_idx)] {
+            if csv_f64(&lines[idx]).len() != self.cells.len() {
+                return Err(MapError::Format(format!(
+                    "save aborted: pack {name} record length mismatch (layout?)")));
+            }
         }
         lines[biome_idx] = self.cells.iter().map(|c| c.biome.to_string()).collect::<Vec<_>>().join(",");
         lines[province_idx] = self.cells.iter().map(|c| c.province.to_string()).collect::<Vec<_>>().join(",");
@@ -734,7 +774,9 @@ impl MapData {
                         if let Some(o) = entry.as_object_mut() { o.remove("note"); }
                     } else { entry["note"] = Value::String(s.note.clone()); }
                     entry["provinces"] = Value::Array(self.provinces.iter()
-                        .filter(|p| !p.removed && p.state == s.id).map(|p| Value::from(p.id)).collect());
+                        .filter(|p| !p.removed && p.state == s.id
+                            && self.cells.iter().any(|c| c.province == p.id))
+                        .map(|p| Value::from(p.id)).collect());
                     if let Some(obj) = entry.as_object_mut() { obj.remove("label"); }
                     entry["formName"] = Value::String(if s.form_name.is_empty() { "Kingdom".into() } else { s.form_name.clone() });
                     let urban: f64 = self.active_burgs().filter(|b| b.state == s.id).map(|b| b.population).sum();
@@ -782,6 +824,7 @@ impl MapData {
                     "state": b.state, "culture": b.culture,
                     "capital": if b.capital {1} else {0},
 "population": b.population, "group": if b.capital {"capital"} else {"town"},
+                    "note": b.note,
                     "feature": self.cells.get(b.cell).map(|c| c.feature).unwrap_or(0),
                     "type": "Generic", "citadel": 0, "walls": 0, "shanty": 0, "temple": 0
                 });
@@ -843,8 +886,12 @@ impl MapData {
                         "color": "#888888", "name": prov.name, "formName": "Province",
                         "fullName": prov.name, "cells": 0, "area": 0, "urban": 0, "rural": 0});
                 }
+                // Only touch fullName when the name actually changed:
+                // untouched Azgaar provinces keep "Duchy of X" etc.
+                if slot["name"].as_str() != Some(prov.name.as_str()) {
+                    slot["fullName"] = Value::String(prov.name.clone());
+                }
                 slot["name"] = Value::String(prov.name.clone());
-                slot["fullName"] = Value::String(prov.name.clone());
                 slot["color"] = Value::String(format!("#{:02x}{:02x}{:02x}", prov.color[0], prov.color[1], prov.color[2]));
                 slot["state"] = Value::from(prov.state);
                 let cells = self.cells.iter().filter(|c| c.is_land() && c.province == prov.id).count();
@@ -857,11 +904,30 @@ impl MapData {
                 slot["rural"] = Value::from((self.cells.iter()
                     .filter(|c| c.is_land() && c.province == prov.id).map(|c| c.population).sum::<f64>()
                     * 1000.0).round() / 1000.0);
-                if let Some(cap) = self.active_burgs()
+                let prov_burgs: Vec<u32> = self.active_burgs()
+                    .filter(|b| self.cells.get(b.cell).map(|c| c.province) == Some(prov.id))
+                    .map(|b| b.id).collect();
+                slot["burgs"] = Value::Array(prov_burgs.iter().map(|&i| Value::from(i)).collect());
+                match self.active_burgs()
                     .filter(|b| self.cells.get(b.cell).map(|c| c.province) == Some(prov.id))
                     .max_by(|a, b| a.population.partial_cmp(&b.population).unwrap()) {
-                    slot["burg"] = Value::from(cap.id);
-                    slot["center"] = Value::from(cap.cell);
+                    Some(cap) => {
+                        slot["burg"] = Value::from(cap.id);
+                        slot["center"] = Value::from(cap.cell);
+                    }
+                    None => {
+                        slot["burg"] = Value::from(0);
+                        if let Some(o) = slot.as_object_mut() { o.remove("center"); }
+                    }
+                }
+                let pcells: Vec<&Cell> = self.cells.iter()
+                    .filter(|c| c.is_land() && c.province == prov.id).collect();
+                if pcells.is_empty() {
+                    if let Some(o) = slot.as_object_mut() { o.remove("pole"); }
+                } else {
+                    let px = pcells.iter().map(|c| c.x).sum::<f64>() / pcells.len() as f64;
+                    let py = pcells.iter().map(|c| c.y).sum::<f64>() / pcells.len() as f64;
+                    slot["pole"] = Value::Array(vec![Value::from(px.round() as i64), Value::from(py.round() as i64)]);
                 }
                 if let Some(o) = slot.as_object_mut() { o.remove("removed"); o.remove("label"); }
             }
@@ -977,18 +1043,25 @@ impl MapData {
             for f in arr.iter_mut() {
                 if f["type"].as_str() != Some("lake") { continue; }
                 if let Some(obj) = f.as_object_mut() {
-                    for k in ["river", "enteringFlux", "outCell", "closed"] {
-                        if obj.remove(k).is_some() { changed = true; }
+                    // Only strip lake data tied to a removed river; a
+                    // lake whose outlet survives keeps its record.
+                    let linked_dead = ["river", "outlet"].iter().any(|k|
+                        obj.get(*k).and_then(|v| v.as_u64())
+                            .map(|i| removed_rivers.contains(&(i as u32))).unwrap_or(false));
+                    if linked_dead {
+                        for k in ["river", "enteringFlux", "outCell", "closed"] {
+                            if obj.remove(k).is_some() { changed = true; }
+                        }
                     }
                     if let Some(inlets) = obj.get("inlets").and_then(|v| v.as_array()).cloned() {
                         let kept: Vec<Value> = inlets.into_iter()
-                            .filter(|v| v.as_u64().map(|i| alive_rivers.contains(&(i as u32))).unwrap_or(false))
+                            .filter(|v| v.as_u64().map(|i| !removed_rivers.contains(&(i as u32))).unwrap_or(false))
                             .collect();
                         if kept.is_empty() { obj.remove("inlets"); } else { obj.insert("inlets".into(), Value::Array(kept)); }
                         changed = true;
                     }
                     let outlet_dead = obj.get("outlet").and_then(|v| v.as_u64())
-                        .map(|o| !alive_rivers.contains(&(o as u32))).unwrap_or(false);
+                        .map(|o| removed_rivers.contains(&(o as u32))).unwrap_or(false);
                     if outlet_dead { obj.remove("outlet"); changed = true; }
                 }
             }
@@ -1028,9 +1101,9 @@ impl MapData {
             || check.cells.iter().zip(&self.cells).any(|(a, b)|
                 a.province != b.province || a.biome != b.biome)
             || check.burgs.iter().any(|b| self.burgs.iter().find(|o| o.id == b.id)
-                .map(|o| o.note != b.note).unwrap_or(false))
+                .map(|o| o.note.trim() != b.note.trim()).unwrap_or(false))
             || check.states.iter().any(|st| self.states.iter().find(|o| o.id == st.id)
-                .map(|o| o.note != st.note).unwrap_or(false))
+                .map(|o| o.note.trim() != st.note.trim()).unwrap_or(false))
             || check.rivers.iter().any(|r| self.rivers.iter().find(|o| o.id == r.id)
                 .map(|o| o.name != r.name || o.removed).unwrap_or(true))
             || check.routes.iter().any(|r| self.routes.iter().find(|o| o.id == r.id)
@@ -1296,7 +1369,7 @@ impl MapData {
                 }
             }
         }
-        if changed > 0 { self.reconcile_capitals(); }
+        if changed > 0 { self.reconcile_provinces(); self.reconcile_capitals(); }
         changed
     }
 
@@ -1371,6 +1444,10 @@ impl MapData {
         if let Some(s) = self.states.iter_mut().find(|s| s.id == id) {
             s.removed = true; s.capital_burg = 0; any = true;
         }
+        for p in &mut self.provinces {
+            if p.state == id && !p.removed { p.removed = true; }
+        }
+        self.reconcile_provinces();
         any
     }
 
@@ -1413,12 +1490,15 @@ impl MapData {
     /// Paint province: only inside the province's own kingdom (Azgaar
     /// provinces never cross state borders). id 0 erases.
     pub fn paint_province(&mut self, x: f64, y: f64, radius: f64, province_id: u32) -> usize {
-        if !self.province_is_active(province_id) { return 0; }
+        // Target 0 is not an eraser (deleting a province clears it);
+        // refusing avoids silent cross-kingdom erasure.
+        if province_id == 0 || !self.province_is_active(province_id) { return 0; }
         let owner = self.provinces.iter().find(|p| p.id == province_id).map(|p| p.state).unwrap_or(0);
+        if owner == 0 || !self.state_is_active(owner) { return 0; }
         let mut changed = 0;
         for cell in &mut self.cells {
             if cell.is_land() && cell.province != province_id
-                && (province_id == 0 || owner == 0 || cell.state == owner)
+                && (cell.state == owner)
                 && (cell.x - x).powi(2) + (cell.y - y).powi(2) <= radius * radius {
                 cell.province = province_id;
                 changed += 1;
@@ -1427,6 +1507,7 @@ impl MapData {
         changed
     }
     pub fn create_province(&mut self, name: String, color: [u8; 3], state: u32) -> u32 {
+        if state == 0 || !self.state_is_active(state) { return 0; }
         let id = self.provinces.iter().map(|p| p.id).max().unwrap_or(0) + 1;
         self.provinces.push(Province { id, name, color, state, removed: false });
         id
@@ -1558,13 +1639,20 @@ impl HeightmapImage {
             .map_err(|e| MapError::Format(format!("heightmap image: {e}")))?
             .to_luma8();
         let (width, height) = (img.width(), img.height());
-        if width == 0 || height == 0 {
-            return Err(MapError::Format("heightmap image is empty".into()));
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Err(MapError::Format("heightmap image empty or over 8192px".into()));
         }
         let mut heights = Vec::with_capacity((width * height) as usize);
         let mut band_counts = [0usize; 15];
         for px in img.pixels() {
-            let band = ((px[0] as f64 / 255.0) * 14.0).round() as usize;
+            // One scale everywhere: grey = height/100*255 (Azgaar's
+            // convention), nearest of the 15 bands. Export uses the
+            // same mapping, so quantize->export->import is identity,
+            // and Hubert's 15-colour files import band-for-band.
+            let h = px[0] as f64 / 255.0 * 100.0;
+            let band = HEIGHT_BANDS.iter().enumerate()
+                .min_by(|a, b| (a.1 - h).abs().partial_cmp(&(b.1 - h).abs()).unwrap())
+                .map(|(i, _)| i).unwrap_or(0);
             band_counts[band] += 1;
             heights.push(HEIGHT_BANDS[band]);
         }
@@ -2088,7 +2176,8 @@ mod tests {
         let out_png = std::env::temp_dir().join("fantasy-generator-heightmap15.png");
         hm.save_quantized_png(&out_png).unwrap();
         let re = HeightmapImage::load(&out_png).unwrap();
-        assert!(re.band_counts.iter().filter(|&&c| c > 0).count() <= 15);
+        assert_eq!(re.heights, hm.heights, "quantize->export->import must be identity");
+        assert_eq!(re.band_counts, hm.band_counts);
         // Apply to ARE at full strength: heights move, coastline locked.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
         let mut map = MapData::load(&path).unwrap();
@@ -2109,7 +2198,11 @@ mod tests {
         // Synthetic map + a lake feature whose inlet/outlet is river 1.
         let mut map = MapData::parse(&synthetic()).unwrap();
         let gl = map.grid_line;
-        map.lines[gl + 6] = "[0,{\"i\":1,\"type\":\"ocean\"},            {\"i\":2,\"type\":\"lake\",\"land\":false,\"inlets\":[1],\"outlet\":1,            \"river\":1,\"enteringFlux\":42,\"outCell\":0,\"closed\":false}]".into();
+        map.lines[gl + 6] = "[0,{\"i\":1,\"type\":\"ocean\"},\
+            {\"i\":2,\"type\":\"lake\",\"land\":false,\"inlets\":[1],\"outlet\":1,\
+            \"river\":1,\"enteringFlux\":42,\"outCell\":0,\"closed\":false},\
+            {\"i\":3,\"type\":\"lake\",\"land\":false,\"inlets\":[99],\"outlet\":99,\
+            \"river\":99,\"enteringFlux\":7,\"outCell\":0,\"closed\":true}]".into();
         assert_eq!(map.delete_river(1), 1);
         let out = std::env::temp_dir().join("fantasy-generator-lake-delete.map");
         map.save(&out).unwrap();
@@ -2121,8 +2214,44 @@ mod tests {
         for k in ["inlets", "outlet", "river", "enteringFlux", "outCell", "closed"] {
             assert!(lake.get(k).is_none(), "lake still carries {k}");
         }
+        // Second lake (outlet river 99, not deleted) keeps its record.
+        assert_eq!(feats[3]["river"], 99);
+        assert_eq!(feats[3]["enteringFlux"], 7);
         let re = MapData::load(&out).unwrap();
         assert_eq!(re.rivers.len(), 0);
+    }
+
+    #[test]
+    fn critic_pass5_regressions() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let aa = map.capitals().into_iter().find(|b| b.name == "Aa").unwrap().clone();
+        let pid = map.create_province("Testshire".into(), [1, 2, 3], aa.state);
+        assert!(map.paint_province(aa.x, aa.y, 40.0, pid) > 0);
+        // Kingdom paint over the province must clear desynced cells.
+        let other = map.active_states().find(|s| s.id != aa.state).unwrap().id;
+        assert!(map.paint(aa.x, aa.y, 40.0, other) > 0);
+        assert!(map.cells.iter().all(|c| c.province != pid || c.state == aa.state));
+        assert!(map.integrity_error().is_none(), "{:?}", map.integrity_error());
+        // Deleting a kingdom deletes its provinces.
+        let bb = map.capitals().into_iter().find(|b| b.name == "Ba").unwrap().clone();
+        let pid2 = map.create_province("Bshire".into(), [4, 5, 6], bb.state);
+        assert!(map.paint_province(bb.x, bb.y, 30.0, pid2) > 0);
+        assert!(map.delete_state(bb.state));
+        assert!(map.provinces.iter().find(|p| p.id == pid2).unwrap().removed);
+        assert!(map.cells.iter().all(|c| c.province != pid2));
+        // Province target 0 / owner 0 refused.
+        assert_eq!(map.paint_province(aa.x, aa.y, 30.0, 0), 0);
+        assert_eq!(map.create_province("Nowhere".into(), [0, 0, 0], 0), 0);
+        // New town with a note + whitespace-only kingdom note save fine.
+        let tid = map.add_burg(aa.x, aa.y, "Noteville".into()).unwrap();
+        map.burgs.iter_mut().find(|b| b.id == tid).unwrap().note = "Has a note.".into();
+        map.states.iter_mut().find(|s| s.id == aa.state).unwrap().note = " ".into();
+        let out = std::env::temp_dir().join("fantasy-generator-critic5.map");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.burgs.iter().find(|b| b.id == tid).unwrap().note, "Has a note.");
+        assert!(re.integrity_error().is_none());
     }
 
     #[test]

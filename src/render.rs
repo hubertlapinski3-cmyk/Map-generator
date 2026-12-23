@@ -315,7 +315,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         for river in map.active_rivers() {
             let raw: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
             let pts = chaikin(&raw, 2);
-            let base = river_width(river.discharge, river.length);
+            let base = river_width(river.discharge, river.width, river.length);
             let n = pts.len().max(2) as f64;
             for (i, pair) in pts.windows(2).enumerate() {
                 // Taper: hairline at source, full width at mouth.
@@ -370,8 +370,10 @@ pub fn sea_color(height: f64, lake: bool) -> [u8; 3] {
 /// River stroke radius from Azgaar discharge (parseable in every .map):
 /// sqrt scale so a 600 m3/s trunk is ~2.4x a 90 m3/s stream, not 7x.
 /// Falls back to length when discharge is missing (old files).
-pub fn river_width(discharge: f64, length: f64) -> f64 {
-    if discharge > 0.0 {
+pub fn river_width(discharge: f64, azgaar_width: f64, length: f64) -> f64 {
+    let by_discharge = if discharge > 0.0 {
         (0.55 + (discharge / 90.0).sqrt() * 0.62).clamp(0.7, 2.6)
-    } else if length > 90.0 { 1.6 } else { 1.05 }
+    } else if length > 90.0 { 1.6 } else { 1.05 };
+    // Azgaar's own mouth width (ARE: 0.03..0.22) as a floor.
+    by_discharge.max((azgaar_width * 9.0).clamp(0.0, 2.6))
 }

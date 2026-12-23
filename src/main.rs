@@ -11,6 +11,12 @@ mod render;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+fn same_path(a: &str, b: &str) -> bool {
+    let canon = |p: &str| std::fs::canonicalize(p)
+        .unwrap_or_else(|_| PathBuf::from(p));
+    canon(a) == canon(b)
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  fantasy-generator [file.map]                 open the app (optionally with a map)");
@@ -142,6 +148,7 @@ fn main() -> ExitCode {
         }
         Some("--heightmap") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else { print_usage(); return ExitCode::FAILURE; };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the source doodle"); return ExitCode::FAILURE; }
             match map::HeightmapImage::load(&PathBuf::from(inp))
                 .and_then(|hm| { let s = hm.summary(); hm.save_quantized_png(&PathBuf::from(out)).map(|_| s) }) {
                 Ok(s) => { println!("{s}\nwrote {out} (15 greys, Azgaar Image Converter ready)"); ExitCode::SUCCESS }
@@ -150,8 +157,14 @@ fn main() -> ExitCode {
         }
         Some("--apply-heightmap") => {
             let (Some(inp), Some(png), Some(out)) = (args.get(1), args.get(2), args.get(3)) else { print_usage(); return ExitCode::FAILURE; };
-            if inp == out { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
-            let strength: f64 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let strength: f64 = match args.get(4) {
+                None => 1.0,
+                Some(v) => match v.parse::<f64>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => x,
+                    _ => { eprintln!("error: strength must be a number 0..1 (got {v})"); return ExitCode::FAILURE; }
+                },
+            };
             let run = || -> Result<String, String> {
                 let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
                 let hm = map::HeightmapImage::load(&PathBuf::from(png)).map_err(|e| e.to_string())?;

@@ -130,6 +130,13 @@ fn recent_file() -> PathBuf {
     dir.join("recent.txt")
 }
 
+fn welcome_dismissed() -> bool {
+    recent_file().with_file_name("welcome-dismissed").exists()
+}
+fn dismiss_welcome() {
+    let _ = std::fs::write(recent_file().with_file_name("welcome-dismissed"), "1");
+}
+
 fn load_recent() -> Vec<PathBuf> {
     std::fs::read_to_string(recent_file())
         .map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists()).collect())
@@ -157,7 +164,7 @@ impl App {
             heightmap: None,
             heightmap_strength: 1.0,
             heightmap_texture: None,
-            show_welcome: std::env::var_os("FG_NO_WELCOME").is_none(),
+            show_welcome: std::env::var_os("FG_NO_WELCOME").is_none() && !welcome_dismissed(),
             brush: 28.0,
             height_delta: 4.0,
             hex_text: String::new(),
@@ -391,12 +398,32 @@ impl App {
         }
     }
 
+    fn revalidate_targets(&mut self) {
+        let (state_ok, first_state, prov_ok, prov_hex) = match &self.map {
+            Some(map) => (
+                self.paint_state != 0 && map.state_is_active(self.paint_state),
+                map.active_states().next().map(|s| s.id).unwrap_or(0),
+                map.province_is_active(self.paint_province),
+                map.provinces.iter().find(|p| p.id == self.paint_province)
+                    .map(|pr| format!("#{:02x}{:02x}{:02x}", pr.color[0], pr.color[1], pr.color[2])),
+            ),
+            None => return,
+        };
+        if !state_ok {
+            self.paint_state = first_state;
+            self.sync_hex();
+        }
+        if !prov_ok { self.paint_province = 0; }
+        if let Some(hex) = prov_hex { self.province_hex_text = hex; }
+    }
+
     fn do_undo(&mut self) {
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
             self.redo.push(map.snapshot());
             map.restore(&snap);
             self.dirty = true;
             self.status = "Undo".into();
+            self.revalidate_targets();
         }
     }
 
@@ -406,6 +433,7 @@ impl App {
             map.restore(&snap);
             self.dirty = true;
             self.status = "Redo".into();
+            self.revalidate_targets();
         }
     }
 
@@ -589,7 +617,14 @@ impl eframe::App for App {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
         });
         if let Some(p) = dropped.into_iter().next() {
-            self.request_open(Some(p));
+            if p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false) {
+                match HeightmapImage::load(&p) {
+                    Ok(hm) => { self.heightmap = Some(hm); self.heightmap_texture = None; }
+                    Err(e) => self.status = format!("heightmap error: {e}"),
+                }
+            } else {
+                self.request_open(Some(p));
+            }
         }
 
         // Autosave every 60s when dirty.
@@ -971,7 +1006,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         if pill(ui, "Start painting", true).clicked() {
                             self.tool = Tool::Kingdom;
-                            self.show_welcome = false;
+                            self.show_welcome = false; dismiss_welcome();
                         }
                         if pill(ui, "Open .map…", false).clicked() {
                             self.show_welcome = false;
@@ -981,7 +1016,7 @@ impl eframe::App for App {
                             self.show_welcome = false;
                             self.import_heightmap_dialog();
                         }
-                        if ui.button("Dismiss").clicked() { self.show_welcome = false; }
+                        if ui.button("Dismiss").clicked() { self.show_welcome = false; dismiss_welcome(); }
                     });
                     ui.label(egui::RichText::new("Tip: ? shows shortcuts · Tab hides chrome · Ctrl+K searches everything, notes included.").color(MUTED).small());
                 });
@@ -1014,6 +1049,14 @@ impl eframe::App for App {
                         }
                     });
                     ui.label(egui::RichText::new("Ocean bands ← → land bands").color(MUTED).small());
+                    if let Some(map) = &self.map {
+                        let img_aspect = hm.width as f64 / hm.height.max(1) as f64;
+                        let map_aspect = map.width / map.height.max(1.0);
+                        let map_land = map.land_cells() as f64 / map.cells.len().max(1) as f64;
+                        ui.label(egui::RichText::new(format!(
+                            "Image aspect {img_aspect:.2} vs map {map_aspect:.2} (stretched to fit) · image {:.0}% land vs map {:.0}% land. Colour/transparent doodles quantize by brightness — pale ocean can invert.",
+                            hm.land_fraction() * 100.0, map_land * 100.0)).color(MUTED).small());
+                    }
                 }
                 if let Some(tex) = &self.heightmap_texture {
                     let size = tex.size_vec2();
@@ -1040,16 +1083,17 @@ impl eframe::App for App {
                 }
             }
             if apply {
-                if let (Some(hm), Some(map)) = (self.heightmap.take(), &mut self.map) {
-                    self.undo.push(map.snapshot());
-                    self.redo.clear();
+                if let (Some(hm), Some(map)) = (self.heightmap.clone(), &mut self.map) {
+                    let snap = map.snapshot();
                     let (changed, clamped) = map.apply_heightmap(&hm, self.heightmap_strength as f64);
-                    self.dirty = changed > 0;
+                    if changed > 0 {
+                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                        self.dirty = true;
+                    }
                     self.terrain_cache = None;
                     self.status = format!(
-                        "Heightmap applied: {changed} grid points moved, {clamped} coastline crossings clamped (undo available)");
+                        "Heightmap applied: {changed} grid points moved, {clamped} coastline crossings clamped. Dialog stays open to tweak strength; Cancel closes. Note: climate/biomes/rivers are not recomputed.");
                 }
-                self.heightmap_texture = None;
             }
         }
         if let Some((path, auto)) = self.pending_recovery.clone() {
@@ -1087,7 +1131,7 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = if avail < 640.0 { (avail * 0.40).clamp(150.0, 252.0) } else { 252.0 };
+        let layers_h = (avail * 0.40).clamp(90.0, 252.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .max_height((avail - layers_h).max(120.0))
@@ -1105,9 +1149,11 @@ impl App {
                         }
                     }
                     for s in map.active_states().filter(|s| s.name.to_lowercase().contains(&q)
-                        || s.note.to_lowercase().contains(&q)) {
-                        if ui.button(format!("⚑ Kingdom {}", s.name)).clicked() {
+                        || s.note.to_lowercase().contains(&q)).take(6) {
+                        if ui.button(format!("⚑ Kingdom {}{}", s.name,
+                            if s.name.to_lowercase().contains(&q) { "" } else { " — note match" })).clicked() {
                             self.paint_state = s.id;
+                            self.tool = Tool::Kingdom;
                             if let Some((x, y)) = map.state_centroid(s.id) { jump = Some((x, y)); }
                         }
                     }
@@ -1118,7 +1164,7 @@ impl App {
                             jump = Some((b.x, b.y));
                         }
                     }
-                    for c in map.active_cultures().filter(|c| c.name.to_lowercase().contains(&q)) {
+                    for c in map.active_cultures().filter(|c| c.name.to_lowercase().contains(&q)).take(6) {
                         if ui.button(format!("◍ Culture {}", c.name)).clicked() {
                             self.paint_culture = c.id;
                             self.tool = Tool::Culture;
@@ -1129,11 +1175,12 @@ impl App {
                             }
                         }
                     }
-                    for pr in map.active_provinces().filter(|p| p.name.to_lowercase().contains(&q)) {
+                    for pr in map.active_provinces().filter(|p| p.name.to_lowercase().contains(&q)).take(6) {
                         if ui.button(format!("▦ Province {}", pr.name)).clicked() {
                             self.paint_province = pr.id;
                             self.tool = Tool::Province;
-                            self.layers.provinces = true; self.preset = Preset::Custom;
+                            self.layers.provinces = true; self.layers.biomes = false; self.layers.cultures = false; self.preset = Preset::Custom;
+                            self.province_hex_text = format!("#{:02x}{:02x}{:02x}", pr.color[0], pr.color[1], pr.color[2]);
                             if let Some(cell) = map.cells.iter().find(|x| x.province == pr.id) {
                                 jump = Some((cell.x, cell.y));
                             }
@@ -1346,11 +1393,16 @@ impl App {
                 if provinces.is_empty() {
                     ui.label(egui::RichText::new("No provinces yet — create one for the selected kingdom.").color(MUTED).small());
                 }
+                let prov_counts: std::collections::BTreeMap<u32, usize> = {
+                    let mut m: std::collections::BTreeMap<u32, usize> = Default::default();
+                    for c in &map.cells { if c.province != 0 { *m.entry(c.province).or_default() += 1; } }
+                    m
+                };
                 for pr in &provinces {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                         ui.painter().rect_filled(rect, 3.0, c32(pr.color));
-                        let cells = map.cells.iter().filter(|c| c.province == pr.id).count();
+                        let cells = prov_counts.get(&pr.id).copied().unwrap_or(0);
                         if ui.selectable_label(self.paint_province == pr.id,
                             format!("{} — {cells} cells", pr.name)).clicked() {
                             self.paint_province = pr.id;
@@ -1364,18 +1416,27 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.new_province_name)
                         .hint_text("New province").desired_width(130.0));
                     if ui.button("+ Create").clicked() {
+                        if self.paint_state == 0 {
+                            self.status = "Select a kingdom first — provinces belong to one".into();
+                        } else {
                         push_snapshot(&mut self.undo, &mut self.redo, map);
                         let name = if self.new_province_name.trim().is_empty() {
                             "New Province".to_string()
                         } else { self.new_province_name.trim().to_string() };
                         let palette = [[0xE0,0xB0,0x7A],[0x8F,0xC8,0x9B],[0x7A,0xB5,0xD6],[0xC2,0xA5,0xCF]];
                         let color = palette[map.provinces.len() % palette.len()];
-                        self.paint_province = map.create_province(name, color, self.paint_state);
+                        let created = map.create_province(name, color, self.paint_state);
+                        if created == 0 {
+                            self.status = "Select a kingdom first — provinces belong to one".into();
+                            return;
+                        }
+                        self.paint_province = created;
                         self.province_hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                         self.tool = Tool::Province;
                         self.layers.provinces = true; self.preset = Preset::Custom;
                         self.dirty = true;
                         self.status = "Province created — paint it inside its kingdom".into();
+                        }
                     }
                 });
                 if self.paint_province != 0 {
@@ -1754,8 +1815,7 @@ impl App {
                 Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome => {
                     if (response.dragged() || response.clicked()) && !space_pan {
                         if !self.stroke_snapshot_taken {
-                            self.undo.push(map.snapshot());
-                            self.redo.clear();
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, map.snapshot());
                             self.stroke_snapshot_taken = true;
                         }
                         let from = self.last_paint_pos.unwrap_or((mx, my));
@@ -1775,7 +1835,11 @@ impl App {
                         }
                         self.last_paint_pos = Some((mx, my));
                         if changed == 0 {
-                            self.status = "No land cells under brush (sea?)".into();
+                            self.status = if self.tool == Tool::Province && self.paint_province == 0 {
+                                "No province selected — create/select one in the inspector".into()
+                            } else if self.tool == Tool::Province {
+                                "Province paints only inside its own kingdom".into()
+                            } else { "No land cells under brush (sea?)".into() };
                         } else {
                             self.dirty = true;
                             self.status = format!("Edited {changed} cells — Undo available");
@@ -1994,6 +2058,8 @@ impl App {
             }
             for st in &map.states { st.color.hash(&mut hasher); }
             for cu in &map.cultures { cu.color.hash(&mut hasher); }
+            for pr in &map.provinces { pr.color.hash(&mut hasher); }
+            for bi in &map.biomes { bi.color.hash(&mut hasher); }
             let key = hasher.finish();
             if self.terrain_cache.as_ref().map(|(k, _)| *k) != Some(key) {
                 let mut mesh = egui::Mesh::default();
@@ -2116,7 +2182,7 @@ impl App {
                     .collect();
                 let raw: Vec<(f64, f64)> = pts.iter().map(|p| (p.x as f64, p.y as f64)).collect();
                 let smooth = crate::render::chaikin(&raw, 2);
-                let base = (crate::render::river_width(river.discharge, river.length) * 1.18) as f32;
+                let base = (crate::render::river_width(river.discharge, river.width, river.length)) as f32;
                 let n = smooth.len().max(2) as f32;
                 for (i, pair) in smooth.windows(2).enumerate() {
                     let t = i as f32 / (n - 1.0);
