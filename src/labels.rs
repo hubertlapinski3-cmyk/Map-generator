@@ -69,6 +69,36 @@ fn overlap_area(placed: &[Placed], x: f64, y: f64, w: f64, h: f64) -> f64 {
     }).sum()
 }
 
+/// Coarse land grid for label scoring: fraction of a rect (image px)
+/// sitting over water, so capital labels stay on their landmass
+/// instead of drifting west over the ocean (Velgrad/Tarnport).
+struct LandGrid { cols: usize, rows: usize, land: Vec<bool>, margin: f64, top: f64, scale: f64, mw: f64, mh: f64 }
+impl LandGrid {
+    fn new(map: &MapData, margin: f64, top: f64, scale: f64) -> LandGrid {
+        let (cols, rows) = (96usize, 144usize);
+        let mut land = vec![false; cols * rows];
+        for c in &map.cells {
+            let gx = ((c.x / map.width.max(1.0)) * cols as f64) as usize;
+            let gy = ((c.y / map.height.max(1.0)) * rows as f64) as usize;
+            if gx < cols && gy < rows && c.is_land() { land[gy * cols + gx] = true; }
+        }
+        LandGrid { cols, rows, land, margin, top, scale, mw: map.width, mh: map.height }
+    }
+    fn water_fraction(&self, cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+        let mut water = 0; let mut total = 0;
+        for fy in [-0.4, 0.0, 0.4] { for fx in [-0.45, -0.22, 0.0, 0.22, 0.45] {
+            let mx = (cx + fx * w - self.margin) / self.scale;
+            let my = (cy + fy * h - self.top) / self.scale;
+            total += 1;
+            if mx < 0.0 || my < 0.0 || mx >= self.mw || my >= self.mh { water += 1; continue; }
+            let gx = ((mx / self.mw) * self.cols as f64) as usize;
+            let gy = ((my / self.mh) * self.rows as f64) as usize;
+            if !self.land[gy.min(self.rows - 1) * self.cols + gx.min(self.cols - 1)] { water += 1; }
+        } }
+        water as f64 / total as f64
+    }
+}
+
 pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
     let Some(f) = font() else { return };
     let pt = |x: f64, y: f64| (margin + x*scale, top + y*scale);
@@ -108,7 +138,18 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
     if !layers.labels { return; }
+    let land_grid = LandGrid::new(map, margin, top, scale);
     let mut placed: Vec<Placed> = Vec::new();
+    // Capital dots are obstacles for KINGDOM labels only (VELMAR
+    // used to sit on Velgrad's dot/label); capital labels themselves
+    // must not be repelled by their own dot box.
+    let mut dot_obstacles: Vec<Placed> = Vec::new();
+    if layers.towns {
+        for b in map.active_burgs().filter(|b| b.capital) {
+            let (sx, sy) = pt(b.x, b.y);
+            dot_obstacles.push(Placed { x: sx, y: sy, w: 118.0 * scale.max(0.6), h: 58.0 * scale.max(0.6) });
+        }
+    }
     // Kingdom labels at pole/centroid, largest first, scored offsets
     // so neighbouring kingdoms do not stack (Tarnova/Qasral).
     let stats = map.state_stats();
@@ -124,9 +165,11 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             let mut best: Option<(f64,f64,f64,f64)> = None;
             for (dx,dy) in [(0.0,0.0),(0.0,-34.0),(0.0,34.0),(-58.0,0.0),(58.0,0.0),
                             (-58.0,-34.0),(58.0,-34.0),(-58.0,34.0),(58.0,34.0),
-                            (0.0,-68.0),(0.0,68.0)] {
+                            (0.0,-68.0),(0.0,68.0),(-110.0,-34.0),(110.0,-34.0),
+                            (-110.0,34.0),(110.0,34.0),(-110.0,0.0),(110.0,0.0)] {
                 let (lx,ly) = (sx+dx*scale.max(0.6), sy+dy*scale.max(0.6));
-                let overlap = overlap_area(&placed,lx,ly,w+10.0,h);
+                let overlap = overlap_area(&placed,lx,ly,w+10.0,h)
+                    + overlap_area(&dot_obstacles,lx,ly,w+10.0,h) * 8.0;
                 let score = overlap*4.0 + (dx*dx+dy*dy).sqrt()*1.5;
                 if best.map(|(bs,_,_,_)| score<bs).unwrap_or(true) {
                     best = Some((score,lx,ly,overlap));
@@ -171,6 +214,13 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             let over = (panel.0 - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - panel.2).max(0.0)
                      + (panel.1 - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - panel.3).max(0.0);
             score += over * 2.0;
+            // Stay associated with the dot: penalise labels mostly
+            // over water and far anchors, prefer the land side.
+            if b.capital {
+                score += land_grid.water_fraction(*lx, *ly, w, h) * 2600.0;
+                let dist = ((lx - sx).powi(2) + (ly - sy).powi(2)).sqrt();
+                score += (dist - w / 2.0).max(0.0) * 6.0;
+            }
             if best.map(|(bs,_,_)| score < bs).unwrap_or(true) { best = Some((score,*lx,*ly)); }
         }
         let (score, mut lx, mut ly) = best.unwrap();

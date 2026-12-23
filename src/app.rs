@@ -126,10 +126,12 @@ pub struct App {
     pointer_info: String,
     fonts_installed: bool,
     label_edit: Option<LabelEdit>,
-    /// (kind, id, original) for the inspector rename in progress:
-    /// duplicate/empty/Esc restore the original, not a prefix.
-    rename_session: Option<(String, u32, String)>,
+    /// (kind, id, original, buffer) for the inspector rename in
+    /// progress: typing edits only the buffer; commit on blur/Enter,
+    /// duplicate/empty/Esc restore the original.
+    rename_session: Option<(String, u32, String, String)>,
     duplicate_cache: Vec<String>,
+    duplicates_dismissed: bool,
 }
 
 fn recent_file() -> PathBuf {
@@ -225,6 +227,7 @@ impl App {
             label_edit: None,
             rename_session: None,
             duplicate_cache: Vec::new(),
+            duplicates_dismissed: false,
         };
         match initial {
             Some(path) => app.open(path),
@@ -250,6 +253,7 @@ impl App {
         self.autosave_path = None;
         self.duplicate_cache = self.map.as_ref()
             .map(|m| m.duplicate_names()).unwrap_or_default();
+        self.duplicates_dismissed = false;
         if let Some(map) = &self.map {
             self.paint_state = map.active_states().min_by(|a, b| a.name.cmp(&b.name)).map(|s| s.id).unwrap_or(0);
             self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
@@ -699,39 +703,48 @@ fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
     picked
 }
 
-enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String) }
-/// Inspector rename field with the same duplicate guard as creation
-/// and the Label tool: a name that collides within its kind is
-/// refused (field keeps the old name) instead of silently creating
-/// an ambiguous duplicate. Returns (gained_focus, outcome).
+enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String), Cancelled }
+/// Inspector rename field: commit-on-blur/Enter, never per-keystroke
+/// (the map, search and labels keep the old name while typing).
+/// A name colliding within its kind (towns: within its kingdom) is
+/// refused and the original restored. Esc cancels.
+/// Returns (gained_focus, outcome).
 fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str,
-                session: &mut Option<(String, u32, String)>)
+                session: &mut Option<(String, u32, String, String)>)
     -> (bool, RenameOutcome) {
-    let mut name = current.to_string();
-    let resp = ui.text_edit_singleline(&mut name);
-    if resp.gained_focus() {
-        *session = Some((kind.to_string(), id, current.to_string()));
-    }
-    let outcome = if !resp.changed() {
-        RenameOutcome::Unchanged
-    } else if name.trim().is_empty() || map.name_taken(kind, &name, id) {
-        // Restore the session original, not the typed prefix: a
-        // refused rename leaves the name exactly as it was.
-        let original = session.as_ref()
-            .filter(|(k, i, _)| k == kind && *i == id)
-            .map(|(_, _, o)| o.clone())
-            .unwrap_or_else(|| current.to_string());
-        RenameOutcome::Duplicate(original)
-    } else {
-        if session.as_ref().map(|(k, i, _)| k != kind || *i != id).unwrap_or(true) {
-            *session = Some((kind.to_string(), id, current.to_string()));
-        }
-        RenameOutcome::Accepted(name)
+    // Buffer lives in the session so it survives frames; a session
+    // for another field is replaced when this one gains focus.
+    let mut buffer = match session.as_ref() {
+        Some((k, i, _, buf)) if k == kind && *i == id => buf.clone(),
+        _ => current.to_string(),
     };
-    if resp.lost_focus() && !matches!(outcome, RenameOutcome::Duplicate(_)) {
-        *session = None;
+    let resp = ui.text_edit_singleline(&mut buffer);
+    if resp.gained_focus() {
+        *session = Some((kind.to_string(), id, current.to_string(), buffer.clone()));
+    } else if let Some((k, i, _, buf)) = session.as_mut() {
+        if k == kind && *i == id { *buf = buffer.clone(); }
     }
-    (resp.gained_focus(), outcome)
+    if !resp.lost_focus() {
+        return (resp.gained_focus(), RenameOutcome::Unchanged);
+    }
+    // Blur or Enter: commit point. Esc cancels (global handler also
+    // restores; name was never mutated while typing).
+    let original = session.as_ref()
+        .filter(|(k, i, _, _)| k == kind && *i == id)
+        .map(|(_, _, o, _)| o.clone())
+        .unwrap_or_else(|| current.to_string());
+    *session = None;
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return (false, RenameOutcome::Cancelled);
+    }
+    let name = buffer.trim().to_string();
+    if name == original {
+        (false, RenameOutcome::Unchanged)
+    } else if name.is_empty() || map.name_taken(kind, &name, id) {
+        (false, RenameOutcome::Duplicate(original))
+    } else {
+        (false, RenameOutcome::Accepted(name))
+    }
 }
 
 impl eframe::App for App {
@@ -743,10 +756,18 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
 
+        // Any modal blocks input to everything beneath it: pointer
+        // via the scrim below, keyboard (incl. Ctrl+S) gated here,
+        // drag & drop ignored. Esc still cancels the topmost modal.
+        let modal_open = self.show_welcome || self.heightmap.is_some()
+            || self.confirm_close || self.pending_open.is_some()
+            || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
+            || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
+            || self.show_help;
         // Drag & drop .map
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        let dropped: Vec<PathBuf> = if modal_open { Vec::new() } else { ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
-        });
+        }) };
         if let Some(p) = dropped.into_iter().next() {
             if p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false) {
                 match HeightmapImage::load(&p) {
@@ -792,17 +813,17 @@ impl eframe::App for App {
                 i.key_pressed(egui::Key::Tab),
             )
         });
-        if keys.0 && !typing { self.do_undo(); }
-        if keys.1 && !typing { self.do_redo(); }
-        if keys.2 { self.save(); }
-        if keys.3 && !typing { self.save_as(); }
-        if keys.4 && !typing { self.open_dialog(); }
-        if keys.5 && !typing { self.export_png(); }
-        if keys.6 && !typing { self.search_focus = true; }
-        if keys.7 && !typing { self.fit_pending = true; }
+        if keys.0 && !typing && !modal_open { self.do_undo(); }
+        if keys.1 && !typing && !modal_open { self.do_redo(); }
+        if keys.2 && !modal_open { self.save(); }
+        if keys.3 && !typing && !modal_open { self.save_as(); }
+        if keys.4 && !typing && !modal_open { self.open_dialog(); }
+        if keys.5 && !typing && !modal_open { self.export_png(); }
+        if keys.6 && !typing && !modal_open { self.search_focus = true; }
+        if keys.7 && !typing && !modal_open { self.fit_pending = true; }
         if keys.8 {
             // Esc during an inspector rename restores the original.
-            if let Some((kind, id, original)) = self.rename_session.take() {
+            if let Some((kind, id, original, _buffer)) = self.rename_session.take() {
                 if let Some(map) = &mut self.map {
                     match kind.as_str() {
                         "kingdom" => if let Some(x) = map.states.iter_mut().find(|x| x.id == id) { x.name = original; },
@@ -840,10 +861,10 @@ impl eframe::App for App {
             self.measure.clear();
             self.search.clear();
         }
-        if keys.9 && !typing {
+        if keys.9 && !typing && !modal_open {
             self.show_chrome = !self.show_chrome;
         }
-        if !typing {
+        if !typing && !modal_open {
             let tool_key = ctx.input(|i| {
                 [
                     (egui::Key::V, Tool::Select),
@@ -895,10 +916,6 @@ impl eframe::App for App {
 
         let mut canvas_rect = egui::Rect::NOTHING;
 
-        let modal_open = self.show_welcome || self.heightmap.is_some()
-            || self.confirm_close || self.pending_open.is_some()
-            || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
-            || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some();
         if self.show_chrome {
             // ---- Top bar ----
             egui::Panel::top("top").exact_size(48.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
@@ -1081,7 +1098,16 @@ impl eframe::App for App {
             });
         let _ = canvas_rect;
 
-        // ---- Modals ----
+        // ---- Modals (scrim blocks all input beneath) ----
+        if modal_open {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("modal-scrim"))
+                .fixed_pos(screen.min).order(egui::Order::Middle)
+                .show(&ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                });
+        }
         if self.show_help {
             egui::Window::new("Shortcuts").collapsible(false).resizable(false).show(&ctx, |ui| {
                 for (k, v) in [
@@ -1213,12 +1239,6 @@ impl eframe::App for App {
             let is_sample = self.path.is_none();
             // Centered modal + scrim, sans, no duplicate metrics.
             let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::unique("welcome-scrim"))
-                .fixed_pos(screen.min).order(egui::Order::Middle)
-                .show(&ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-                });
             egui::Window::new("Welcome")
                 .collapsible(false).resizable(false).title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -1252,7 +1272,7 @@ impl eframe::App for App {
                         .color(MUTED).size(12.0));
                 });
         }
-        if self.heightmap.is_some() {
+        if self.heightmap.is_some() && !self.pending_scaffold {
             let mut apply = false;
             let mut cancel = false;
             let mut export15 = false;
@@ -1309,6 +1329,15 @@ impl eframe::App for App {
                         if ui.add(btn).clicked() { self.scaffold_aspect = aspect; }
                     }
                 });
+                if let Some(hm) = &self.heightmap {
+                    let (sw, sh, warn) = self.scaffold_aspect.preview(hm);
+                    ui.label(egui::RichText::new(format!(
+                        "New map canvas: {sw:.0} x {sh:.0}")).color(MUTED).size(12.0));
+                    if let Some(w) = warn {
+                        ui.label(egui::RichText::new(format!("⚠ {w}"))
+                            .color(Color32::from_rgb(0xC9, 0x8A, 0x6B)).size(12.0));
+                    }
+                }
                 ui.horizontal(|ui| {
                     if primary(ui, "Apply to map").clicked() { apply = true; }
                     if pill(ui, "Create new map", false).clicked() { scaffold = true; }
@@ -1419,7 +1448,7 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = (avail * 0.36).clamp(90.0, 252.0);
+        let layers_h = (avail * 0.42).clamp(90.0, 252.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1547,11 +1576,15 @@ impl App {
                     map.active_states().count(), map.active_burgs().count(),
                     map.active_rivers().count(), map.active_routes().count()))
                     .color(MUTED).size(12.0));
-                let dups = &self.duplicate_cache;
-                if !dups.is_empty() {
-                    ui.label(egui::RichText::new(format!(
-                        "Duplicate names in file: {}", dups.join(", ")))
-                        .color(Color32::from_rgb(0xC9, 0x8A, 0x6B)).size(12.0));
+                if !self.duplicate_cache.is_empty() && !self.duplicates_dismissed {
+                    let text = format!("Duplicate names: {}", self.duplicate_cache.join(", "));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(text)
+                            .color(Color32::from_rgb(0xC9, 0x8A, 0x6B)).size(12.0));
+                        if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                            self.duplicates_dismissed = true;
+                        }
+                    });
                 }
                 // Kingdoms
                 section(ui, &format!("KINGDOMS — {}", map.name.to_uppercase()));
@@ -1644,7 +1677,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("Kingdom name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                     }
                 }
@@ -1787,7 +1820,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("Province name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                     }
                     ui.horizontal(|ui| {
@@ -1881,7 +1914,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("Culture name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                     }
                 }
@@ -1939,7 +1972,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("River name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                         if ui.button("Delete river").clicked() { delete = true; }
                     }
@@ -1978,7 +2011,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("Route name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                         if ui.button("Delete route").clicked() { delete = true; }
                     }
@@ -2024,7 +2057,7 @@ impl App {
                                 self.rename_session = None;
                                 self.status = format!("Town name refused (duplicate or empty) — restored '{name}'");
                             }
-                            RenameOutcome::Unchanged => {}
+                            RenameOutcome::Unchanged | RenameOutcome::Cancelled => {}
                         }
                     }
                     if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
@@ -2094,28 +2127,33 @@ impl App {
         egui::ScrollArea::vertical().id_salt("layers-scroll").max_height(layers_h)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
-            section(ui, "LAYERS");
-            let mut changed = false;
-            ui.columns(2, |cols| {
-                changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
-                changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
-                changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
-                changed |= cols[0].checkbox(&mut self.layers.cultures, "Cultures").changed();
-                changed |= cols[0].checkbox(&mut self.layers.biomes, "Biomes").changed();
-                changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
-                changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
-                changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
-                changed |= cols[1].checkbox(&mut self.layers.towns, "Towns").changed();
-                changed |= cols[1].checkbox(&mut self.layers.labels, "Labels").changed();
-                cols[1].checkbox(&mut self.layers.hillshade, "Hillshade");
-                cols[1].checkbox(&mut self.layers.contours, "Contours");
-            });
+            // Compressed so wash + Provinces + Contours sit above the
+            // fold even at 900x650: tight rows, wash slider first.
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("LAYERS").color(MUTED).size(12.0).strong());
             if self.layers.kingdoms {
                 let mut alpha = self.layers.kingdom_alpha as f32;
                 if ui.add(egui::Slider::new(&mut alpha, 0.0..=0.85).text("Kingdom wash")).changed() {
                     self.layers.kingdom_alpha = alpha as f64;
                 }
             }
+            let mut changed = false;
+            ui.columns(2, |cols| {
+                for c in cols.iter_mut() { c.spacing_mut().item_spacing.y = 2.0; }
+                changed |= cols[0].checkbox(&mut self.layers.terrain, "Terrain").changed();
+                changed |= cols[0].checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
+                changed |= cols[0].checkbox(&mut self.layers.borders, "Borders").changed();
+                changed |= cols[0].checkbox(&mut self.layers.provinces, "Provinces").changed();
+                changed |= cols[0].checkbox(&mut self.layers.cultures, "Cultures").changed();
+                changed |= cols[0].checkbox(&mut self.layers.biomes, "Biomes").changed();
+                changed |= cols[1].checkbox(&mut self.layers.rivers, "Rivers").changed();
+                changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
+                changed |= cols[1].checkbox(&mut self.layers.towns, "Towns").changed();
+                changed |= cols[1].checkbox(&mut self.layers.labels, "Labels").changed();
+                cols[1].checkbox(&mut self.layers.contours, "Contours");
+                cols[1].checkbox(&mut self.layers.hillshade, "Hillshade");
+            });
             // Wash priority is exclusive; say so instead of surprising.
             let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
                 else if self.layers.cultures { Some("Cultures wash overrides provinces/kingdoms") }
@@ -2618,6 +2656,34 @@ impl App {
             }
         }
 
+        // Coarse land grid for capital-label scoring: labels stay on
+        // their landmass instead of drifting over ocean (Velgrad /
+        // Tarnport sat west over water). Built once per frame.
+        let land_grid: Vec<bool> = {
+            let (cols, rows) = (96usize, 144usize);
+            let mut g = vec![false; cols * rows];
+            for c in &map.cells {
+                let gx = ((c.x / map.width.max(1.0)) * cols as f64) as usize;
+                let gy = ((c.y / map.height.max(1.0)) * rows as f64) as usize;
+                if gx < cols && gy < rows && c.is_land() { g[gy * cols + gx] = true; }
+            }
+            g
+        };
+        let water_fraction = |r: egui::Rect| -> f32 {
+            let (cols, rows) = (96usize, 144usize);
+            let mut water = 0; let mut total = 0;
+            for fy in [0.1f32, 0.5, 0.9] { for fx in [0.05f32, 0.27, 0.5, 0.73, 0.95] {
+                let pos = Pos2::new(r.min.x + r.width() * fx, r.min.y + r.height() * fy);
+                let (mx, my) = to_map(pos);
+                total += 1;
+                if mx < 0.0 || my < 0.0 || mx >= map.width || my >= map.height { water += 1; continue; }
+                let gx = ((mx / map.width) * cols as f64) as usize;
+                let gy = ((my / map.height) * rows as f64) as usize;
+                if !land_grid[gy.min(rows - 1) * cols + gx.min(cols - 1)] { water += 1; }
+            } }
+            water as f32 / total as f32
+        };
+
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
@@ -2633,12 +2699,14 @@ impl App {
                 + (rect.min.y - r.min.y).max(0.0) + (r.max.y - rect.max.y).max(0.0)
         };
         if self.layers.labels {
-            // Capital dots are obstacles for kingdom labels, so a
-            // kingdom name never sits under a capital marker.
+            // Capital dots (+ their label zone) are obstacles for
+            // KINGDOM labels only (VELMAR vs Velgrad); capital labels
+            // are not repelled by their own dot box.
+            let mut dot_obstacles: Vec<egui::Rect> = Vec::new();
             if self.layers.towns {
                 for b in map.active_burgs().filter(|b| b.capital) {
-                    placed.push(egui::Rect::from_center_size(
-                        to_screen(b.x, b.y), Vec2::splat(14.0)));
+                    dot_obstacles.push(egui::Rect::from_center_size(
+                        to_screen(b.x, b.y), Vec2::new(76.0, 40.0)));
                 }
             }
             // Largest kingdoms first; each label tries scored offsets
@@ -2674,8 +2742,9 @@ impl App {
                     for off in offsets {
                         let pos = base + off;
                         let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
-                        let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
-                        let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5;
+                        let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum::<f32>()
+                            + dot_obstacles.iter().map(|p| overlap_area(*p, r)).sum::<f32>() * 3.0;
+                        let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5 + water_fraction(r) * 1500.0;
                         if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
                             best = Some((score, pos, r, overlap));
                         }
@@ -2734,7 +2803,12 @@ impl App {
                             );
                             let r = egui::Rect::from_center_size(center, tsize + Vec2::new(6.0, 3.0));
                             let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
-                            let score = overlap * 4.0 + overflow(r) * 40.0 + gap;
+                            let mut score = overlap * 4.0 + overflow(r) * 40.0 + gap * 2.0;
+                            if burg.capital {
+                                // Stay associated: water + far anchors lose.
+                                score += water_fraction(r) * 6500.0;
+                                score += (center - pos).length() * 2.0;
+                            }
                             if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
                                 best = Some((score, center, r, overlap));
                             }

@@ -1157,8 +1157,10 @@ impl MapData {
     }
 
     pub fn add_burg(&mut self, x: f64, y: f64, name: String) -> Option<u32> {
-        if self.name_taken("town", &name, 0) { return None; }
         let cell = self.nearest_land_cell(x, y)?;
+        // Town names are scoped by kingdom: two kingdoms may each
+        // have a "Millford"; only a same-kingdom collision refuses.
+        if self.town_name_taken(&name, self.cells[cell].state, 0) { return None; }
         let c = &self.cells[cell];
         if (c.x - x).powi(2) + (c.y - y).powi(2) > (self.spacing * 2.5).powi(2) {
             return None; // clicked sea: do not snap across the map
@@ -1598,13 +1600,29 @@ impl MapData {
     }
     /// Duplicate-name guard (case/space-insensitive) within one kind:
     /// "kingdom" | "town" | "province" | "culture" | "river" | "route".
+    /// Town duplicate check scoped to one kingdom (state 0 =
+    /// Neutrals scope). Same name in another kingdom is fine.
+    pub fn town_name_taken(&self, name: &str, state: u32, exclude_id: u32) -> bool {
+        let norm = name.trim().to_lowercase();
+        if norm.is_empty() { return false; }
+        self.active_burgs().any(|b| b.id != exclude_id && b.state == state
+            && b.name.trim().to_lowercase() == norm)
+    }
+
     pub fn name_taken(&self, kind: &str, name: &str, exclude_id: u32) -> bool {
         let norm = name.trim().to_lowercase();
         if norm.is_empty() { return false; }
         let hit = |id: u32, n: &str| id != exclude_id && n.trim().to_lowercase() == norm;
         match kind {
             "kingdom" => self.active_states().any(|s| hit(s.id, &s.name)),
-            "town" => self.active_burgs().any(|b| hit(b.id, &b.name)),
+            // Towns scoped by kingdom: renaming burg X only collides
+            // with towns in X's own kingdom. Unknown burg (creation
+            // without a cell) cannot be scoped, so it does not block;
+            // add_burg checks with the target cell's kingdom.
+            "town" => match self.burgs.iter().find(|b| b.id == exclude_id && !b.removed) {
+                Some(b) => self.town_name_taken(name, b.state, exclude_id),
+                None => false,
+            },
             "province" => self.active_provinces().any(|p| hit(p.id, &p.name)),
             "culture" => self.active_cultures().any(|c| hit(c.id, &c.name)),
             "river" => self.active_rivers().any(|r| hit(r.id, &r.name)),
@@ -1632,7 +1650,23 @@ impl MapData {
         }
         let mut out = Vec::new();
         dups("kingdom", self.active_states().map(|s| s.name.as_str()), &mut out);
-        dups("town", self.active_burgs().map(|b| b.name.as_str()), &mut out);
+        // Towns: duplicates only within the same kingdom.
+        {
+            let mut seen: BTreeMap<(u32, String), (String, usize)> = BTreeMap::new();
+            for b in self.active_burgs() {
+                let key = (b.state, b.name.trim().to_lowercase());
+                if key.1.is_empty() { continue; }
+                let e = seen.entry(key).or_insert_with(|| (b.name.trim().to_string(), 0));
+                e.1 += 1;
+            }
+            for ((state, _), (name, count)) in seen {
+                if count > 1 {
+                    let kingdom = self.states.iter().find(|s| s.id == state)
+                        .map(|s| s.name.as_str()).unwrap_or("Neutrals");
+                    out.push(format!("town '{name}' x{count} in {kingdom}"));
+                }
+            }
+        }
         dups("province", self.active_provinces().map(|p| p.name.as_str()), &mut out);
         dups("culture", self.active_cultures().map(|c| c.name.as_str()), &mut out);
         // Rivers/routes excluded: Azgaar legitimately repeats segment
@@ -1848,6 +1882,22 @@ impl ScaffoldAspect {
                 else { ((1440.0 * a).clamp(480.0, 1440.0), 1440.0) }
             }
         }
+    }
+    /// Human preview of the scaffold canvas + a warning when the
+    /// chosen shape distorts the doodle (clamped aspect or stretch).
+    pub fn preview(self, img: &HeightmapImage) -> (f64, f64, Option<String>) {
+        let (w, h) = self.dimensions(img);
+        let img_a = img.width as f64 / img.height.max(1) as f64;
+        let out_a = w / h;
+        let warning = match self {
+            ScaffoldAspect::PreserveImage if !(1.0 / 3.0..=3.0).contains(&img_a) => Some(format!(
+                "Image aspect {img_a:.2} is extreme — canvas clamped to {w:.0}x{h:.0} (max 3:1), so the doodle will stretch.")),
+            ScaffoldAspect::PreserveImage => None,
+            _ if (out_a / img_a - 1.0).abs() > 0.05 => Some(format!(
+                "Image aspect {img_a:.2} stretched to {out_a:.2} for this shape — landforms will distort. Match image keeps proportions.")),
+            _ => None,
+        };
+        (w, h, warning)
     }
 }
 
@@ -2646,8 +2696,24 @@ mod tests {
         assert_eq!(map.create_province(" new ".into(), [1,2,3], aa_state), 0);
         let aa = map.capitals()[0].clone();
         assert!(map.add_burg(aa.x, aa.y, aa.name.clone()).is_none());
-        assert!(map.name_taken("town", &aa.name.to_lowercase(), 0));
+        // Town names scoped by kingdom: same name elsewhere is fine.
+        assert!(map.town_name_taken(&aa.name.to_lowercase(), aa.state, 0));
         assert!(!map.name_taken("town", &aa.name, aa.id));
+        let other_cap = map.capitals().into_iter().find(|b| b.state != aa.state).unwrap().clone();
+        assert!(!map.town_name_taken(&aa.name, other_cap.state, 0));
+        assert!(map.add_burg(other_cap.x, other_cap.y, aa.name.clone()).is_some(),
+            "same town name in another kingdom must be allowed");
+        assert!(map.duplicate_names().is_empty(),
+            "cross-kingdom same-name towns are not duplicates: {:?}", map.duplicate_names());
+        // Same-kingdom duplicate in a loaded file IS flagged, scoped.
+        let mut scoped = MapData::load(&path).unwrap();
+        let cap0 = scoped.capitals()[0].clone();
+        let same_state_town = scoped.active_burgs()
+            .find(|b| b.state == cap0.state && b.id != cap0.id).unwrap().id;
+        scoped.burgs.iter_mut().find(|b| b.id == same_state_town).unwrap().name = cap0.name.clone();
+        let d = scoped.duplicate_names();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].contains("in "), "scoped label names the kingdom: {d:?}");
         // Scaffold: synthetic heightmap -> blank world -> save -> reparse.
         let mut img = image::GrayImage::new(80, 120);
         for y in 0..120 { for x in 0..80 {
@@ -2688,6 +2754,22 @@ mod tests {
         assert_eq!((wide.width, wide.height), (1440.0, 720.0));
         let square = MapData::from_heightmap_aspect(&hm2, "Sq", ScaffoldAspect::Square).unwrap();
         assert_eq!((square.width, square.height), (1200.0, 1200.0));
+        // Scaffold dims preview + clamp/stretch warnings.
+        let (pw, ph, warn) = ScaffoldAspect::Landscape.preview(&hm2);
+        assert_eq!((pw, ph), (1440.0, 960.0));
+        assert!(warn.is_some(), "2:1 image into 3:2 landscape stretches");
+        let (_, _, warn) = ScaffoldAspect::PreserveImage.preview(&hm2);
+        assert!(warn.is_none(), "match-image within 3:1 needs no warning");
+        let mut img3 = image::GrayImage::new(400, 40);
+        for y in 0..40 { for x in 0..400 {
+            img3.put_pixel(x, y, image::Luma([if (50..350).contains(&x) && (10..30).contains(&y) { 170 } else { 10 }]));
+        } }
+        let mut bytes3 = Vec::new();
+        img3.write_to(&mut std::io::Cursor::new(&mut bytes3), image::ImageFormat::Png).unwrap();
+        let hm3 = HeightmapImage::from_png_bytes(&bytes3, "strip.png".into()).unwrap();
+        let (pw, ph, warn) = ScaffoldAspect::PreserveImage.preview(&hm3);
+        assert_eq!((pw, ph), (1440.0, 480.0), "extreme aspect clamps short side");
+        assert!(warn.map(|w| w.contains("clamped")).unwrap_or(false));
         // Loaded duplicates are flagged, not hidden.
         let mut dup_map = MapData::load(&path).unwrap();
         assert!(dup_map.duplicate_names().is_empty());
