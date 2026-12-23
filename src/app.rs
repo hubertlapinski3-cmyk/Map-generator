@@ -202,6 +202,89 @@ fn height_level_label(name: &str, h: f64) -> String {
     else { format!("{name} · {:.0} m deep", -m) }
 }
 
+/// Plain-language creator mode explanation (pass 38). The mode
+/// names alone ("Set level", "Flatten") meant nothing to a first
+/// user; every mode now says what dragging does and when to use it.
+fn creator_mode_help(mode: CreatorMode) -> (&'static str, &'static str) {
+    match mode {
+        CreatorMode::SetLevel => ("Paint land / sea",
+            "Drag to paint the picked height. Pick Plains or higher to make land; pick Ocean to carve sea, bays and lakes."),
+        CreatorMode::LassoFill => ("Fill an outline",
+            "Draw a closed loop and release: everything inside becomes the picked height. Fastest way to make a whole continent or island."),
+        CreatorMode::Erase => ("Erase to sea",
+            "Drag over land to sink it back under water. Use it to cut straits, fix blobs, or remove an island."),
+        CreatorMode::Raise => ("Raise ground",
+            "Each drag lifts the ground a little. Build hills and mountains gradually on land you already painted."),
+        CreatorMode::Lower => ("Lower ground",
+            "Each drag sinks the ground a little. Carve valleys and lowlands; keep dragging to go under the sea."),
+        CreatorMode::Flatten => ("Flatten to a height",
+            "Drag to level an area toward the picked height — a plateau, a plain, or a flat sea floor."),
+        CreatorMode::Smooth => ("Smooth edges",
+            "Drag to soften jagged coasts and steep steps by averaging heights with their neighbours."),
+    }
+}
+
+/// On-canvas creator journey (pass 38): where am I, what next?
+/// Pure so tests pin the step logic. Returns (step 1-4, title, body).
+/// Critic-hardened: shaping is explicit (no jump after one stroke),
+/// a kingdom must actually cover land, a capital must exist, and
+/// image ghosts get different copy from outline templates.
+#[allow(clippy::too_many_arguments)]
+fn creator_prompt(land_cells: usize, shaping_done: bool, kingdoms: usize,
+                  painted_cells: usize, towns: usize, has_capital: bool,
+                  reference: Option<(&str, bool)>, mode: CreatorMode,
+                  level_label: &str, level_is_land: bool)
+                  -> (usize, String, String) {
+    if land_cells == 0 || !shaping_done {
+        if land_cells > 0 {
+            return (1, "Shape your land".into(),
+                "Keep painting coast, hills and mountains until the land looks right. When you are happy, press “Done shaping” — then we add a country.".into());
+        }
+        if !level_is_land || mode == CreatorMode::Erase {
+            return (1, "Pick a land height first".into(),
+                format!("{level_label} is under water, so dragging would only make more sea. Pick Lowland, Plains or higher in the right panel, then drag on the water."));
+        }
+        if let Some((name, is_template)) = reference {
+            if is_template {
+                return (1, format!("Trace {name}"),
+                    format!("Paint inside the {name} outline with {level_label}, or open “Trace a photo / real outline” in the right panel and use Fill outline. Extra land outside is easy to erase."));
+            }
+            return (1, "Trace your image".into(),
+                format!("Paint over the land in your ghost image with {level_label}. Move/scale the ghost in the right panel if it sits wrong; it is never saved into the map."));
+        }
+        return (1, "Draw your first land".into(),
+            format!("Drag on the water to paint {level_label}. A few broad strokes make a continent; pick Hills or Mountains afterwards for high ground. Nothing is final — Undo and Erase to sea fix anything."));
+    }
+    if kingdoms == 0 {
+        return (2, "Give the land a country".into(),
+            "Create a kingdom, name it, and paint its territory over your land. The button below switches to the right tool.".into());
+    }
+    if painted_cells < (land_cells / 2).max(10) {
+        return (2, "Paint the country's territory".into(),
+            "The kingdom exists but covers little of your land. Paint Kingdom over the land so towns and borders know where they belong.".into());
+    }
+    if towns == 0 {
+        return (3, "Add the first town".into(),
+            "Click on land to place a town — river mouths and coasts make believable first towns.".into());
+    }
+    if !has_capital {
+        return (3, "Choose a capital".into(),
+            "Place Towns, select your main town, and make it the capital so the country has a seat.".into());
+    }
+    (4, "Make it yours".into(),
+        "The basics exist. Add rivers and roads, paint cultures and biomes, place icons, then Save. Paint Coast (K) can still reshape the coastline any time.".into())
+}
+
+/// Blank-map size presets in plain units (pass 38): people think
+/// "about Belgium / about Germany", not "960 px at 1.11 km/px".
+/// (label, plain description, width px, height px, km per px)
+const BLANK_PRESETS: [(&str, &str, f32, f32, f32); 4] = [
+    ("Belgium-sized", "a small country with sea around it · world 400 × 325 km", 800.0, 650.0, 0.5),
+    ("Germany-sized", "a large country with sea around it · world 850 × 1,020 km", 1000.0, 1200.0, 0.85),
+    ("ARE-sized region", "several kingdoms, like the sample world · world 1,066 × 1,598 km", 960.0, 1440.0, 1.11),
+    ("Continent", "many countries across a whole continent · world 4,000 × 3,000 km", 1600.0, 1200.0, 2.5),
+];
+
 pub struct App {
     map: Option<MapData>,
     path: Option<PathBuf>,
@@ -230,6 +313,11 @@ pub struct App {
     coast_stroke: Vec<(f64, f64)>,
     /// New land painted: offer climate/biome recompute (pass 34).
     creator_climate_prompt: bool,
+    /// On-canvas creator step card visible (pass 38).
+    creator_guide: bool,
+    /// Optional shaping modes disclosed in the inspector.
+    creator_shaping_done: bool,
+    pending_trace: bool,
     reference: Option<ReferenceOverlay>,
     reference_scroll_pending: bool,
     pending_reference: Option<PendingReference>,
@@ -434,15 +522,18 @@ impl App {
             creator_amount: 6.0,
             coast_stroke: Vec::new(),
             creator_climate_prompt: std::env::var_os("FG_COAST_PROMPT").is_some(),
+            creator_guide: std::env::var_os("FG_CREATOR_GUIDE").is_some(),
+            creator_shaping_done: false,
+            pending_trace: false,
             reference: None,
             reference_scroll_pending: false,
             pending_reference: None,
             show_new_blank: std::env::var_os("FG_NEW_BLANK").is_some(),
             pending_blank: false,
             blank_name: "New World".into(),
-            blank_w: 960.0,
+            blank_w: 1000.0,
             blank_h: 1200.0,
-            blank_km: 1.11,
+            blank_km: 0.85, // Germany-sized preset (pass 38)
             hex_text: String::new(),
             culture_hex_text: String::new(),
             selected_river: None,
@@ -533,6 +624,15 @@ impl App {
             Some(path) => app.open(path),
             None => app.load_sample(),
         }
+        // Unsaved-scaffold recovery from a previous session? Only on
+        // a plain launch — never interrupt an explicit file open.
+        if !had_initial {
+            let auto = untitled_autosave_path();
+            if auto.exists() {
+                app.pending_untitled_recovery = Some(auto);
+                app.show_welcome = false;
+            }
+        }
         if std::env::var("FG_DECOR").is_ok() {
             app.tool = Tool::Decor;
             if let Some(map) = &mut app.map {
@@ -554,7 +654,25 @@ impl App {
         }
         if std::env::var("FG_COAST").is_ok() {
             app.tool = Tool::Coastline;
+            app.creator_guide = true;
+            app.creator_shaping_done = true;
             app.show_welcome = false;
+        }
+        if std::env::var("FG_GERMANY_GUI").is_ok() {
+            // GUI-flow proof (pass 38): same App calls the buttons
+            // make — Germany-sized blank, Germany ghost, Fill outline.
+            app.show_welcome = false;
+            app.pending_untitled_recovery = None;
+            app.blank_name = "Germany (from scratch)".into();
+            let (_, _, w, h, km) = BLANK_PRESETS[1];
+            app.blank_w = w; app.blank_h = h; app.blank_km = km;
+            app.dirty = false;
+            app.create_blank();
+            app.place_reference_template("germany");
+            app.fill_reference_outline();
+            app.creator_guide = true;
+            app.reference_scroll_pending = false;
+            app.tool = Tool::Coastline;
         }
         if let Ok(slug) = std::env::var("FG_REFERENCE") {
             // Screenshot hook: ghost template over the sample.
@@ -585,15 +703,6 @@ impl App {
         if std::env::var("FG_MEASURE").is_ok() {
             app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
             app.tool = Tool::Measure;
-        }
-        // Unsaved-scaffold recovery from a previous session? Only on
-        // a plain launch — never interrupt an explicit file open.
-        if !had_initial {
-            let auto = untitled_autosave_path();
-            if auto.exists() {
-                app.pending_untitled_recovery = Some(auto);
-                app.show_welcome = false;
-            }
         }
         app
     }
@@ -1098,6 +1207,8 @@ impl App {
                 blend: RefBlend::Normal, source: None,
             });
             self.reference_scroll_pending = true;
+            self.creator_guide = true;
+            self.tool = Tool::Coastline;
             self.status = format!(
                 "{slug} ghost placed — scale/move/rotate it, paint over it, or Fill outline at picked level");
         }
@@ -1163,6 +1274,7 @@ impl App {
                 blend: RefBlend::Normal, source: Some(source),
             });
             self.tool = Tool::Coastline;
+            self.creator_guide = true;
             self.reference_scroll_pending = true;
             self.status = format!(
                 "Reference '{label}' ghosted — scale/move/rotate it, then paint over it (never saved/exported)");
@@ -1216,6 +1328,7 @@ impl App {
         self.label_grid_cache = None; self.scene3d_cache = None;
         self.grid3d_cache = None;
         if land > old_land { self.creator_climate_prompt = true; }
+        self.creator_guide = true;
         let label = self.reference.as_ref().map(|r| r.label.clone())
             .unwrap_or_else(|| slug.into());
         self.status = format!(
@@ -1241,6 +1354,8 @@ impl App {
                 self.after_load();
                 mark_dirty!(self); // unsaved scaffold
                 self.tool = Tool::Kingdom;
+                self.creator_guide = true;
+                self.creator_shaping_done = true;
                 // Immediate recovery copy: an unsaved scaffold has no
                 // file for the beside-the-file autosave to sit next to.
                 let auto = untitled_autosave_path();
@@ -1273,8 +1388,9 @@ impl App {
                                    &self.blank_name, self.blank_km as f64) {
             Ok(map) => {
                 self.status = format!(
-                    "Blank ocean '{}' {:.0}x{:.0} at {:.2} km/px — Paint Coast (K): pick a land level and draw your continent.",
-                    map.name, map.width, map.height, map.distance_scale);
+                    "Blank ocean '{}' — {:.0} × {:.0} km of water. Drag to draw your first land.",
+                    map.name, map.width * map.distance_scale,
+                    map.height * map.distance_scale);
                 self.map = Some(map);
                 self.creator_climate_prompt = false;
                 self.path = None;
@@ -1283,6 +1399,13 @@ impl App {
                 self.after_load();
                 mark_dirty!(self);
                 self.tool = Tool::Coastline;
+                self.creator_guide = true;
+                self.creator_shaping_done = false;
+                if self.pending_trace {
+                    self.pending_trace = false;
+                    self.reference_scroll_pending = true;
+                    self.status = "Blank ocean ready — pick Germany, Belgium, Europe or Import image in Trace (right panel), then paint over the ghost.".into();
+                }
                 self.creator_mode = CreatorMode::SetLevel;
                 self.creator_level = 4;
                 let auto = untitled_autosave_path();
@@ -2910,11 +3033,12 @@ impl App {
                     }
                     ui.add_space(8.0);
                     if choice(ui, "Trace a photo / outline",
-                              "Ghost an image or Germany/Belgium/Europe outline and paint over it (Paint Coast)") {
+                              "Start on blank water, ghost an image or Germany/Belgium/Europe outline, paint over it") {
                         self.show_welcome = false; dismiss_welcome();
-                        self.tool = Tool::Coastline;
-                        self.reference_scroll_pending = true;
-                        self.status = "Paint Coast: Import image or pick Germany/Belgium/Europe ghost, then paint over it — or drop an image file on the map".into();
+                        let (_, _, w, h, km) = BLANK_PRESETS[1];
+                        self.blank_w = w; self.blank_h = h; self.blank_km = km;
+                        self.pending_trace = true;
+                        self.show_new_blank = true;
                     }
                     ui.add_space(8.0);
                     if choice(ui, "Start blank ocean",
@@ -2946,41 +3070,69 @@ impl App {
             let mut create = false;
             let mut cancel = false;
             modal(&ctx, "modal-new-blank", "New blank ocean map", |ui| {
-                ui.set_width((screen.width() - 64.0).clamp(300.0, 400.0));
+                ui.set_width((screen.width() - 64.0).clamp(320.0, 460.0));
                 ui.label(egui::RichText::new(
                     "Empty water, no generator. You paint the coastlines and height levels; kingdoms, towns and rivers come after.")
                     .color(MUTED).size(13.0));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut self.blank_name).desired_width(220.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.blank_name).desired_width(240.0));
                 });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (label, w, h) in [("Portrait 960×1200", 960.0, 1200.0),
-                                          ("Landscape 1200×960", 1200.0, 960.0),
-                                          ("Square 1100×1100", 1100.0, 1100.0),
-                                          ("Large 1600×2000", 1600.0, 2000.0)] {
-                        if ui.selectable_label(self.blank_w == w && self.blank_h == h, label).clicked() {
-                            self.blank_w = w; self.blank_h = h;
-                        }
-                    }
-                });
-                ui.add(egui::Slider::new(&mut self.blank_w, 480.0..=2400.0).text("Width (px)"));
-                ui.add(egui::Slider::new(&mut self.blank_h, 480.0..=2400.0).text("Height (px)"));
-                ui.add(egui::Slider::new(&mut self.blank_km, 0.1..=10.0)
-                    .logarithmic(true).text("Scale (km per px)"));
-                ui.label(egui::RichText::new(format!(
-                    "World size: {:.0} × {:.0} km — ARE is 1066 × 1598 km at 1.11 km/px.",
-                    self.blank_w * self.blank_km, self.blank_h * self.blank_km))
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("HOW BIG IS YOUR WORLD?")
+                    .color(MUTED).size(12.0).strong());
+                ui.label(egui::RichText::new(
+                    "Pick by real-world feel. The whole canvas (land + sea) is the size shown; your country sits inside it.")
                     .color(MUTED).size(12.0));
+                ui.add_space(4.0);
+                for (label, desc, w, h, km) in BLANK_PRESETS {
+                    let active = self.blank_w == w && self.blank_h == h
+                        && (self.blank_km - km).abs() < 0.001;
+                    let btn = egui::Button::new(egui::RichText::new(
+                        format!("{label}\n{desc}")).size(13.0)
+                        .color(if active { TEXT } else { MUTED }))
+                        .corner_radius(CornerRadius::same(6))
+                        .fill(if active { ACTIVE_BG } else { CARD2 })
+                        .stroke(Stroke::new(1.0, if active { ACCENT2 } else { BORDER }))
+                        .min_size(Vec2::new(ui.available_width(), 44.0));
+                    if ui.add(btn).clicked() {
+                        self.blank_w = w; self.blank_h = h; self.blank_km = km;
+                    }
+                    ui.add_space(4.0);
+                }
+                let world_w = self.blank_w * self.blank_km;
+                let world_h = self.blank_h * self.blank_km;
+                let custom = !BLANK_PRESETS.iter().any(|&(_, _, w, h, km)|
+                    self.blank_w == w && self.blank_h == h
+                    && (self.blank_km - km).abs() < 0.001);
+                ui.label(egui::RichText::new(format!(
+                    "{}Your canvas: {world_w:.0} × {world_h:.0} km. For scale: Belgium is about 280 km wide, Germany about 640 km wide and 880 km tall, ARE 1,066 × 1,598 km.",
+                    if custom { "Custom size. " } else { "" }))
+                    .color(TEXT).size(12.0));
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new("Fine-tune size (optional)")
+                    .default_open(false).show(ui, |ui| {
+                    ui.label(egui::RichText::new(
+                        "Pixels are drawing detail: more pixels = finer coastlines, slower painting. Kilometres per pixel set real size: the brush slider is a radius, so brush 28 at 0.85 km/pixel paints about 48 km across. Smaller worlds above also have fewer pixels, so their coasts are a little coarser.")
+                        .color(MUTED).size(12.0));
+                    ui.add(egui::Slider::new(&mut self.blank_w, 480.0..=2400.0)
+                        .text("Detail across (pixels)"));
+                    ui.add(egui::Slider::new(&mut self.blank_h, 480.0..=2400.0)
+                        .text("Detail down (pixels)"));
+                    ui.add(egui::Slider::new(&mut self.blank_km, 0.1..=10.0)
+                        .logarithmic(true).text("Each pixel = km"));
+                    ui.label(egui::RichText::new(format!(
+                        "Result: {world_w:.0} × {world_h:.0} km of world."))
+                        .color(MUTED).size(12.0));
+                });
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if primary(ui, "Create blank ocean").clicked() { create = true; }
+                    if primary(ui, &format!("Create {world_w:.0} × {world_h:.0} km ocean")).clicked() { create = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
-            if cancel { self.show_new_blank = false; }
+            if cancel { self.show_new_blank = false; self.pending_trace = false; }
             if create { self.create_blank(); }
         }
         if self.heightmap.is_some() && !self.pending_scaffold {
@@ -3376,26 +3528,49 @@ impl App {
             };
             section(ui, tool_name);
             if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome | Tool::Coastline) {
-                ui.add(egui::Slider::new(&mut self.brush, 4.0..=140.0).text("Brush (map units)"));
+                ui.add(egui::Slider::new(&mut self.brush, 4.0..=140.0).text("Brush size"));
             }
             if self.tool == Tool::Height {
                 ui.add(egui::Slider::new(&mut self.height_delta, -12.0..=12.0).text("Raise / lower"));
                 ui.label(egui::RichText::new("Coastline is locked here — use Paint Coast (K) to create or erase land.").color(MUTED).small());
             }
             if self.tool == Tool::Coastline {
-                ui.label(egui::RichText::new(
-                    "Draw land/sea levels; rebuilds on release, Undo restores. New land joins nearest kingdom/culture.")
+                let brush_km = self.brush as f64 * 2.0
+                    * self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.0);
+                ui.label(egui::RichText::new(format!(
+                    "Brush is about {brush_km:.0} km wide. Land rebuilds when you release; Undo restores. New land joins the nearest kingdom/culture."))
                     .color(MUTED).small());
+                ui.checkbox(&mut self.creator_guide, "Show step guide on the map");
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for mode in [CreatorMode::SetLevel, CreatorMode::LassoFill, CreatorMode::Erase,
-                                 CreatorMode::Raise, CreatorMode::Lower,
-                                 CreatorMode::Flatten, CreatorMode::Smooth] {
-                        if ui.selectable_label(self.creator_mode == mode, mode.label()).clicked() {
-                            self.creator_mode = mode;
-                        }
+                ui.label(egui::RichText::new("START HERE")
+                    .color(MUTED).size(12.0).strong());
+                for mode in [CreatorMode::SetLevel, CreatorMode::LassoFill,
+                             CreatorMode::Erase] {
+                    let (title, _) = creator_mode_help(mode);
+                    if ui.selectable_label(self.creator_mode == mode, title).clicked() {
+                        self.creator_mode = mode;
                     }
-                });
+                }
+                let (_, help) = creator_mode_help(self.creator_mode);
+                ui.label(egui::RichText::new(help).color(TEXT).small());
+                ui.add_space(4.0);
+                let advanced = matches!(self.creator_mode,
+                    CreatorMode::Raise | CreatorMode::Lower
+                    | CreatorMode::Flatten | CreatorMode::Smooth);
+                egui::CollapsingHeader::new("Shape the land (optional)")
+                    .default_open(advanced)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(
+                            "For after the coastline exists: hills, valleys, plateaus, softer edges.")
+                            .color(MUTED).small());
+                        for mode in [CreatorMode::Raise, CreatorMode::Lower,
+                                     CreatorMode::Flatten, CreatorMode::Smooth] {
+                            let (title, _) = creator_mode_help(mode);
+                            if ui.selectable_label(self.creator_mode == mode, title).clicked() {
+                                self.creator_mode = mode;
+                            }
+                        }
+                    });
                 if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten | CreatorMode::LassoFill) {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("HEIGHT LEVEL").color(MUTED).size(12.0).strong());
@@ -3405,7 +3580,7 @@ impl App {
                             for &(i, (name, h)) in pair {
                                 let active = self.creator_level == i;
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(158.0, 20.0), Sense::click());
+                                    Vec2::new(148.0, 20.0), Sense::click());
                                 if active || resp.hovered() {
                                     ui.painter().rect_filled(rect, 4.0,
                                         if active { ACTIVE_BG } else { CARD2 });
@@ -3420,15 +3595,17 @@ impl App {
                                 }
                                 ui.painter().text(rect.min + Vec2::new(34.0, 10.0),
                                     egui::Align2::LEFT_CENTER,
-                                    height_level_label(name, *h),
+                                    *name,
                                     egui::FontId::proportional(12.0),
                                     if active { TEXT } else { MUTED });
                                 if resp.clicked() { self.creator_level = i; }
                             }
                         });
                     }
-                    ui.label(egui::RichText::new(
-                        "Target elevation (brush blends at edges; fill/lasso exact). Azgaar metres, depth compressed vs real ocean.")
+                    let (lname, lh) = MapData::HEIGHT_LEVELS[self.creator_level];
+                    ui.label(egui::RichText::new(format!(
+                        "Picked: {}. Brush blends at edges; fill/lasso exact. Azgaar metres, depth compressed vs real ocean.",
+                        height_level_label(lname, lh)))
                         .color(MUTED).small());
                 }
                 if matches!(self.creator_mode, CreatorMode::Raise | CreatorMode::Lower) {
@@ -3437,130 +3614,133 @@ impl App {
                 }
             if self.tool == Tool::Coastline {
                 // Reference tracing (pass 36): ghost image/template
-                // to paint over; editor-only, never saved/exported.
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new("REFERENCE TRACING").color(MUTED).size(12.0).strong());
-                ui.label(egui::RichText::new(
-                    "Ghost a photo/doodle or real outline, scale + move, paint over it. Never saved/exported.")
-                    .color(MUTED).small());
-                let mut ref_action: Option<&'static str> = None;
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Import image…").clicked() { ref_action = Some("import"); }
-                    for (slug, label) in [("germany", "Germany"), ("belgium", "Belgium"),
-                                          ("europe", "Europe")] {
-                        if ui.button(label).clicked() {
-                            ref_action = Some(match slug {
-                                "germany" => "germany", "belgium" => "belgium",
-                                _ => "europe" });
-                        }
-                    }
-                });
-                if let Some(r) = &mut self.reference {
-                    let km_w = r.width * self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.0);
-                    ui.label(egui::RichText::new(format!(
-                        "Ghost: {} · {:.0} km wide", r.label, km_w)).strong().small());
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut r.visible, "Show");
-                        ui.checkbox(&mut r.move_mode, "Move (drag map)");
-                    });
-                    ui.add(egui::Slider::new(&mut r.opacity, 0.05..=0.95).text("Opacity"));
-                    ui.add(egui::Slider::new(&mut r.rotation_deg, -180.0..=180.0)
-                        .text("Rotation (deg)"));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("-90 deg").clicked() {
-                            r.rotation_deg = (r.rotation_deg - 90.0).rem_euclid(360.0);
-                            if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
-                        }
-                        if ui.button("+90 deg").clicked() {
-                            r.rotation_deg = (r.rotation_deg + 90.0).rem_euclid(360.0);
-                            if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
-                        }
-                        if ui.button("Reset rotation").clicked() { r.rotation_deg = 0.0; }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("Blend:").color(MUTED).small());
-                        for b in [RefBlend::Normal, RefBlend::Multiply, RefBlend::Screen] {
-                            if ui.selectable_label(r.blend == b, b.label()).clicked()
-                                && r.blend != b {
-                                r.blend = b; ref_action = Some("blend");
-                            }
-                        }
-                    });
+                egui::CollapsingHeader::new("Trace a photo / real outline (optional)")
+                    .default_open(self.reference.is_some())
+                    .show(ui, |ui| {
+                    ui.label(egui::RichText::new("REFERENCE TRACING").color(MUTED).size(12.0).strong());
                     ui.label(egui::RichText::new(
-                        "Move: drag with Move on, or arrow keys nudge ghost (Shift = coarse). Drop an image file on the map to trace it.")
+                        "Ghost a photo/doodle or real outline, scale + move, paint over it. Never saved/exported.")
                         .color(MUTED).small());
-                    let max_w = self.map.as_ref().map(|m| (m.width * 2.0) as f32).unwrap_or(2000.0);
-                    let mut w = r.width as f32;
-                    if ui.add(egui::Slider::new(&mut w, 40.0..=max_w).text("Width (map units)")).changed() {
-                        r.width = w as f64;
-                    }
+                    let mut ref_action: Option<&'static str> = None;
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Centre").clicked() { ref_action = Some("centre"); }
-                        if ui.button("Fit width").clicked() { ref_action = Some("fit"); }
-                        if matches!(r.kind, ReferenceKind::Template(_)) {
-                            let (lname, lh) = MapData::HEIGHT_LEVELS[self.creator_level];
-                            let verb = if lh >= 20.0 { "Fill" } else { "Carve" };
-                            if ui.add_enabled(r.visible, egui::Button::new(format!(
-                                "{verb} outline to {}", height_level_label(lname, lh)))).clicked() {
-                                ref_action = Some("fill");
+                        if ui.button("Import image…").clicked() { ref_action = Some("import"); }
+                        for (slug, label) in [("germany", "Germany"), ("belgium", "Belgium"),
+                                              ("europe", "Europe")] {
+                            if ui.button(label).clicked() {
+                                ref_action = Some(match slug {
+                                    "germany" => "germany", "belgium" => "belgium",
+                                    _ => "europe" });
                             }
-                            if ui.button("True scale").clicked() { ref_action = Some("true"); }
                         }
-                        if ui.button("Remove reference").clicked() { ref_action = Some("remove"); }
                     });
-                    if matches!(r.kind, ReferenceKind::Template(_)) {
+                    if let Some(r) = &mut self.reference {
+                        let km_w = r.width * self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.0);
+                        ui.label(egui::RichText::new(format!(
+                            "Ghost: {} · {:.0} km wide", r.label, km_w)).strong().small());
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut r.visible, "Show");
+                            ui.checkbox(&mut r.move_mode, "Move (drag map)");
+                        });
+                        ui.add(egui::Slider::new(&mut r.opacity, 0.05..=0.95).text("Opacity"));
+                        ui.add(egui::Slider::new(&mut r.rotation_deg, -180.0..=180.0)
+                            .text("Rotation (deg)"));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("-90 deg").clicked() {
+                                r.rotation_deg = (r.rotation_deg - 90.0).rem_euclid(360.0);
+                                if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
+                            }
+                            if ui.button("+90 deg").clicked() {
+                                r.rotation_deg = (r.rotation_deg + 90.0).rem_euclid(360.0);
+                                if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
+                            }
+                            if ui.button("Reset rotation").clicked() { r.rotation_deg = 0.0; }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Blend:").color(MUTED).small());
+                            for b in [RefBlend::Normal, RefBlend::Multiply, RefBlend::Screen] {
+                                if ui.selectable_label(r.blend == b, b.label()).clicked()
+                                    && r.blend != b {
+                                    r.blend = b; ref_action = Some("blend");
+                                }
+                            }
+                        });
                         ui.label(egui::RichText::new(
-                            "Fill flattens EVERYTHING inside the ghost to the picked level (existing terrain/towns inside may drop); land outside stays. Undoable. Or paint over it by hand.")
+                            "Move: drag with Move on, or arrow keys nudge ghost (Shift = coarse). Drop an image file on the map to trace it.")
                             .color(MUTED).small());
-                    }
-                }
-                match ref_action {
-                    Some("import") => self.import_reference_image(ui.ctx()),
-                    Some(slug @ ("germany" | "belgium" | "europe")) =>
-                        self.request_reference_template(slug),
-                    Some("blend") => self.refresh_reference_texture(ui.ctx()),
-                    Some("centre") => {
-                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
-                            r.centre = (map.width / 2.0, map.height / 2.0);
+                        let max_w = self.map.as_ref().map(|m| (m.width * 2.0) as f32).unwrap_or(2000.0);
+                        let mut w = r.width as f32;
+                        if ui.add(egui::Slider::new(&mut w, 40.0..=max_w).text("Ghost width")).changed() {
+                            r.width = w as f64;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Centre").clicked() { ref_action = Some("centre"); }
+                            if ui.button("Fit width").clicked() { ref_action = Some("fit"); }
+                            if matches!(r.kind, ReferenceKind::Template(_)) {
+                                let (lname, lh) = MapData::HEIGHT_LEVELS[self.creator_level];
+                                let verb = if lh >= 20.0 { "Fill" } else { "Carve" };
+                                if ui.add_enabled(r.visible, egui::Button::new(format!(
+                                    "{verb} outline to {}", height_level_label(lname, lh)))).clicked() {
+                                    ref_action = Some("fill");
+                                }
+                                if ui.button("True scale").clicked() { ref_action = Some("true"); }
+                            }
+                            if ui.button("Remove reference").clicked() { ref_action = Some("remove"); }
+                        });
+                        if matches!(r.kind, ReferenceKind::Template(_)) {
+                            ui.label(egui::RichText::new(
+                                "Fill flattens EVERYTHING inside the ghost to the picked level (existing terrain/towns inside may drop); land outside stays. Undoable. Or paint over it by hand.")
+                                .color(MUTED).small());
                         }
                     }
-                    Some("fit") => {
-                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
-                            r.width = reference_fit_width(map.width, map.height, r.aspect, 0.92);
-                            r.centre = (map.width / 2.0, map.height / 2.0);
+                    match ref_action {
+                        Some("import") => self.import_reference_image(ui.ctx()),
+                        Some(slug @ ("germany" | "belgium" | "europe")) =>
+                            self.request_reference_template(slug),
+                        Some("blend") => self.refresh_reference_texture(ui.ctx()),
+                        Some("centre") => {
+                            if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                                r.centre = (map.width / 2.0, map.height / 2.0);
+                            }
                         }
-                    }
-                    Some("remove") => {
-                        self.reference = None;
-                        self.status = "Reference removed (map unchanged)".into();
-                    }
-                    Some("fill") => self.fill_reference_outline(),
-                    Some("true") => {
-                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
-                            if let ReferenceKind::Template(slug) = r.kind {
-                                if let Some(region) = crate::earth::region(slug) {
-                                    let (bw, _) = crate::earth::region_extent_km(region);
-                                    // bbox width incl. islands:
-                                    let polys = crate::earth::region_tris(region);
-                                    let (mut x0, mut x1) = (f64::MAX, f64::MIN);
-                                    for &(x, _) in polys.iter().flat_map(|(p, _)| p.iter()) {
-                                        x0 = x0.min(x); x1 = x1.max(x);
+                        Some("fit") => {
+                            if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                                r.width = reference_fit_width(map.width, map.height, r.aspect, 0.92);
+                                r.centre = (map.width / 2.0, map.height / 2.0);
+                            }
+                        }
+                        Some("remove") => {
+                            self.reference = None;
+                            self.status = "Reference removed (map unchanged)".into();
+                        }
+                        Some("fill") => self.fill_reference_outline(),
+                        Some("true") => {
+                            if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                                if let ReferenceKind::Template(slug) = r.kind {
+                                    if let Some(region) = crate::earth::region(slug) {
+                                        let (bw, _) = crate::earth::region_extent_km(region);
+                                        // bbox width incl. islands:
+                                        let polys = crate::earth::region_tris(region);
+                                        let (mut x0, mut x1) = (f64::MAX, f64::MIN);
+                                        for &(x, _) in polys.iter().flat_map(|(p, _)| p.iter()) {
+                                            x0 = x0.min(x); x1 = x1.max(x);
+                                        }
+                                        let _ = bw;
+                                        r.width = (x1 - x0) / map.distance_scale.max(0.01);
+                                        self.status = format!(
+                                            "Ghost at true scale: {:.0} km wide on this map", x1 - x0);
                                     }
-                                    let _ = bw;
-                                    r.width = (x1 - x0) / map.distance_scale.max(0.01);
-                                    self.status = format!(
-                                        "Ghost at true scale: {:.0} km wide on this map", x1 - x0);
                                 }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
+                    });
             }
             if self.tool == Tool::Coastline {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(
-                    "Lasso fill: draw a closed outline, release to flatten everything inside to the picked level (sea level erases it; Esc cancels). Erase to sea: brush land back to ocean.\nNext steps: 1 Paint Kingdom (create one in the inspector) · 2 Place Towns · 3 Edit Rivers / Routes · 4 Paint Culture/Biome.")
+                    "The step guide on the map shows what comes next: country, towns, then rivers and roads.")
                     .color(MUTED).small());
                 if self.creator_climate_prompt {
                     ui.add_space(8.0);
@@ -6854,6 +7034,94 @@ impl App {
                     egui::FontId::proportional(12.0), TEXT);
             }
         }
+        // On-canvas creator step guide (pass 38): the prompt lives
+        // where the work happens, not buried in the inspector.
+        if self.creator_guide && !self.show_welcome && !self.show_new_blank
+            && self.heightmap.is_none() {
+            let (lname, lh) = MapData::HEIGHT_LEVELS[self.creator_level];
+            let painted = map.cells.iter()
+                .filter(|c| c.is_land() && c.state != 0).count();
+            let (step, title, body) = creator_prompt(
+                map.land_cells(), self.creator_shaping_done,
+                map.active_states().count(), painted,
+                map.active_burgs().count(),
+                map.active_burgs().any(|b| b.capital),
+                self.reference.as_ref().filter(|r| r.visible)
+                    .map(|r| (r.label.as_str(),
+                              matches!(r.kind, ReferenceKind::Template(_)))),
+                self.creator_mode, &height_level_label(lname, lh), lh >= 20.0);
+            let land_now = map.land_cells();
+            let guide_w = (rect.width() - 24.0).clamp(220.0, 360.0);
+            let guide_pos = rect.min + Vec2::new(12.0,
+                if self.layers.legend { 190.0 } else { 12.0 });
+            let mut hide = false;
+            let mut guide_action: Option<&'static str> = None;
+            egui::Area::new(egui::Id::new("creator-step-guide"))
+                .fixed_pos(guide_pos)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(16, 18, 22, 232))
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(guide_w - 24.0);
+                            ui.horizontal(|ui| {
+                                for (i, label) in ["1 Land", "2 Country",
+                                                   "3 Towns", "4 Rivers"].iter().enumerate() {
+                                    let active = step == i + 1;
+                                    let done = step > i + 1;
+                                    ui.label(egui::RichText::new(*label)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if active { ACCENT }
+                                               else if done { ACCENT2 }
+                                               else { MUTED }));
+                                    if i < 3 {
+                                        ui.label(egui::RichText::new("›")
+                                            .color(MUTED).size(12.0));
+                                    }
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(
+                                    egui::Align::Center), |ui| {
+                                    if ui.small_button("Hide").clicked() {
+                                        hide = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(&title)
+                                .strong().size(15.0).color(TEXT));
+                            ui.label(egui::RichText::new(&body)
+                                .size(13.0).color(MUTED));
+                            ui.add_space(6.0);
+                            let action = match step {
+                                1 if land_now > 0 => Some(("done", "Done shaping > add a country")),
+                                2 => Some(("kingdom", "Paint Kingdom >")),
+                                3 => Some(("towns", "Place Towns >")),
+                                4 => Some(("rivers", "Edit Rivers >")),
+                                _ => None,
+                            };
+                            if let Some((id, label)) = action {
+                                if ui.button(label).clicked() {
+                                    guide_action = Some(id);
+                                }
+                            }
+                        });
+                });
+            if hide { self.creator_guide = false; }
+            match guide_action {
+                Some("done") => {
+                    self.creator_shaping_done = true;
+                    self.tool = Tool::Kingdom;
+                }
+                Some("kingdom") => self.tool = Tool::Kingdom,
+                Some("towns") => self.tool = Tool::Towns,
+                Some("rivers") => self.tool = Tool::River,
+                _ => {}
+            }
+        }
         // Compass + scale + zoom pill
         let compass = Pos2::new(rect.max.x - 28.0, rect.min.y + 36.0);
         painter.circle_stroke(compass, 16.0, Stroke::new(1.0, Color32::from_gray(80)));
@@ -7009,6 +7277,81 @@ mod tests {
     /// Esc closes exactly one layer, delete-kingdom initial focus
     /// lands on Cancel (Enter keeps the kingdom), Tab stays in
     /// the modal, ? toggles help open and closed.
+    #[test]
+    fn creator_guide_steps_modes_presets_and_germany_gui_flow() {
+        // Mode explanations: every mode, plain outcome language.
+        for mode in [CreatorMode::SetLevel, CreatorMode::LassoFill,
+                     CreatorMode::Erase, CreatorMode::Raise,
+                     CreatorMode::Lower, CreatorMode::Flatten,
+                     CreatorMode::Smooth] {
+            let (title, help) = creator_mode_help(mode);
+            assert!(!title.is_empty() && help.len() > 40, "{mode:?}");
+        }
+        // Step table incl. critic traps.
+        let p = |land, done, k, painted, towns, cap, reference, mode, land_level|
+            creator_prompt(land, done, k, painted, towns, cap, reference,
+                           mode, "Plains · 196 m", land_level);
+        assert_eq!(p(0,false,0,0,0,false,None,CreatorMode::SetLevel,true).0, 1);
+        assert!(p(0,false,0,0,0,false,None,CreatorMode::SetLevel,false)
+            .1.contains("land height"));
+        assert!(p(0,false,0,0,0,false,Some(("photo.png",false)),
+                   CreatorMode::SetLevel,true).2.contains("ghost image"));
+        assert!(p(0,false,0,0,0,false,Some(("Germany",true)),
+                   CreatorMode::SetLevel,true).2.contains("Fill outline"));
+        // One stroke does not advance past shaping.
+        assert_eq!(p(50,false,0,0,0,false,None,CreatorMode::SetLevel,true).0, 1);
+        assert_eq!(p(500,true,0,0,0,false,None,CreatorMode::SetLevel,true).0, 2);
+        // Kingdom existing but unpainted stays step 2.
+        assert_eq!(p(500,true,1,0,0,false,None,CreatorMode::SetLevel,true).0, 2);
+        assert_eq!(p(500,true,1,400,0,false,None,CreatorMode::SetLevel,true).0, 3);
+        // Town without capital stays step 3.
+        assert_eq!(p(500,true,1,400,1,false,None,CreatorMode::SetLevel,true).0, 3);
+        assert_eq!(p(500,true,1,400,1,true,None,CreatorMode::SetLevel,true).0, 4);
+        // Presets honest km; Germany canvas leaves sea margin.
+        for (_, _, w, h, km) in BLANK_PRESETS {
+            assert!(w * km > 300.0 && h * km > 300.0);
+        }
+        let (_, _, w, h, km) = BLANK_PRESETS[1];
+        assert!((w * km - 850.0).abs() < 1.0 && (h * km - 1020.0).abs() < 1.0);
+        assert!(w * km > 640.0 + 100.0 && h * km > 880.0 + 100.0,
+            "Germany preset must leave sea margin");
+        // GUI flow via the same App calls the buttons make:
+        // Germany-sized blank -> Germany ghost -> Fill outline.
+        let mut app = App::new(None);
+        app.show_welcome = false;
+        app.pending_untitled_recovery = None;
+        app.blank_name = "Germany (from scratch)".into();
+        app.blank_w = w; app.blank_h = h; app.blank_km = km;
+        app.dirty = false;
+        app.create_blank();
+        assert!(app.creator_guide && !app.creator_shaping_done);
+        assert_eq!(app.map.as_ref().unwrap().land_cells(), 0);
+        assert_eq!(app.map.as_ref().unwrap().active_states().count(), 0,
+            "no ARE remnants on blank canvas");
+        app.place_reference_template("germany");
+        assert_eq!(app.tool, Tool::Coastline);
+        app.fill_reference_outline();
+        let map = app.map.as_ref().unwrap();
+        assert!(map.land_cells() > 200, "Germany land {}", map.land_cells());
+        assert_eq!(map.active_states().count(), 0);
+        // Still shaping until user says done, then step 2.
+        assert_eq!(creator_prompt(map.land_cells(), app.creator_shaping_done,
+            0, 0, 0, false, Some(("Germany", true)),
+            CreatorMode::SetLevel, "Plains · 196 m", true).0, 1);
+        app.creator_shaping_done = true;
+        assert_eq!(creator_prompt(map.land_cells(), true,
+            0, 0, 0, false, None,
+            CreatorMode::SetLevel, "Plains · 196 m", true).0, 2);
+        // Synthetic UI frame renders guide without panic.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            focused: true, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.ui_inner(ui));
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn reference_rotation_blend_nudge_and_replace_confirm() {
         // Rotation: 90° about centre maps east -> south (y down).

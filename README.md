@@ -46,11 +46,15 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![Paint Coast creator](docs/gui-coast.png)
 
+![Germany created in the GUI flow](docs/gui-germany-creator.png)
+
+![New blank ocean: Belgium/Germany/ARE/continent presets](docs/gui-new-blank.png)
+
 ![Reference tracing ghost](docs/gui-reference.png)
 
 ![Welcome: doodle, trace, blank ocean, ARE](docs/gui-welcome.png)
 
-Working now (v0.37, pass 37 — reference polish: EXIF auto-orient for phone doodle photos, blend modes (Normal / Multiply paper-clear / Screen black-clear), rotation slider + ±90°, drag-drop an image onto the map to trace it (PNG traces in Paint Coast, heightmap elsewhere), arrow-key ghost nudge (Shift coarse), replace-ghost confirmation, height-level picker moved above reference tracing, welcome "Trace a photo / outline" entry; pass 36 — reference tracing in Paint Coast: import a photo/doodle (PNG/JPG/WebP) or ghost Germany/Belgium/Europe outlines, opacity/scale/move, paint over it or snap-fill the outline at the picked height level, remove reference (editor-only, never saved/exported); height levels labelled in Azgaar metres/depth (Plains 196 m, Ocean 75 m deep); pass 35 — outsider remainder: deterministic parser
+Working now (v0.38, pass 38 — outsider creator remainder: on-canvas step guide (1 Land > 2 Country > 3 Towns > 4 Rivers, explicit Done shaping, action buttons, Hide/reopen), progressive Paint Coast disclosure (Start here: Paint land/sea, Fill an outline, Erase to sea, each explained; Shape the land optional: Raise/Lower/Flatten/Smooth; Trace optional), blank dialog plain units with Belgium/Germany/ARE/continent presets (Germany canvas 850×1,020 km, sea margin), welcome Trace starts on blank water not over ARE, GUI Germany proof screenshot docs/gui-germany-creator.png via synthetic App flow; pass 37 — reference polish: EXIF auto-orient for phone doodle photos, blend modes (Normal / Multiply paper-clear / Screen black-clear), rotation slider + ±90°, drag-drop an image onto the map to trace it (PNG traces in Paint Coast, heightmap elsewhere), arrow-key ghost nudge (Shift coarse), replace-ghost confirmation, height-level picker moved above reference tracing, welcome "Trace a photo / outline" entry; pass 36 — reference tracing in Paint Coast: import a photo/doodle (PNG/JPG/WebP) or ghost Germany/Belgium/Europe outlines, opacity/scale/move, paint over it or snap-fill the outline at the picked height level, remove reference (editor-only, never saved/exported); height levels labelled in Azgaar metres/depth (Plains 196 m, Ocean 75 m deep); pass 35 — outsider remainder: deterministic parser
 mutation fuzz (2,400 seeded corruptions, never panic) + synthetic Azgaar
 variant corpus (BOM/CRLF/unknown fields preserved/hostile headers),
 shareable map bundle zip (`.map` + decor sidecar + README, GUI menu +
