@@ -95,6 +95,63 @@ struct LabelEdit {
     focus: bool,
 }
 
+/// Reference tracing overlay (pass 36): a ghost image or real
+/// outline template the creator paints over. Editor-only — never
+/// saved into the .map, never exported.
+enum ReferenceKind { Image, Template(&'static str) }
+struct ReferenceOverlay {
+    label: String,
+    kind: ReferenceKind,
+    centre: (f64, f64),
+    /// Width in map units (height follows image/outline aspect).
+    width: f64,
+    opacity: f32,
+    visible: bool,
+    move_mode: bool,
+    aspect: f64, // width / height
+    texture: Option<egui::TextureHandle>,
+}
+/// Template outline polygons transformed into map coords: bbox
+/// centred on `centre`, bbox width = `width` map units.
+fn reference_template_polys(slug: &str, centre: (f64, f64), width: f64)
+    -> Vec<Vec<(f64, f64)>> {
+    let Some(region) = crate::earth::region(slug) else { return Vec::new() };
+    let polys: Vec<&Vec<(f64, f64)>> = crate::earth::region_tris(region)
+        .iter().map(|(poly, _)| poly).collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &(x, y) in polys.iter().flat_map(|p| p.iter()) {
+        x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+    }
+    let scale = width / (x1 - x0).max(1.0);
+    let (bcx, bcy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    polys.iter().map(|poly| poly.iter()
+        .map(|&(x, y)| (centre.0 + (x - bcx) * scale, centre.1 - (y - bcy) * scale))
+        .collect()).collect()
+}
+fn reference_template_aspect(slug: &str) -> f64 {
+    let polys = reference_template_polys(slug, (0.0, 0.0), 1000.0);
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &(x, y) in polys.iter().flatten() {
+        x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+    }
+    if polys.is_empty() { 1.0 } else { ((x1 - x0) / (y1 - y0).max(1.0)).clamp(0.1, 10.0) }
+}
+/// Width fitting inside 80% of both map dimensions.
+fn reference_fit_width(map_w: f64, map_h: f64, aspect: f64, frac: f64) -> f64 {
+    (map_w * frac).min(map_h * frac * aspect.max(0.01))
+}
+/// Height legend label: Azgaar metres, depth below sea.
+fn height_level_label(name: &str, h: f64) -> String {
+    let m = crate::view3d::height_metres(h);
+    if h >= 20.0 {
+        let v = m.round() as i64;
+        let txt = if v >= 1000 { format!("{},{}", v / 1000, format!("{:03}", v % 1000)) }
+            else { v.to_string() };
+        format!("{name} · {txt} m")
+    }
+    else { format!("{name} · {:.0} m deep", -m) }
+}
+
 pub struct App {
     map: Option<MapData>,
     path: Option<PathBuf>,
@@ -123,6 +180,8 @@ pub struct App {
     coast_stroke: Vec<(f64, f64)>,
     /// New land painted: offer climate/biome recompute (pass 34).
     creator_climate_prompt: bool,
+    reference: Option<ReferenceOverlay>,
+    reference_scroll_pending: bool,
     show_new_blank: bool,
     pending_blank: bool,
     blank_name: String,
@@ -324,6 +383,8 @@ impl App {
             creator_amount: 6.0,
             coast_stroke: Vec::new(),
             creator_climate_prompt: std::env::var_os("FG_COAST_PROMPT").is_some(),
+            reference: None,
+            reference_scroll_pending: false,
             show_new_blank: std::env::var_os("FG_NEW_BLANK").is_some(),
             pending_blank: false,
             blank_name: "New World".into(),
@@ -443,6 +504,26 @@ impl App {
             app.tool = Tool::Coastline;
             app.show_welcome = false;
         }
+        if let Ok(slug) = std::env::var("FG_REFERENCE") {
+            // Screenshot hook: ghost template over the sample.
+            let slug: &'static str = match slug.as_str() {
+                "belgium" => "belgium", "europe" => "europe", _ => "germany",
+            };
+            app.tool = Tool::Coastline;
+            app.show_welcome = false;
+            app.reference_scroll_pending = true;
+            if let Some(map) = &app.map {
+                app.reference = Some(ReferenceOverlay {
+                    label: crate::earth::region(slug).map(|r| r.name.into())
+                        .unwrap_or_else(|| slug.into()),
+                    kind: ReferenceKind::Template(slug),
+                    centre: (map.width / 2.0, map.height / 2.0),
+                    width: reference_fit_width(map.width, map.height, reference_template_aspect(slug), 0.8), opacity: 0.45, visible: true,
+                    move_mode: false, aspect: reference_template_aspect(slug),
+                    texture: None,
+                });
+            }
+        }
         if std::env::var("FG_MEASURE").is_ok() {
             app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
             app.tool = Tool::Measure;
@@ -463,6 +544,7 @@ impl App {
         self.map_generation = self.map_generation.wrapping_add(1);
         self.label_edit = None;
         self.rename_session = None;
+        self.reference = None; // ghost belonged to previous map
         // A newly loaded map does not own the untitled recovery file;
         // saving it must not delete another world's autosave.
         self.autosave_path = None;
@@ -920,6 +1002,109 @@ impl App {
         }
     }
 
+
+    /// Import a reference image to trace over (pass 36). Decoded
+    /// locally, downscaled for the GPU; never saved/exported.
+    fn import_reference_image(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Reference image", &["png", "jpg", "jpeg", "webp"])
+            .pick_file() else { return };
+        // Header check + decode limits first (critic: hostile/huge
+        // image must not freeze/OOM the UI thread).
+        let dims = image::ImageReader::open(&path)
+            .map_err(image::ImageError::from)
+            .and_then(|r| r.with_guessed_format().map_err(image::ImageError::from))
+            .and_then(|r| r.into_dimensions());
+        match dims {
+            Ok((w, h)) if w > 12_000 || h > 12_000
+                || (w as u64) * (h as u64) > 60_000_000 => {
+                self.status = format!(
+                    "reference image too large ({w}x{h}) — resize under 12000px / 60MP");
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => { self.status = format!("reference image error: {e}"); return; }
+        }
+        let mut reader = match image::ImageReader::open(&path)
+            .and_then(|r| r.with_guessed_format()) {
+            Ok(r) => r,
+            Err(e) => { self.status = format!("reference image error: {e}"); return; }
+        };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(12_000);
+        limits.max_image_height = Some(12_000);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits);
+        let img = match reader.decode() {
+            Ok(i) => i,
+            Err(e) => { self.status = format!("reference image error: {e}"); return; }
+        };
+        let img = img.thumbnail(1600, 1600).to_rgba8();
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 { self.status = "reference image is empty".into(); return; }
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize], img.as_raw());
+        let texture = ctx.load_texture("reference-tracing", color,
+            egui::TextureOptions::LINEAR);
+        let label = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "reference image".into());
+        if let Some(map) = &self.map {
+            self.reference = Some(ReferenceOverlay {
+                label: label.clone(), kind: ReferenceKind::Image,
+                centre: (map.width / 2.0, map.height / 2.0),
+                width: reference_fit_width(map.width, map.height, w as f64 / h as f64, 0.85), opacity: 0.45, visible: true,
+                move_mode: false, aspect: w as f64 / h as f64,
+                texture: Some(texture),
+            });
+            self.reference_scroll_pending = true;
+            self.status = format!(
+                "Reference '{label}' ghosted — scale/move it, then paint over it (never saved/exported)");
+        }
+    }
+
+    /// Snap-fill a template ghost at the picked height level:
+    /// every polygon filled via creator_fill_polygon, one undo.
+    fn fill_reference_outline(&mut self) {
+        let Some(r) = &self.reference else { return };
+        let ReferenceKind::Template(slug) = r.kind else { return };
+        let polys = reference_template_polys(slug, r.centre, r.width);
+        let level = MapData::HEIGHT_LEVELS[self.creator_level].1;
+        let Some(map) = &mut self.map else { return };
+        let snap = map.snapshot_full();
+        let (old_land, old_towns, old_rivers, old_routes) = (
+            map.land_cells(), map.active_burgs().count(),
+            map.active_rivers().count(), map.active_routes().count());
+        let (current, total, _) = match map.creator_fill_polygons(&polys, level) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = format!("Fill outline refused: {e} (map unchanged)");
+                return;
+            }
+        };
+        if total == 0 {
+            self.status = "Fill outline changed nothing (already at that level?)".into();
+            return;
+        }
+        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+        let land = current.land_cells();
+        let dropped = (old_towns as i64 - current.active_burgs().count() as i64).max(0)
+            + (old_rivers as i64 - current.active_rivers().count() as i64).max(0)
+            + (old_routes as i64 - current.active_routes().count() as i64).max(0);
+        *map = current;
+        mark_dirty!(self);
+        self.terrain_cache = None; self.relief_cache = None;
+        self.label_grid_cache = None; self.scene3d_cache = None;
+        self.grid3d_cache = None;
+        if land > old_land { self.creator_climate_prompt = true; }
+        let label = self.reference.as_ref().map(|r| r.label.clone())
+            .unwrap_or_else(|| slug.into());
+        self.status = format!(
+            "Filled {label} outline to {} ({total} grid points flattened inside, {land} land cells{}{}) — land outside ghost unchanged, Undo restores",
+            height_level_label(MapData::HEIGHT_LEVELS[self.creator_level].0, level),
+            if dropped > 0 { format!(", {dropped} town/river/route dropped") } else { String::new() },
+            if level < 20.0 { ", carved to sea" } else { "" });
+    }
+
     fn create_scaffold(&mut self) {
         let Some(hm) = self.heightmap.clone() else { return };
         let name = hm.source_name.trim_end_matches(".png").trim_end_matches(".PNG");
@@ -1156,6 +1341,8 @@ impl App {
                 self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
+                self.reference = None; // geometry changed: ghost would misalign
+                self.reference = None; // geometry changed: ghost would misalign
                 self.draft_river = None;
                 self.draft_route = None;
                 self.measure.clear();
@@ -2870,15 +3057,20 @@ impl App {
                 .show(ui, |ui| self.compare_panel(ui));
             panel3d_h += (before - ui.available_height()).max(0.0);
         }
-        let layers_h = ((avail - panel3d_h) * 0.46).clamp(120.0, 300.0);
+        let layers_h = ((avail - panel3d_h) * 0.38).clamp(120.0, 240.0);
         let mut open_world_pending = false;
         let mut open_labels_pending = false;
         let mut open_names_pending = false;
-        egui::ScrollArea::vertical()
+        let mut inspector_scroll = egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .max_height((avail - panel3d_h - layers_h).max(100.0))
-            .show(ui, |ui| {
+            .max_height((avail - panel3d_h - layers_h).max(100.0));
+        if self.reference_scroll_pending {
+            // Ghost just placed: bring Fill/height controls into view.
+            inspector_scroll = inspector_scroll.vertical_scroll_offset(430.0);
+            self.reference_scroll_pending = false;
+        }
+        inspector_scroll.show(ui, |ui| {
             // Search results
             if !self.search.trim().is_empty() {
                 section(ui, "SEARCH");
@@ -2998,7 +3190,7 @@ impl App {
             }
             if self.tool == Tool::Coastline {
                 ui.label(egui::RichText::new(
-                    "Draw on the map. Land levels raise continents from the ocean; sea levels erase back to water. Rebuilds on release: new land joins the nearest kingdom/culture, erased towns/rivers may move or drop (status reports counts). Undo restores the stroke (last 12 crossing strokes kept).")
+                    "Draw land/sea levels; rebuilds on release, Undo restores. New land joins nearest kingdom/culture.")
                     .color(MUTED).small());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3010,6 +3202,118 @@ impl App {
                         }
                     }
                 });
+            if self.tool == Tool::Coastline {
+                // Reference tracing (pass 36): ghost image/template
+                // to paint over; editor-only, never saved/exported.
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("REFERENCE TRACING").color(MUTED).size(12.0).strong());
+                ui.label(egui::RichText::new(
+                    "Ghost a photo/doodle or real outline, scale + move, paint over it. Never saved/exported.")
+                    .color(MUTED).small());
+                let mut ref_action: Option<&'static str> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Import image…").clicked() { ref_action = Some("import"); }
+                    for (slug, label) in [("germany", "Germany"), ("belgium", "Belgium"),
+                                          ("europe", "Europe")] {
+                        if ui.button(label).clicked() {
+                            ref_action = Some(match slug {
+                                "germany" => "germany", "belgium" => "belgium",
+                                _ => "europe" });
+                        }
+                    }
+                });
+                if let Some(r) = &mut self.reference {
+                    let km_w = r.width * self.map.as_ref().map(|m| m.distance_scale).unwrap_or(1.0);
+                    ui.label(egui::RichText::new(format!(
+                        "Ghost: {} · {:.0} km wide", r.label, km_w)).strong().small());
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut r.visible, "Show");
+                        ui.checkbox(&mut r.move_mode, "Move (drag map)");
+                    });
+                    ui.add(egui::Slider::new(&mut r.opacity, 0.05..=0.95).text("Opacity"));
+                    let max_w = self.map.as_ref().map(|m| (m.width * 2.0) as f32).unwrap_or(2000.0);
+                    let mut w = r.width as f32;
+                    if ui.add(egui::Slider::new(&mut w, 40.0..=max_w).text("Width (map units)")).changed() {
+                        r.width = w as f64;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Centre").clicked() { ref_action = Some("centre"); }
+                        if ui.button("Fit width").clicked() { ref_action = Some("fit"); }
+                        if matches!(r.kind, ReferenceKind::Template(_)) {
+                            let (lname, lh) = MapData::HEIGHT_LEVELS[self.creator_level];
+                            let verb = if lh >= 20.0 { "Fill" } else { "Carve" };
+                            if ui.add_enabled(r.visible, egui::Button::new(format!(
+                                "{verb} outline to {}", height_level_label(lname, lh)))).clicked() {
+                                ref_action = Some("fill");
+                            }
+                            if ui.button("True scale").clicked() { ref_action = Some("true"); }
+                        }
+                        if ui.button("Remove reference").clicked() { ref_action = Some("remove"); }
+                    });
+                    if matches!(r.kind, ReferenceKind::Template(_)) {
+                        ui.label(egui::RichText::new(
+                            "Fill flattens EVERYTHING inside the ghost to the picked level (existing terrain/towns inside may drop); land outside stays. Undoable. Or paint over it by hand.")
+                            .color(MUTED).small());
+                    }
+                }
+                match ref_action {
+                    Some("import") => self.import_reference_image(ui.ctx()),
+                    Some(slug @ ("germany" | "belgium" | "europe")) => {
+                        if let Some(map) = &self.map {
+                            self.reference = Some(ReferenceOverlay {
+                                label: crate::earth::region(slug)
+                                    .map(|r| r.name.into()).unwrap_or_else(|| slug.into()),
+                                kind: ReferenceKind::Template(slug),
+                                centre: (map.width / 2.0, map.height / 2.0),
+                                width: reference_fit_width(map.width, map.height,
+                                    reference_template_aspect(slug), 0.8), opacity: 0.45,
+                                visible: true, move_mode: false,
+                                aspect: reference_template_aspect(slug),
+                                texture: None,
+                            });
+                            self.reference_scroll_pending = true;
+                            self.status = format!(
+                                "{slug} ghost placed — scale/move it, paint over it, or Fill outline at picked level");
+                        }
+                    }
+                    Some("centre") => {
+                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                            r.centre = (map.width / 2.0, map.height / 2.0);
+                        }
+                    }
+                    Some("fit") => {
+                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                            r.width = reference_fit_width(map.width, map.height, r.aspect, 0.92);
+                            r.centre = (map.width / 2.0, map.height / 2.0);
+                        }
+                    }
+                    Some("remove") => {
+                        self.reference = None;
+                        self.status = "Reference removed (map unchanged)".into();
+                    }
+                    Some("fill") => self.fill_reference_outline(),
+                    Some("true") => {
+                        if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
+                            if let ReferenceKind::Template(slug) = r.kind {
+                                if let Some(region) = crate::earth::region(slug) {
+                                    let (bw, _) = crate::earth::region_extent_km(region);
+                                    // bbox width incl. islands:
+                                    let polys = crate::earth::region_tris(region);
+                                    let (mut x0, mut x1) = (f64::MAX, f64::MIN);
+                                    for &(x, _) in polys.iter().flat_map(|(p, _)| p.iter()) {
+                                        x0 = x0.min(x); x1 = x1.max(x);
+                                    }
+                                    let _ = bw;
+                                    r.width = (x1 - x0) / map.distance_scale.max(0.01);
+                                    self.status = format!(
+                                        "Ghost at true scale: {:.0} km wide on this map", x1 - x0);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if self.tool == Tool::Coastline {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(
@@ -3053,7 +3357,7 @@ impl App {
                             for &(i, (name, h)) in pair {
                                 let active = self.creator_level == i;
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(126.0, 20.0), Sense::click());
+                                    Vec2::new(158.0, 20.0), Sense::click());
                                 if active || resp.hovered() {
                                     ui.painter().rect_filled(rect, 4.0,
                                         if active { ACTIVE_BG } else { CARD2 });
@@ -3068,14 +3372,15 @@ impl App {
                                 }
                                 ui.painter().text(rect.min + Vec2::new(34.0, 10.0),
                                     egui::Align2::LEFT_CENTER,
-                                    format!("{name} {h:.0}"),
+                                    height_level_label(name, *h),
                                     egui::FontId::proportional(12.0),
                                     if active { TEXT } else { MUTED });
                                 if resp.clicked() { self.creator_level = i; }
                             }
                         });
                     }
-                    ui.label(egui::RichText::new("Sea level = 20 · deep ocean 2 → peaks 88")
+                    ui.label(egui::RichText::new(
+                        "Target elevation (brush blends at edges; fill/lasso exact). Azgaar metres, depth compressed vs real ocean.")
                         .color(MUTED).small());
                 }
                 if matches!(self.creator_mode, CreatorMode::Raise | CreatorMode::Lower) {
@@ -4876,7 +5181,24 @@ impl App {
             self.compare_centre.0 += (d.x / self.zoom) as f64;
             self.compare_centre.1 += (d.y / self.zoom) as f64;
         }
-        let panning = (self.tool == Tool::Select || space_pan) && !compare_drag;
+        // Reference move mode (pass 36): drag moves the ghost,
+        // never paints — explicit toggle, not a hidden gesture.
+        let reference_drag = self.tool == Tool::Coastline && !space_pan
+            && self.reference.as_ref().map(|r| r.visible && r.move_mode)
+                .unwrap_or(false) && response.dragged();
+        if reference_drag {
+            let d = response.drag_delta();
+            if let Some(r) = &mut self.reference {
+                r.centre.0 += (d.x / self.zoom) as f64;
+                r.centre.1 += (d.y / self.zoom) as f64;
+                if let Some(map) = &self.map {
+                    r.centre.0 = r.centre.0.clamp(0.0, map.width);
+                    r.centre.1 = r.centre.1.clamp(0.0, map.height);
+                }
+            }
+        }
+        let panning = (self.tool == Tool::Select || space_pan)
+            && !compare_drag && !reference_drag;
         if response.dragged() && panning {
             self.offset += response.drag_delta();
         }
@@ -4919,7 +5241,11 @@ impl App {
         }
 
         // Tool actions (never while dragging the compare overlay)
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| !compare_drag) {
+        if let Some(pos) = response.interact_pointer_pos()
+            .filter(|_| !compare_drag && !reference_drag
+                && !(self.tool == Tool::Coastline
+                    && self.reference.as_ref()
+                        .map(|r| r.visible && r.move_mode).unwrap_or(false))) {
             let (mx, my) = to_map(pos);
             match self.tool {
                 Tool::Culture if self.placing_culture => {
@@ -5637,6 +5963,65 @@ impl App {
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
+        // Reference tracing ghost (pass 36): under the stroke
+        // preview so painting over it stays visible.
+        if let Some(r) = &self.reference {
+            if r.visible {
+                let alpha = (r.opacity.clamp(0.0, 1.0) * 255.0) as u8;
+                match &r.kind {
+                    ReferenceKind::Image => {
+                        if let Some(tex) = &r.texture {
+                            let h = r.width / r.aspect.max(0.01);
+                            let rect = egui::Rect::from_min_max(
+                                to_screen(r.centre.0 - r.width / 2.0,
+                                          r.centre.1 - h / 2.0),
+                                to_screen(r.centre.0 + r.width / 2.0,
+                                          r.centre.1 + h / 2.0));
+                            painter.image(tex.id(), rect,
+                                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, alpha));
+                            painter.rect_stroke(rect, 0.0,
+                                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255,255,255,alpha)),
+                                egui::StrokeKind::Inside);
+                        }
+                    }
+                    ReferenceKind::Template(slug) => {
+                        if let Some(region) = crate::earth::region(slug) {
+                            let polys = reference_template_polys(slug, r.centre, r.width);
+                            let fill = Color32::from_rgba_unmultiplied(255, 210, 90, alpha);
+                            let edge = Color32::from_rgba_unmultiplied(255, 240, 200, alpha.saturating_add(60));
+                            for (poly, (_, tri_idx)) in polys.iter()
+                                .zip(crate::earth::region_tris(region).iter()) {
+                                let pts: Vec<Pos2> = poly.iter()
+                                    .map(|&(x, y)| to_screen(x, y)).collect();
+                                let mut mesh = egui::Mesh::default();
+                                for tri in tri_idx {
+                                    if tri.iter().any(|&i| i >= pts.len()) { continue; }
+                                    let base = mesh.vertices.len() as u32;
+                                    for &i in tri {
+                                        mesh.vertices.push(egui::epaint::Vertex {
+                                            pos: pts[i], uv: egui::epaint::WHITE_UV,
+                                            color: fill });
+                                    }
+                                    mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                                }
+                                painter.add(egui::Shape::mesh(mesh));
+                                let mut closed = pts.clone();
+                                if let Some(&first) = pts.first() { closed.push(first); }
+                                painter.add(egui::Shape::line(closed, Stroke::new(2.0, edge)));
+                            }
+                        }
+                    }
+                }
+                let h = r.width / r.aspect.max(0.01);
+                painter.text(
+                    to_screen(r.centre.0, r.centre.1 - h / 2.0) + Vec2::new(0.0, -8.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("reference: {} (not saved)", r.label),
+                    egui::FontId::proportional(12.0),
+                    Color32::from_rgba_unmultiplied(255, 240, 200, alpha.saturating_add(80)));
+            }
+        }
         // Real-world compare overlay (pass 27): true-scale
         // outline, 50% transparent by default, over the map or
         // under a redrawn land silhouette.
@@ -6184,6 +6569,21 @@ impl App {
                     Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110));
             }
         }
+        if self.tool == Tool::Coastline
+            && self.reference.as_ref().map(|r| r.visible && r.move_mode).unwrap_or(false) {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if let Some(r) = &mut self.reference { r.move_mode = false; }
+            } else {
+                let banner = egui::Rect::from_min_size(
+                    Pos2::new(rect.center().x - 170.0, rect.min.y + 12.0),
+                    Vec2::new(340.0, 26.0));
+                painter.rect_filled(banner, 6.0,
+                    Color32::from_rgba_unmultiplied(16, 18, 22, 220));
+                painter.text(banner.center(), egui::Align2::CENTER_CENTER,
+                    "Moving reference — drag to place · Esc to paint",
+                    egui::FontId::proportional(13.0), Color32::WHITE);
+            }
+        }
         // Brush preview
         if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome)
             || (self.tool == Tool::Coastline && self.creator_mode != CreatorMode::LassoFill) {
@@ -6295,6 +6695,49 @@ mod tests {
         let phases = phases.borrow();
         assert!(phases.windows(2).all(|w| w[0] <= w[1]), "progress monotonic: {phases:?}");
         assert!(*phases.last().unwrap() > 0.9);
+    }
+
+    #[test]
+    fn reference_tracing_transform_legend_and_fill() {
+        // Template ghost: bbox centred, exact requested width,
+        // north up (max lat = min map y).
+        for slug in ["germany", "belgium", "europe"] {
+            let polys = reference_template_polys(slug, (500.0, 600.0), 720.0);
+            assert!(!polys.is_empty(), "{slug} polys");
+            let (mut x0, mut x1) = (f64::MAX, f64::MIN);
+            for &(x, _) in polys.iter().flatten() { x0 = x0.min(x); x1 = x1.max(x); }
+            assert!((x1 - x0 - 720.0).abs() < 0.5, "{slug} width {}", x1 - x0);
+            assert!(((x0 + x1) / 2.0 - 500.0).abs() < 0.5, "{slug} centred");
+            assert!(reference_template_aspect(slug) > 0.2);
+        }
+        assert!(reference_template_polys("nope", (0.0, 0.0), 100.0).is_empty());
+        // Height legend in metres/depth (Azgaar formula).
+        assert_eq!(height_level_label("Plains", 32.0), "Plains · 196 m");
+        assert_eq!(height_level_label("Mountains", 72.0), "Mountains · 2,916 m");
+        assert_eq!(height_level_label("Ocean", 8.0), "Ocean · 75 m deep");
+        assert_eq!(height_level_label("Deep ocean", 2.0), "Deep ocean · 450 m deep");
+        // Snap-fill Germany ghost on a blank ocean via the app path:
+        // land appears, one undo entry, reference survives fill.
+        let mut app = App::new(None);
+        app.show_welcome = false;
+        app.pending_untitled_recovery = None;
+        let blank = MapData::blank_ocean(960.0, 1200.0, "Trace", 1.11).unwrap();
+        assert_eq!(blank.land_cells(), 0);
+        app.map = Some(blank);
+        app.reference = Some(ReferenceOverlay {
+            label: "Germany".into(), kind: ReferenceKind::Template("germany"),
+            centre: (480.0, 600.0), width: 650.0, opacity: 0.45,
+            visible: true, move_mode: false,
+            aspect: reference_template_aspect("germany"), texture: None,
+        });
+        app.creator_level = 4; // Plains 196 m
+        app.fill_reference_outline();
+        let land = app.map.as_ref().unwrap().land_cells();
+        assert!(land > 200, "Germany fill land cells {land}");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.reference.is_some(), "ghost stays for painting over");
+        app.do_undo();
+        assert_eq!(app.map.as_ref().unwrap().land_cells(), 0, "undo restores ocean");
     }
     #[test]
     fn save_as_guard_and_title_undo() {

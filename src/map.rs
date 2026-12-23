@@ -2772,10 +2772,17 @@ impl MapData {
     /// future lasso fill. Rebuilds coastline if it crosses sea.
     pub fn creator_fill_polygon(&self, polygon: &[(f64, f64)], target: f64)
         -> Result<(MapData, usize, bool)> {
-        if polygon.len() < 3 {
+        self.creator_fill_polygons(&[polygon.to_vec()], target)
+    }
+
+    /// Fill the union of polygons in ONE rebuild (pass 36 critic:
+    /// Europe template was 7 sequential pack rebuilds).
+    pub fn creator_fill_polygons(&self, polygons: &[Vec<(f64, f64)>], target: f64)
+        -> Result<(MapData, usize, bool)> {
+        if polygons.iter().all(|p| p.len() < 3) {
             return Err(MapError::Format("creator fill: polygon needs 3+ points".into()));
         }
-        let inside = |x: f64, y: f64| {
+        let inside = |x: f64, y: f64| polygons.iter().filter(|p| p.len() >= 3).any(|polygon| {
             let mut c = false;
             let mut j = polygon.len() - 1;
             for i in 0..polygon.len() {
@@ -2785,7 +2792,7 @@ impl MapData {
                 j = i;
             }
             c
-        };
+        });
         let mut heights = self.grid_heights.clone();
         let mut changed = 0usize;
         for (i, &(gx, gy)) in self.grid_points.iter().enumerate() {
