@@ -1,109 +1,278 @@
-//! FantasyGenerator editor shell: dark modern chrome, atlas canvas.
-//! Map is the hero; panels are flat, controls are pills, colour is semantic.
+//! FantasyGenerator editor shell (docs/DESIGN.md §5):
+//! dark modern chrome, atlas canvas, left tool rail, right inspector,
+//! status bar. Map is the hero; colour is semantic; no floating editors.
 
 use crate::map::{MapData, Snapshot};
-use crate::render::{blend, terrain_color, Layers, WATER};
+use crate::render::{blend, shared_edge, terrain_color, Layers, WATER};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE_ARE: &[u8] = include_bytes!("../assets/ARE.map");
+const CINZEL: &[u8] = include_bytes!("../assets/fonts/Cinzel-Bold.ttf");
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const CHROME: Color32 = Color32::from_rgb(0x14, 0x16, 0x1A);
+const PANEL: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x24);
+const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x36);
+const ACCENT: Color32 = Color32::from_rgb(0xC8, 0xA2, 0x4A);
+const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
+const MUTED: Color32 = Color32::from_rgb(0x9A, 0x97, 0x8F);
+const DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
+const OK: Color32 = Color32::from_rgb(0x7B, 0xA0, 0x5B);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
     Select,
-    PaintKingdom,
-    PaintHeight,
+    Kingdom,
+    Culture,
+    Height,
     Towns,
+    Fill,
+    Eyedropper,
+    Measure,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preset {
+    Political,
+    Physical,
+    Height,
+    Culture,
+    Land,
+    Custom,
 }
 
 pub struct App {
     map: Option<MapData>,
-    path_text: String,
+    path: Option<PathBuf>,
     status: String,
     layers: Layers,
+    preset: Preset,
     offset: Vec2,
     zoom: f32,
+    fit_pending: bool,
     tool: Tool,
     paint_state: u32,
+    paint_culture: u32,
     brush: f32,
     height_delta: f32,
     hex_text: String,
     selected_burg: Option<u32>,
     new_town_name: String,
+    new_kingdom_name: String,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     stroke_snapshot_taken: bool,
     dirty: bool,
     last_paint_pos: Option<(f64, f64)>,
+    search: String,
+    search_focus: bool,
+    show_help: bool,
+    show_chrome: bool,
+    confirm_delete_kingdom: Option<u32>,
+    confirm_close: bool,
+    allow_close: bool,
+    recent: Vec<PathBuf>,
+    last_autosave: Instant,
+    saved_at: Option<String>,
+    measure: Vec<(f64, f64)>,
+    pointer_info: String,
+    fonts_installed: bool,
+}
+
+fn recent_file() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "macos")]
+    let dir = base.join("Library/Application Support/FantasyGenerator");
+    #[cfg(not(target_os = "macos"))]
+    let dir = base.join(".config/fantasy-generator");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("recent.txt")
+}
+
+fn load_recent() -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_file())
+        .map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists()).collect())
+        .unwrap_or_default()
 }
 
 impl App {
     pub fn new(initial: Option<PathBuf>) -> App {
         let mut app = App {
             map: None,
-            path_text: String::new(),
+            path: None,
             status: String::new(),
             layers: Layers::default(),
-            offset: Vec2::new(30.0, 10.0),
+            preset: Preset::Political,
+            offset: Vec2::ZERO,
             zoom: 0.5,
+            fit_pending: true,
             tool: Tool::Select,
             paint_state: 0,
+            paint_culture: 0,
             brush: 28.0,
             height_delta: 4.0,
             hex_text: String::new(),
             selected_burg: None,
             new_town_name: String::new(),
+            new_kingdom_name: String::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             stroke_snapshot_taken: false,
             dirty: false,
             last_paint_pos: None,
+            search: String::new(),
+            search_focus: false,
+            show_help: false,
+            show_chrome: true,
+            confirm_delete_kingdom: None,
+            confirm_close: false,
+            allow_close: false,
+            recent: load_recent(),
+            last_autosave: Instant::now(),
+            saved_at: None,
+            measure: Vec::new(),
+            pointer_info: String::new(),
+            fonts_installed: false,
         };
         match initial {
-            Some(path) => {
-                app.path_text = path.display().to_string();
-                app.open(&path);
-            }
+            Some(path) => app.open(path),
             None => app.load_sample(),
         }
         app
     }
 
+    fn after_load(&mut self) {
+        if let Some(map) = &self.map {
+            self.paint_state = map.active_states().next().map(|s| s.id).unwrap_or(0);
+            self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
+            if let Some(w) = map.version_warning() {
+                self.status = w;
+            }
+        }
+        self.sync_hex();
+        self.undo.clear();
+        self.redo.clear();
+        self.dirty = false;
+        self.fit_pending = true;
+        self.selected_burg = None;
+        self.measure.clear();
+    }
+
     fn load_sample(&mut self) {
-        match std::str::from_utf8(SAMPLE_ARE).map_err(|e| e.to_string()).and_then(|t| {
-            MapData::parse(t).map_err(|e| e.to_string())
-        }) {
+        match std::str::from_utf8(SAMPLE_ARE)
+            .map_err(|e| e.to_string())
+            .and_then(|t| MapData::parse(t).map_err(|e| e.to_string()))
+        {
             Ok(map) => {
-                self.status = format!("Sample loaded: {} — paint a border, then Save copy.", map.name);
-                self.paint_state = map.active_states().next().map(|s| s.id).unwrap_or(0);
-                self.sync_hex();
+                self.status = format!("Sample loaded: {} — paint a border, then Save.", map.name);
                 self.map = Some(map);
-                self.undo.clear();
-                self.redo.clear();
+                self.path = None;
+                self.after_load();
             }
             Err(e) => self.status = format!("sample error: {e}"),
         }
     }
 
-    fn open(&mut self, path: &PathBuf) {
-        match MapData::load(path) {
+    fn open(&mut self, path: PathBuf) {
+        // Recovery: autosave newer than the file?
+        let auto = path.with_extension("autosave.map");
+        let newer = match (
+            std::fs::metadata(&auto).and_then(|m| m.modified()),
+            std::fs::metadata(&path).and_then(|m| m.modified()),
+        ) {
+            (Ok(a), Ok(b)) => a > b,
+            _ => false,
+        };
+        let load_path = if newer { auto.clone() } else { path.clone() };
+        match MapData::load(&load_path) {
             Ok(map) => {
-                self.status = format!(
-                    "{}: {} kingdoms, {} towns, {} rivers, {} routes",
-                    map.name,
-                    map.active_states().count(),
-                    map.active_burgs().count(),
-                    map.rivers.len(),
-                    map.routes.len()
-                );
-                self.paint_state = map.active_states().next().map(|s| s.id).unwrap_or(0);
+                self.status = if newer {
+                    format!("Recovered autosave for {} (newer than the file) — Save to keep it.", path.display())
+                } else {
+                    format!(
+                        "{}: {} kingdoms, {} towns, {} rivers, {} routes",
+                        map.name,
+                        map.active_states().count(),
+                        map.active_burgs().count(),
+                        map.rivers.len(),
+                        map.routes.len()
+                    )
+                };
                 self.map = Some(map);
-                self.sync_hex();
-                self.undo.clear();
-                self.redo.clear();
-                self.offset = Vec2::new(30.0, 10.0);
+                self.path = Some(path.clone());
+                self.after_load();
+                if newer {
+                    self.dirty = true;
+                }
+                self.recent.retain(|p| p != &path);
+                self.recent.insert(0, path);
+                self.recent.truncate(8);
+                let _ = std::fs::write(
+                    recent_file(),
+                    self.recent.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"),
+                );
             }
-            Err(e) => self.status = format!("error: {e}"),
+            Err(e) => self.status = format!("error opening {}: {e}", path.display()),
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf) {
+        if let Some(map) = &self.map {
+            match map.save(&path) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.path = Some(path.clone());
+                    let secs = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    self.saved_at = Some(format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60));
+                    self.status = format!("Saved {} (round-trip verified)", path.display());
+                    let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                }
+                Err(e) => self.status = format!("save error: {e}"),
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        match self.path.clone() {
+            Some(p) => self.save_to(p),
+            None => self.save_as(),
+        }
+    }
+
+    fn save_as(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Azgaar map", &["map"])
+            .set_file_name("ARE.map")
+            .save_file()
+        {
+            self.save_to(p);
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Azgaar map", &["map"]).pick_file() {
+            self.open(p);
+        }
+    }
+
+    fn export_png(&mut self) {
+        if let Some(map) = &self.map {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("PNG image", &["png"])
+                .set_file_name(format!("{}-atlas.png", map.name))
+                .save_file()
+            {
+                self.status = match crate::render::render_png(map, self.layers, 1.5, &p) {
+                    Ok(()) => format!("Exported atlas PNG {}", p.display()),
+                    Err(e) => format!("export error: {e}"),
+                };
+            }
         }
     }
 
@@ -118,7 +287,7 @@ impl App {
     fn push_undo(&mut self) {
         if let Some(map) = &self.map {
             self.undo.push(map.snapshot());
-            if self.undo.len() > 60 {
+            if self.undo.len() > 80 {
                 self.undo.remove(0);
             }
             self.redo.clear();
@@ -129,7 +298,8 @@ impl App {
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
             self.redo.push(map.snapshot());
             map.restore(&snap);
-            self.status = "undo".into();
+            self.dirty = true;
+            self.status = "Undo".into();
         }
     }
 
@@ -137,20 +307,56 @@ impl App {
         if let (Some(map), Some(snap)) = (&mut self.map, self.redo.pop()) {
             self.undo.push(map.snapshot());
             map.restore(&snap);
-            self.status = "redo".into();
+            self.dirty = true;
+            self.status = "Redo".into();
         }
+    }
+
+    fn apply_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        let l = &mut self.layers;
+        *l = Layers { labels: true, towns: true, ..Layers::default() };
+        match preset {
+            Preset::Political => {}
+            Preset::Physical => {
+                l.kingdoms = false;
+                l.borders = false;
+                l.routes = false;
+            }
+            Preset::Height => {
+                l.kingdoms = false;
+                l.borders = false;
+                l.routes = false;
+                l.towns = false;
+            }
+            Preset::Culture => {
+                l.cultures = true;
+                l.kingdoms = false;
+            }
+            Preset::Land => {
+                l.kingdoms = false;
+                l.borders = false;
+                l.rivers = false;
+                l.routes = false;
+                l.towns = false;
+                l.labels = false;
+            }
+            Preset::Custom => {}
+        }
+    }
+
+    fn jump_to(&mut self, x: f64, y: f64, canvas: egui::Rect) {
+        self.zoom = self.zoom.max(0.9);
+        self.offset = Vec2::new(
+            canvas.width() / 2.0 - x as f32 * self.zoom,
+            canvas.height() / 2.0 - y as f32 * self.zoom,
+        );
     }
 }
 
 fn c32(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
-
-const CHROME: Color32 = Color32::from_rgb(0x14, 0x16, 0x1A);
-const PANEL: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x24);
-const ACCENT: Color32 = Color32::from_rgb(0xB8, 0xF4, 0x00);
-const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xED);
-const MUTED: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xA6);
 
 fn theme(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
@@ -161,455 +367,992 @@ fn theme(ctx: &egui::Context) {
     style.visuals.widgets.inactive.corner_radius = CornerRadius::same(12);
     style.visuals.widgets.hovered.corner_radius = CornerRadius::same(12);
     style.visuals.widgets.active.corner_radius = CornerRadius::same(12);
+    style.visuals.widgets.inactive.bg_fill = PANEL;
+    style.visuals.widgets.hovered.bg_fill = BORDER;
     style.visuals.selection.bg_fill = ACCENT;
     style.visuals.selection.stroke.color = Color32::BLACK;
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cinzel".to_owned(),
+        egui::FontData::from_static(CINZEL).into(),
+    );
+    fonts.families.insert(egui::FontFamily::Name("cinzel".into()), vec!["cinzel".to_owned()]);
+    ctx.set_fonts(fonts);
+}
+
+fn pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let text = if active {
+        egui::RichText::new(label).color(Color32::BLACK).strong()
+    } else {
+        egui::RichText::new(label).color(TEXT)
+    };
+    let btn = egui::Button::new(text)
+        .corner_radius(CornerRadius::same(12))
+        .fill(if active { ACCENT } else { PANEL })
+        .stroke(Stroke::new(1.0, BORDER));
+    ui.add(btn)
+}
+
+fn section(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(label).color(MUTED).small().strong());
+    ui.separator();
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         theme(ui.ctx());
+        if !self.fonts_installed {
+            install_fonts(ui.ctx());
+            self.fonts_installed = true;
+        }
+        let ctx = ui.ctx().clone();
 
-        // Keyboard shortcuts.
-        let (undo, redo) = ui.input(|i| {
+        // Drag & drop .map
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
+        });
+        if let Some(p) = dropped.into_iter().next() {
+            self.open(p);
+        }
+
+        // Autosave every 60s when dirty.
+        if self.dirty && self.last_autosave.elapsed() > Duration::from_secs(60) {
+            self.last_autosave = Instant::now();
+            if let (Some(map), Some(path)) = (&self.map, &self.path) {
+                let auto = path.with_extension("autosave.map");
+                if map.save(&auto).is_ok() {
+                    self.status = format!("Autosaved recovery copy {}", auto.display());
+                }
+            }
+        }
+
+        // Dirty-close guard.
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+
+        // Shortcuts (inactive while typing, except Esc / Cmd+S).
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let keys = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
                 i.modifiers.command && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+                i.modifiers.command && i.key_pressed(egui::Key::S) && !i.modifiers.shift,
+                i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S),
+                i.modifiers.command && i.key_pressed(egui::Key::O),
+                i.modifiers.command && i.key_pressed(egui::Key::E),
+                i.modifiers.command && i.key_pressed(egui::Key::K),
+                i.modifiers.command && i.key_pressed(egui::Key::Num0),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Tab),
             )
         });
-        if undo {
-            self.do_undo();
+        if keys.0 { self.do_undo(); }
+        if keys.1 { self.do_redo(); }
+        if keys.2 { self.save(); }
+        if keys.3 { self.save_as(); }
+        if keys.4 { self.open_dialog(); }
+        if keys.5 { self.export_png(); }
+        if keys.6 { self.search_focus = true; }
+        if keys.7 { self.fit_pending = true; }
+        if keys.8 {
+            self.show_help = false;
+            self.measure.clear();
         }
-        if redo {
-            self.do_redo();
+        if keys.9 && !typing {
+            self.show_chrome = !self.show_chrome;
         }
-
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(if self.dirty { "FantasyGenerator •" } else { "FantasyGenerator" });
-                ui.label(egui::RichText::new("editor").color(MUTED));
-                ui.separator();
-                if ui.button("Sample: ARE").clicked() {
-                    self.load_sample();
-                }
-                ui.label("File:");
-                ui.add(egui::TextEdit::singleline(&mut self.path_text).desired_width(300.0));
-                if ui.button("Open").clicked() {
-                    let path = PathBuf::from(self.path_text.trim());
-                    self.open(&path);
-                }
-                if ui.button("Undo").clicked() {
-                    self.do_undo();
-                }
-                if ui.button("Redo").clicked() {
-                    self.do_redo();
-                }
-                if let Some(map) = &self.map {
-                    if ui.button("Save copy (.map)").clicked() {
-                        let out = if self.path_text.trim().is_empty() {
-                            PathBuf::from("ARE.edited.map")
-                        } else {
-                            PathBuf::from(self.path_text.trim()).with_extension("edited.map")
-                        };
-                        self.status = match map.save(&out) {
-                            Ok(()) => { self.dirty = false; format!("saved {} (round-trip verified; Azgaar reload still to confirm)", out.display()) }
-                            Err(e) => format!("save error: {e}"),
-                        };
-                    }
-                    if ui.button("Export PNG").clicked() {
-                        let out = PathBuf::from("fantasy-generator-export.png");
-                        self.status = match crate::render::render_png(map, self.layers, 1.0, &out) {
-                            Ok(()) => format!("exported {}", out.display()),
-                            Err(e) => format!("export error: {e}"),
-                        };
-                    }
-                }
+        if !typing {
+            let tool_key = ctx.input(|i| {
+                [
+                    (egui::Key::V, Tool::Select),
+                    (egui::Key::B, Tool::Kingdom),
+                    (egui::Key::C, Tool::Culture),
+                    (egui::Key::H, Tool::Height),
+                    (egui::Key::T, Tool::Towns),
+                    (egui::Key::F, Tool::Fill),
+                    (egui::Key::I, Tool::Eyedropper),
+                    (egui::Key::M, Tool::Measure),
+                ]
+                .into_iter()
+                .find(|(k, _)| i.key_pressed(*k))
+                .map(|(_, t)| t)
             });
-            ui.label(egui::RichText::new(&self.status).color(MUTED).small());
-        });
+            if let Some(t) = tool_key {
+                self.tool = t;
+            }
+            let (smaller, bigger, preset_key) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::OpenBracket),
+                    i.key_pressed(egui::Key::CloseBracket),
+                    [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5]
+                        .into_iter()
+                        .position(|k| i.key_pressed(k)),
+                )
+            });
+            if smaller { self.brush = (self.brush * 0.8).clamp(4.0, 140.0); }
+            if bigger { self.brush = (self.brush * 1.25).clamp(4.0, 140.0); }
+            if let Some(idx) = preset_key {
+                self.apply_preset([Preset::Political, Preset::Physical, Preset::Height, Preset::Culture, Preset::Land][idx]);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
+                self.show_help = !self.show_help;
+            }
+        }
 
-        egui::Panel::left("side").default_size(272.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("TOOLS").color(MUTED).small());
-                ui.horizontal_wrapped(|ui| {
-                    for (tool, label) in [
-                        (Tool::Select, "Select"),
-                        (Tool::PaintKingdom, "Paint kingdom"),
-                        (Tool::PaintHeight, "Height"),
-                        (Tool::Towns, "Towns"),
+        // Title reflects dirty state.
+        let title = match &self.map {
+            Some(m) => format!("{}{} — FantasyGenerator", m.name, if self.dirty { " •" } else { "" }),
+            None => "FantasyGenerator".into(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        let mut canvas_rect = egui::Rect::NOTHING;
+
+        if self.show_chrome {
+            // ---- Top bar ----
+            egui::Panel::top("top").exact_size(46.0).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.menu_button("☰", |ui| {
+                        if ui.button("Open .map…  (Ctrl+O)").clicked() { self.open_dialog(); ui.close(); }
+                        if ui.button("Open ARE sample").clicked() { self.load_sample(); ui.close(); }
+                        if ui.button("Save  (Ctrl+S)").clicked() { self.save(); ui.close(); }
+                        if ui.button("Save as…  (Ctrl+Shift+S)").clicked() { self.save_as(); ui.close(); }
+                        if ui.button("Export atlas PNG  (Ctrl+E)").clicked() { self.export_png(); ui.close(); }
+                        if !self.recent.is_empty() {
+                            ui.separator();
+                            ui.label(egui::RichText::new("RECENT").color(MUTED).small());
+                            for p in self.recent.clone() {
+                                if ui.button(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).clicked() {
+                                    self.open(p);
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                    let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "FantasyGenerator".into());
+                    ui.label(egui::RichText::new(name).strong().size(16.0));
+                    if self.dirty {
+                        ui.label(egui::RichText::new("● unsaved").color(ACCENT).small());
+                    } else if let Some(t) = &self.saved_at {
+                        ui.label(egui::RichText::new(format!("saved {t}")).color(OK).small());
+                    }
+                    ui.separator();
+                    for (preset, label) in [
+                        (Preset::Political, "Political"),
+                        (Preset::Physical, "Physical"),
+                        (Preset::Height, "Height"),
+                        (Preset::Culture, "Culture"),
+                        (Preset::Land, "Land"),
                     ] {
-                        if ui.selectable_label(self.tool == tool, label).clicked() {
+                        if pill(ui, label, self.preset == preset).clicked() {
+                            self.apply_preset(preset);
+                        }
+                    }
+                    if self.preset == Preset::Custom {
+                        let _ = pill(ui, "Custom", true);
+                    }
+                    ui.separator();
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Search town / kingdom  (Ctrl+K)")
+                            .desired_width(190.0),
+                    );
+                    if self.search_focus {
+                        search_resp.request_focus();
+                        self.search_focus = false;
+                    }
+                    if ui.button("↩").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
+                    if ui.button("↪").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
+                    if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
+                    if pill(ui, "Export", false).clicked() { self.export_png(); }
+                    if pill(ui, "Save", true).clicked() { self.save(); }
+                });
+            });
+
+            // ---- Status bar ----
+            egui::Panel::bottom("status").exact_size(28.0).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new(&self.status).color(MUTED).small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(MUTED).small());
+                        ui.separator();
+                        ui.label(egui::RichText::new(&self.pointer_info).color(MUTED).small());
+                    });
+                });
+            });
+
+            // ---- Left tool rail ----
+            egui::Panel::left("rail").exact_size(58.0).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    for (tool, icon, label, hint) in [
+                        (Tool::Select, "◐", "Select", "Select / inspect (V) — drag pans"),
+                        (Tool::Kingdom, "⚑", "Kingdom", "Paint kingdom (B)"),
+                        (Tool::Culture, "❋", "Culture", "Paint culture (C)"),
+                        (Tool::Height, "⛰", "Height", "Raise / lower terrain (H)"),
+                        (Tool::Towns, "⌂", "Towns", "Add / move towns (T)"),
+                        (Tool::Fill, "▣", "Fill", "Flood-fill kingdom (F)"),
+                        (Tool::Eyedropper, "◎", "Pick", "Eyedropper (I)"),
+                        (Tool::Measure, "↔", "Measure", "Measure distance (M)"),
+                    ] {
+                        let active = self.tool == tool;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{icon}\n{label}"))
+                                .size(10.0)
+                                .color(if active { Color32::BLACK } else { TEXT }),
+                        )
+                        .corner_radius(CornerRadius::same(10))
+                        .fill(if active { ACCENT } else { PANEL })
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .min_size(Vec2::new(50.0, 44.0));
+                        if ui.add(btn).on_hover_text(hint).clicked() {
                             self.tool = tool;
                         }
+                        ui.add_space(4.0);
                     }
                 });
-                if matches!(self.tool, Tool::PaintKingdom | Tool::PaintHeight) {
-                    ui.add(egui::Slider::new(&mut self.brush, 5.0..=90.0).text("Brush"));
-                }
-                if self.tool == Tool::PaintHeight {
-                    ui.add(egui::Slider::new(&mut self.height_delta, -12.0..=12.0).text("Raise / lower"));
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("LAYERS").color(MUTED).small());
-                ui.checkbox(&mut self.layers.terrain, "Terrain (Islamabad)");
-                ui.checkbox(&mut self.layers.kingdoms, "Kingdoms");
-                ui.checkbox(&mut self.layers.borders, "Borders");
-                ui.checkbox(&mut self.layers.cultures, "Cultures");
-                ui.checkbox(&mut self.layers.rivers, "Rivers");
-                ui.checkbox(&mut self.layers.routes, "Routes");
-                ui.checkbox(&mut self.layers.towns, "Towns");
-                ui.checkbox(&mut self.layers.labels, "Labels");
-                ui.separator();
-
-                if let Some(map) = &mut self.map {
-                    ui.label(egui::RichText::new(format!("KINGDOMS — {}", map.name.to_uppercase())).color(MUTED).small());
-                    let stats = map.state_stats();
-                    let mut states: Vec<_> = map.active_states().cloned().collect();
-                    states.sort_by(|a, b| a.name.cmp(&b.name));
-                    for s in &states {
-                        let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            ui.painter().rect_filled(rect, 3.0, c32(s.color));
-                            if ui
-                                .selectable_label(self.paint_state == s.id, format!("{} — {cells} cells · {towns} towns", s.name))
-                                .clicked()
-                            {
-                                self.paint_state = s.id;
-                                self.hex_text =
-                                    format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
-                            }
-                        });
-                    }
-                    ui.separator();
-                    ui.label("Selected kingdom name:");
-                    if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
-                        let resp = ui.text_edit_singleline(&mut s.name);
-                        if resp.changed() {
-                            s.full_name = s.name.clone();
-                        }
-                    }
-                    ui.label("Colour (hex, exact):");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.hex_text).desired_width(90.0));
-                        if ui.button("Apply").clicked() {
-                            self.undo.push(map.snapshot());
-                            self.redo.clear();
-                            let ok = map.set_state_color_hex(self.paint_state, &self.hex_text.clone());
-                            self.status = if ok {
-                                format!("colour set to {}", self.hex_text)
-                            } else {
-                                "invalid hex — use #rrggbb".into()
-                            };
-                        }
-                    });
-
-                    ui.separator();
-                    ui.label(egui::RichText::new("TOWNS").color(MUTED).small());
-                    ui.label("Towns tool: click map to add, click a town to select, drag selected to move.");
-                    ui.horizontal(|ui| {
-                        ui.label("New town name:");
-                        ui.add(egui::TextEdit::singleline(&mut self.new_town_name).desired_width(90.0));
-                    });
-                    if let Some(id) = self.selected_burg {
-                        if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
-                            ui.label(format!("Selected: {} (pop {:.1}k)", b.name, b.population));
-                            ui.text_edit_singleline(&mut b.name);
-                        }
-                        if ui.button("Delete selected town").clicked() {
-                            self.undo.push(map.snapshot());
-                            self.redo.clear();
-                            map.delete_burg(id);
-                            self.selected_burg = None;
-                            self.status = "town deleted (undo available)".into();
-                        }
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} towns · {} rivers · {} routes · {} cultures",
-                            map.active_burgs().count(),
-                            map.rivers.len(),
-                            map.routes.len(),
-                            map.cultures.iter().filter(|c| c.id != 0).count()
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                }
             });
-        });
 
+            // ---- Right inspector ----
+            egui::Panel::right("inspector").default_size(300.0).size_range(240.0..=380.0).show(ui, |ui| {
+                self.inspector(ui);
+            });
+        }
+
+        // ---- Canvas ----
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CHROME))
             .show(ui, |ui| {
-                let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-                let rect = response.rect;
-                // Atlas parchment sea.
-                painter.rect_filled(rect, 0.0, c32(WATER[1]));
-
-                if response.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll != 0.0 {
-                        let old = self.zoom;
-                        self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.05, 5.0);
-                        if let Some(pos) = response.hover_pos() {
-                            let rel = pos - rect.min - self.offset;
-                            self.offset -= rel * (self.zoom / old - 1.0);
-                        }
-                    }
-                }
-                let panning = self.tool == Tool::Select
-                    || ui.input(|i| i.modifiers.shift || i.pointer.middle_down());
-                if response.dragged() && panning {
-                    self.offset += response.drag_delta();
-                }
-                if response.drag_stopped() {
-                    self.stroke_snapshot_taken = false;
-                    self.last_paint_pos = None;
-                }
-
-                let Some(map) = &mut self.map else {
-                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "No map loaded", egui::FontId::proportional(20.0), Color32::DARK_GRAY);
-                    return;
-                };
-                let to_screen = |x: f64, y: f64| {
-                    Pos2::new(
-                        rect.min.x + self.offset.x + x as f32 * self.zoom,
-                        rect.min.y + self.offset.y + y as f32 * self.zoom,
-                    )
-                };
-                let to_map = |pos: Pos2| {
-                    (
-                        ((pos.x - rect.min.x - self.offset.x) / self.zoom) as f64,
-                        ((pos.y - rect.min.y - self.offset.y) / self.zoom) as f64,
-                    )
-                };
-
-                // Tool actions.
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let (mx, my) = to_map(pos);
-                    match self.tool {
-                        Tool::PaintKingdom | Tool::PaintHeight => {
-                            if response.dragged() || response.clicked() {
-                                if !self.stroke_snapshot_taken {
-                                    self.undo.push(map.snapshot());
-                                    self.redo.clear();
-                                    self.stroke_snapshot_taken = true;
-                                }
-                                // Interpolate stamps along the drag segment.
-                                let from = self.last_paint_pos.unwrap_or((mx, my));
-                                let dist = ((mx - from.0).powi(2) + (my - from.1).powi(2)).sqrt();
-                                let steps = ((dist / (self.brush as f64 * 0.4)).ceil() as usize).clamp(1, 64);
-                                let mut changed = 0;
-                                for i in 1..=steps {
-                                    let t = i as f64 / steps as f64;
-                                    let (px, py) = (from.0 + (mx - from.0) * t, from.1 + (my - from.1) * t);
-                                    changed += if self.tool == Tool::PaintKingdom {
-                                        map.paint(px, py, self.brush as f64, self.paint_state)
-                                    } else {
-                                        map.paint_height(px, py, self.brush as f64, self.height_delta as f64 / steps as f64)
-                                    };
-                                }
-                                self.last_paint_pos = Some((mx, my));
-                                if changed == 0 {
-                                    self.status = "no land cells under brush (sea?)".into();
-                                }
-                                if changed > 0 {
-                                    self.dirty = true;
-                                    self.status = format!("edited {changed} cells — Undo available");
-                                }
-                            }
-                        }
-                        Tool::Towns => {
-                            if response.clicked() {
-                                // Select nearest town within 14px, else add.
-                                let nearest = map
-                                    .active_burgs()
-                                    .map(|b| (b.id, (b.x - mx).powi(2) + (b.y - my).powi(2)))
-                                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-                                let threshold = (14.0 / self.zoom as f64).powi(2);
-                                if let Some((id, d)) = nearest {
-                                    if d <= threshold {
-                                        self.selected_burg = Some(id);
-                                    } else {
-                                        self.undo.push(map.snapshot());
-                                        self.redo.clear();
-                                        let name = if self.new_town_name.trim().is_empty() {
-                                            "Newtown".to_string()
-                                        } else {
-                                            self.new_town_name.trim().to_string()
-                                        };
-                                        self.selected_burg = map.add_burg(mx, my, name);
-                                        self.status = "town added".into();
-                                    }
-                                }
-                            } else if response.dragged() {
-                                if let Some(id) = self.selected_burg {
-                                    if !self.stroke_snapshot_taken {
-                                        self.undo.push(map.snapshot());
-                                        self.redo.clear();
-                                        self.stroke_snapshot_taken = true;
-                                    }
-                                    map.move_burg(id, mx, my);
-                                }
-                            }
-                        }
-                        Tool::Select => {
-                            if response.clicked() {
-                                if let Some(cell) = map.nearest_land_cell(mx, my) {
-                                    let state = map.cells[cell].state;
-                                    if state != 0 {
-                                        self.paint_state = state;
-                                        if let Some(s) = map.states.iter().find(|s| s.id == state) {
-                                            self.hex_text =
-                                                format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
-                                            self.status = format!("selected kingdom {}", s.name);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Terrain + kingdoms / cultures.
-                if self.layers.terrain || self.layers.kingdoms || self.layers.cultures {
-                    let r = (map.spacing as f32 * 0.98 * self.zoom).max(1.0);
-                    let culture_palette: [[u8; 3]; 8] = [
-                        [200, 120, 120], [120, 200, 140], [120, 150, 220], [220, 190, 110],
-                        [180, 130, 210], [110, 200, 200], [220, 150, 90], [160, 200, 110],
-                    ];
-                    for cell in &map.cells {
-                        if !cell.is_land() {
-                            continue;
-                        }
-                        let pos = to_screen(cell.x, cell.y);
-                        if !rect.expand(r).contains(pos) {
-                            continue;
-                        }
-                        let mut color = if self.layers.terrain { terrain_color(cell.height) } else { WATER[2] };
-                        if self.layers.cultures && cell.is_land() && cell.culture != 0 {
-                            color = culture_palette[(cell.culture as usize) % 8];
-                        } else if self.layers.kingdoms && cell.is_land() && cell.state != 0 {
-                            if let Some(s) = map.states.iter().find(|s| s.id == cell.state) {
-                                color = blend(color, s.color, 0.28);
-                            }
-                        }
-                        if cell.polygon.len() >= 3 {
-                            let pts: Vec<Pos2> =
-                                cell.polygon.iter().map(|&(x, y)| to_screen(x, y)).collect();
-                            painter.add(egui::Shape::convex_polygon(pts, c32(color), Stroke::NONE));
-                        } else {
-                            painter.circle_filled(pos, r, c32(color));
-                        }
-                    }
-                }
-                // Borders.
-                if self.layers.borders {
-                    for (i, cell) in map.cells.iter().enumerate() {
-                        if !cell.is_land() || cell.state == 0 {
-                            continue;
-                        }
-                        for &n in &cell.neighbors {
-                            if n <= i {
-                                continue;
-                            }
-                            let other = &map.cells[n];
-                            if other.is_land() && other.state != 0 && other.state != cell.state {
-                                let mid = to_screen((cell.x + other.x) / 2.0, (cell.y + other.y) / 2.0);
-                                painter.circle_filled(mid, 1.3, Color32::from_rgb(45, 40, 35));
-                            }
-                        }
-                    }
-                }
-                if self.layers.routes {
-                    for route in &map.routes {
-                        let color = if route.group == "searoutes" {
-                            Color32::from_rgb(90, 120, 180)
-                        } else {
-                            Color32::from_rgb(120, 85, 50)
-                        };
-                        for pair in route.points.windows(2) {
-                            painter.line_segment(
-                                [to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1)],
-                                Stroke::new(1.0, color),
-                            );
-                        }
-                    }
-                }
-                if self.layers.rivers {
-                    for river in &map.rivers {
-                        let pts: Vec<Pos2> = river
-                            .cells
-                            .iter()
-                            .filter_map(|&c| map.cells.get(c))
-                            .map(|c| to_screen(c.x, c.y))
-                            .collect();
-                        for pair in pts.windows(2) {
-                            painter.line_segment([pair[0], pair[1]], Stroke::new(1.3, Color32::from_rgb(60, 110, 190)));
-                        }
-                    }
-                }
-                if self.layers.towns {
-                    for burg in map.active_burgs() {
-                        let pos = to_screen(burg.x, burg.y);
-                        let selected = self.selected_burg == Some(burg.id);
-                        if burg.capital {
-                            painter.circle_filled(pos, 4.0, Color32::BLACK);
-                            painter.circle_stroke(pos, 6.0, Stroke::new(1.2, Color32::WHITE));
-                        } else {
-                            painter.circle_filled(pos, 2.0, Color32::from_gray(35));
-                        }
-                        if selected {
-                            painter.circle_stroke(pos, 9.0, Stroke::new(2.0, ACCENT));
-                        }
-                        if self.layers.labels && (burg.capital || self.zoom > 0.9) {
-                            painter.text(
-                                pos + Vec2::new(7.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &burg.name,
-                                egui::FontId::proportional(if burg.capital { 14.0 } else { 11.0 }),
-                                Color32::from_gray(25),
-                            );
-                        }
-                    }
-                }
-                if self.layers.labels {
-                    for s in map.active_states() {
-                        if let Some(cap) = map.burgs.iter().find(|b| b.id == s.capital_burg) {
-                            painter.text(
-                                to_screen(cap.x, cap.y) + Vec2::new(0.0, -22.0),
-                                egui::Align2::CENTER_CENTER,
-                                &s.name,
-                                egui::FontId::proportional(24.0),
-                                Color32::from_gray(30),
-                            );
-                        }
-                    }
-                }
-                // Brush preview.
-                if matches!(self.tool, Tool::PaintKingdom | Tool::PaintHeight) {
-                    if let Some(pos) = response.hover_pos() {
-                        painter.circle_stroke(pos, self.brush * self.zoom, Stroke::new(1.5, ACCENT));
-                    }
-                }
-                // Compass + scale.
-                let compass = Pos2::new(rect.max.x - 42.0, rect.min.y + 48.0);
-                painter.circle_stroke(compass, 26.0, Stroke::new(1.0, Color32::from_gray(70)));
-                painter.line_segment([compass + Vec2::new(0.0, 20.0), compass + Vec2::new(0.0, -20.0)], Stroke::new(1.5, Color32::from_gray(40)));
-                painter.text(compass + Vec2::new(0.0, -34.0), egui::Align2::CENTER_CENTER, "N", egui::FontId::proportional(15.0), Color32::from_gray(40));
-                let bar_y = rect.max.y - 22.0;
-                let bar_x = rect.min.x + 22.0;
-                let bar_w = 100.0 * self.zoom;
-                painter.line_segment([Pos2::new(bar_x, bar_y), Pos2::new(bar_x + bar_w, bar_y)], Stroke::new(2.0, Color32::from_gray(40)));
-                painter.text(
-                    Pos2::new(bar_x + bar_w / 2.0, bar_y - 12.0),
-                    egui::Align2::CENTER_CENTER,
-                    "100",
-                    egui::FontId::proportional(11.0),
-                    Color32::from_gray(40),
-                );
+                canvas_rect = ui.available_rect_before_wrap();
+                self.canvas(ui);
             });
+        let _ = canvas_rect;
+
+        // ---- Modals ----
+        if self.show_help {
+            egui::Window::new("Shortcuts").collapsible(false).resizable(false).show(&ctx, |ui| {
+                for (k, v) in [
+                    ("V B C H T F I M", "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure"),
+                    ("Space+drag / middle-drag", "Pan"),
+                    ("Wheel", "Zoom to cursor"),
+                    ("Ctrl+0", "Fit map"),
+                    ("[ ]", "Brush size"),
+                    ("1–5", "Layer presets"),
+                    ("Ctrl+K", "Search"),
+                    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+                    ("Ctrl+S / Ctrl+Shift+S", "Save / Save as"),
+                    ("Ctrl+O / Ctrl+E", "Open / Export PNG"),
+                    ("Tab", "Hide chrome"),
+                    ("Esc", "Cancel / clear measure"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(k).strong().monospace());
+                        ui.label(v);
+                    });
+                }
+                if ui.button("Close").clicked() { self.show_help = false; }
+            });
+        }
+        if let Some(id) = self.confirm_delete_kingdom {
+            egui::Window::new("Delete kingdom?").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label("Territory becomes Neutrals, towns stay. Undo can bring it back.");
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        self.push_undo();
+                        if let Some(map) = &mut self.map {
+                            map.delete_state(id);
+                        }
+                        self.dirty = true;
+                        self.confirm_delete_kingdom = None;
+                        self.status = "Kingdom deleted (undo available)".into();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_kingdom = None;
+                    }
+                });
+            });
+        }
+        if self.confirm_close {
+            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label("Save before closing?");
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        self.save();
+                        self.allow_close = true;
+                        self.confirm_close = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Discard").clicked() {
+                        self.allow_close = true;
+                        self.confirm_close = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_close = false;
+                    }
+                });
+            });
+        }
+    }
+}
+
+impl App {
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Search results
+            if !self.search.trim().is_empty() {
+                section(ui, "SEARCH");
+                let q = self.search.trim().to_lowercase();
+                let mut jump: Option<(f64, f64)> = None;
+                if let Some(map) = &self.map {
+                    for b in map.active_burgs().filter(|b| b.name.to_lowercase().contains(&q)).take(8) {
+                        if ui.button(format!("⌂ {} {}", b.name, if b.capital { "(capital)" } else { "" })).clicked() {
+                            self.selected_burg = Some(b.id);
+                            jump = Some((b.x, b.y));
+                        }
+                    }
+                    for s in map.active_states().filter(|s| s.name.to_lowercase().contains(&q)) {
+                        if ui.button(format!("⚑ Kingdom {}", s.name)).clicked() {
+                            self.paint_state = s.id;
+                            if let Some((x, y)) = map.state_centroid(s.id) {
+                                jump = Some((x, y));
+                            }
+                        }
+                    }
+                }
+                if let Some((x, y)) = jump {
+                    let rect = ui.ctx().input(|i| i.viewport_rect());
+                    self.jump_to(x, y, rect);
+                    self.search.clear();
+                }
+            }
+
+            let tool_name = match self.tool {
+                Tool::Select => "INSPECT",
+                Tool::Kingdom => "PAINT KINGDOM",
+                Tool::Culture => "PAINT CULTURE",
+                Tool::Height => "HEIGHT BRUSH",
+                Tool::Towns => "TOWNS",
+                Tool::Fill => "FILL KINGDOM",
+                Tool::Eyedropper => "EYEDROPPER",
+                Tool::Measure => "MEASURE",
+            };
+            section(ui, tool_name);
+            if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height) {
+                ui.add(egui::Slider::new(&mut self.brush, 4.0..=140.0).text("Brush (map units)"));
+            }
+            if self.tool == Tool::Height {
+                ui.add(egui::Slider::new(&mut self.height_delta, -12.0..=12.0).text("Raise / lower"));
+                ui.label(egui::RichText::new("Coastline is locked: height never crosses sea level.").color(MUTED).small());
+            }
+            if self.tool == Tool::Measure {
+                ui.label("Click points on the map. Esc clears.");
+                if self.measure.len() >= 2 {
+                    if let Some(map) = &self.map {
+                        let mut total = 0.0;
+                        for pair in self.measure.windows(2) {
+                            total += ((pair[1].0 - pair[0].0).powi(2) + (pair[1].1 - pair[0].1).powi(2)).sqrt();
+                        }
+                        ui.label(egui::RichText::new(format!(
+                            "{:.0} {}",
+                            total * map.distance_scale,
+                            map.distance_unit
+                        )).strong().size(18.0));
+                    }
+                }
+            }
+
+            if let Some(map) = &mut self.map {
+                // Kingdoms
+                section(ui, &format!("KINGDOMS — {}", map.name.to_uppercase()));
+                let stats = map.state_stats();
+                let mut states: Vec<_> = map.active_states().cloned().collect();
+                states.sort_by(|a, b| a.name.cmp(&b.name));
+                for s in &states {
+                    let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, c32(s.color));
+                        if ui
+                            .selectable_label(self.paint_state == s.id, format!("{} — {cells} cells · {towns} towns", s.name))
+                            .clicked()
+                        {
+                            self.paint_state = s.id;
+                            self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
+                            if self.tool == Tool::Select {
+                                self.tool = Tool::Kingdom;
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_kingdom_name).hint_text("New kingdom name").desired_width(150.0));
+                    if ui.button("+ Create").clicked() {
+                        self.undo.push(map.snapshot());
+                        self.redo.clear();
+                        let name = if self.new_kingdom_name.trim().is_empty() {
+                            "New Kingdom".to_string()
+                        } else {
+                            self.new_kingdom_name.trim().to_string()
+                        };
+                        let palette = [[0xC2,0xA5,0xCF],[0x8F,0xC8,0x9B],[0xE0,0xB0,0x7A],[0x7A,0xB5,0xD6],[0xD6,0x7A,0x9B]];
+                        let color = palette[(map.states.len()) % palette.len()];
+                        let centre = (map.width / 2.0, map.height / 2.0, self.brush as f64);
+                        self.paint_state = map.create_state(name, color, Some(centre));
+                        self.tool = Tool::Kingdom;
+                        self.dirty = true;
+                        self.status = "Kingdom created at map centre — paint its real territory".into();
+                        self.hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+                    }
+                });
+                ui.label("Selected kingdom name:");
+                if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
+                    let resp = ui.text_edit_singleline(&mut s.name);
+                    if resp.changed() {
+                        s.full_name = s.name.clone();
+                        self.dirty = true;
+                    }
+                }
+                ui.label("Colour (hex, exact):");
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    if let Some(s) = map.states.iter().find(|s| s.id == self.paint_state) {
+                        ui.painter().rect_filled(rect, 4.0, c32(s.color));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.hex_text).desired_width(90.0));
+                    if ui.button("Apply").clicked() {
+                        self.undo.push(map.snapshot());
+                        self.redo.clear();
+                        let ok = map.set_state_color_hex(self.paint_state, &self.hex_text.clone());
+                        self.dirty = ok;
+                        self.status = if ok {
+                            format!("Colour set to {}", self.hex_text)
+                        } else {
+                            "Invalid hex — use #rrggbb".into()
+                        };
+                    }
+                    if ui.button("Delete").clicked() {
+                        self.confirm_delete_kingdom = Some(self.paint_state);
+                    }
+                });
+
+                // Cultures
+                section(ui, "CULTURES");
+                let cultures: Vec<_> = map.active_cultures().cloned().collect();
+                for c in &cultures {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, c32(c.color));
+                        if ui.selectable_label(self.paint_culture == c.id, &c.name).clicked() {
+                            self.paint_culture = c.id;
+                            self.tool = Tool::Culture;
+                            self.layers.cultures = true;
+                            self.layers.kingdoms = false;
+                            self.preset = Preset::Custom;
+                        }
+                    });
+                }
+                if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
+                    ui.label("Culture name:");
+                    if ui.text_edit_singleline(&mut c.name).changed() {
+                        self.dirty = true;
+                    }
+                }
+
+                // Towns
+                section(ui, "TOWNS");
+                ui.label(egui::RichText::new("Towns tool: click map to add, click a town to select, drag to move.").color(MUTED).small());
+                ui.horizontal(|ui| {
+                    ui.label("New town:");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_town_name).desired_width(110.0));
+                });
+                if let Some(id) = self.selected_burg {
+                    let mut make_capital = false;
+                    let mut delete = false;
+                    if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
+                        ui.label(format!("Selected: {}{}", b.name, if b.capital { " (capital)" } else { "" }));
+                        if ui.text_edit_singleline(&mut b.name).changed() {
+                            self.dirty = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Population (k):");
+                            if ui.add(egui::DragValue::new(&mut b.population).speed(0.1).range(0.0..=500.0)).changed() {
+                                self.dirty = true;
+                            }
+                        });
+                        if !b.capital && ui.button("Make capital of its kingdom").clicked() {
+                            make_capital = true;
+                        }
+                        if ui.button("Delete town").clicked() {
+                            delete = true;
+                        }
+                    }
+                    if make_capital {
+                        self.undo.push(map.snapshot());
+                        self.redo.clear();
+                        if map.set_capital(id) {
+                            self.dirty = true;
+                            self.status = "Capital reassigned".into();
+                        }
+                    }
+                    if delete {
+                        self.undo.push(map.snapshot());
+                        self.redo.clear();
+                        if map.delete_burg(id) {
+                            self.selected_burg = None;
+                            self.dirty = true;
+                            self.status = "Town deleted (undo available)".into();
+                        } else {
+                            self.status = "Capitals cannot be deleted — reassign capital first".into();
+                        }
+                    }
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
+                        map.active_burgs().count(),
+                        map.rivers.len(),
+                        map.routes.len(),
+                        map.active_cultures().count(),
+                        map.provinces.iter().filter(|p| p.id != 0 && !p.removed).count()
+                    ))
+                    .color(MUTED)
+                    .small(),
+                );
+            }
+
+            // Layers
+            section(ui, "LAYERS");
+            let mut changed = false;
+            changed |= ui.checkbox(&mut self.layers.terrain, "Terrain (Islamabad)").changed();
+            changed |= ui.checkbox(&mut self.layers.kingdoms, "Kingdoms").changed();
+            if self.layers.kingdoms {
+                let mut alpha = self.layers.kingdom_alpha as f32;
+                if ui.add(egui::Slider::new(&mut alpha, 0.0..=0.85).text("Kingdom wash")).changed() {
+                    self.layers.kingdom_alpha = alpha as f64;
+                }
+            }
+            changed |= ui.checkbox(&mut self.layers.borders, "Borders").changed();
+            changed |= ui.checkbox(&mut self.layers.cultures, "Cultures").changed();
+            changed |= ui.checkbox(&mut self.layers.biomes, "Biomes").changed();
+            changed |= ui.checkbox(&mut self.layers.provinces, "Provinces").changed();
+            changed |= ui.checkbox(&mut self.layers.rivers, "Rivers").changed();
+            changed |= ui.checkbox(&mut self.layers.routes, "Routes").changed();
+            changed |= ui.checkbox(&mut self.layers.towns, "Towns").changed();
+            changed |= ui.checkbox(&mut self.layers.labels, "Labels").changed();
+            if changed {
+                self.preset = Preset::Custom;
+            }
+        });
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = response.rect;
+        painter.rect_filled(rect, 0.0, c32(WATER[0]));
+
+        if self.fit_pending {
+            if let Some(map) = &self.map {
+                let zx = rect.width() / map.width as f32;
+                let zy = rect.height() / map.height as f32;
+                self.zoom = (zx.min(zy) * 0.97).clamp(0.05, 5.0);
+                self.offset = Vec2::new(
+                    (rect.width() - map.width as f32 * self.zoom) / 2.0,
+                    (rect.height() - map.height as f32 * self.zoom) / 2.0,
+                );
+            }
+            self.fit_pending = false;
+        }
+
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let old = self.zoom;
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.05, 6.0);
+                if let Some(pos) = response.hover_pos() {
+                    let rel = pos - rect.min - self.offset;
+                    self.offset -= rel * (self.zoom / old - 1.0);
+                }
+            }
+        }
+        let space_pan = ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down());
+        let panning = self.tool == Tool::Select || space_pan;
+        if response.dragged() && panning {
+            self.offset += response.drag_delta();
+        }
+        if response.drag_stopped() {
+            self.stroke_snapshot_taken = false;
+            self.last_paint_pos = None;
+        }
+
+        let Some(map) = &mut self.map else {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "No map loaded — Ctrl+O to open", egui::FontId::proportional(20.0), Color32::DARK_GRAY);
+            return;
+        };
+        let zoom = self.zoom;
+        let offset = self.offset;
+        let to_screen = |x: f64, y: f64| {
+            Pos2::new(rect.min.x + offset.x + x as f32 * zoom, rect.min.y + offset.y + y as f32 * zoom)
+        };
+        let to_map = |pos: Pos2| {
+            (
+                ((pos.x - rect.min.x - offset.x) / zoom) as f64,
+                ((pos.y - rect.min.y - offset.y) / zoom) as f64,
+            )
+        };
+
+        // Pointer readout
+        if let Some(pos) = response.hover_pos() {
+            let (mx, my) = to_map(pos);
+            if let Some(ci) = map.cell_at(mx, my) {
+                let cell = &map.cells[ci];
+                let kingdom = map.states.iter().find(|s| s.id == cell.state).map(|s| s.name.clone()).unwrap_or_else(|| "—".into());
+                let biome = map.biomes.iter().find(|b| b.id == cell.biome).map(|b| b.name.clone()).unwrap_or_default();
+                self.pointer_info = format!(
+                    "{:.0}, {:.0} · h {:.0} · {} · {}",
+                    mx, my, cell.height, kingdom, biome
+                );
+            }
+        }
+
+        // Tool actions
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (mx, my) = to_map(pos);
+            match self.tool {
+                Tool::Kingdom | Tool::Culture | Tool::Height => {
+                    if (response.dragged() || response.clicked()) && !space_pan {
+                        if !self.stroke_snapshot_taken {
+                            self.undo.push(map.snapshot());
+                            self.redo.clear();
+                            self.stroke_snapshot_taken = true;
+                        }
+                        let from = self.last_paint_pos.unwrap_or((mx, my));
+                        let dist = ((mx - from.0).powi(2) + (my - from.1).powi(2)).sqrt();
+                        let steps = ((dist / (self.brush as f64 * 0.4)).ceil() as usize).clamp(1, 64);
+                        let mut changed = 0;
+                        for i in 1..=steps {
+                            let t = i as f64 / steps as f64;
+                            let (px, py) = (from.0 + (mx - from.0) * t, from.1 + (my - from.1) * t);
+                            changed += match self.tool {
+                                Tool::Kingdom => map.paint(px, py, self.brush as f64, self.paint_state),
+                                Tool::Culture => map.paint_culture(px, py, self.brush as f64, self.paint_culture),
+                                _ => map.paint_height(px, py, self.brush as f64, self.height_delta as f64 / steps as f64),
+                            };
+                        }
+                        self.last_paint_pos = Some((mx, my));
+                        if changed == 0 {
+                            self.status = "No land cells under brush (sea?)".into();
+                        } else {
+                            self.dirty = true;
+                            self.status = format!("Edited {changed} cells — Undo available");
+                        }
+                    }
+                }
+                Tool::Fill => {
+                    if response.clicked() {
+                        self.undo.push(map.snapshot());
+                        self.redo.clear();
+                        let changed = map.fill_state(mx, my, self.paint_state);
+                        self.dirty = changed > 0;
+                        self.status = format!("Filled {changed} cells");
+                    }
+                }
+                Tool::Eyedropper => {
+                    if response.clicked() {
+                        if let Some(ci) = map.nearest_land_cell(mx, my) {
+                            let (state, culture) = (map.cells[ci].state, map.cells[ci].culture);
+                            if state != 0 {
+                                self.paint_state = state;
+                                if let Some(s) = map.states.iter().find(|s| s.id == state) {
+                                    self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
+                                }
+                            }
+                            if culture != 0 {
+                                self.paint_culture = culture;
+                            }
+                            self.status = "Picked kingdom/culture under cursor".into();
+                            self.tool = Tool::Kingdom;
+                        }
+                    }
+                }
+                Tool::Measure => {
+                    if response.clicked() {
+                        self.measure.push((mx, my));
+                    }
+                }
+                Tool::Towns => {
+                    if response.clicked() {
+                        let nearest = map
+                            .active_burgs()
+                            .map(|b| (b.id, (b.x - mx).powi(2) + (b.y - my).powi(2)))
+                            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                        let threshold = (14.0 / zoom as f64).powi(2);
+                        match nearest {
+                            Some((id, d)) if d <= threshold => self.selected_burg = Some(id),
+                            _ => {
+                                self.undo.push(map.snapshot());
+                                self.redo.clear();
+                                let name = if self.new_town_name.trim().is_empty() {
+                                    "Newtown".to_string()
+                                } else {
+                                    self.new_town_name.trim().to_string()
+                                };
+                                self.selected_burg = map.add_burg(mx, my, name);
+                                self.dirty = self.selected_burg.is_some();
+                                self.status = if self.selected_burg.is_some() {
+                                    "Town added".into()
+                                } else {
+                                    "Too far from land — town not added".into()
+                                };
+                            }
+                        }
+                    } else if response.dragged() {
+                        if let Some(id) = self.selected_burg {
+                            if !self.stroke_snapshot_taken {
+                                self.undo.push(map.snapshot());
+                                self.redo.clear();
+                                self.stroke_snapshot_taken = true;
+                            }
+                            if map.move_burg(id, mx, my) {
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                Tool::Select => {
+                    if response.clicked() {
+                        if let Some(ci) = map.nearest_land_cell(mx, my) {
+                            let state = map.cells[ci].state;
+                            if state != 0 {
+                                self.paint_state = state;
+                                if let Some(s) = map.states.iter().find(|s| s.id == state) {
+                                    self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
+                                    self.status = format!("Selected kingdom {}", s.name);
+                                }
+                            }
+                            let nearest = map
+                                .active_burgs()
+                                .map(|b| (b.id, (b.x - mx).powi(2) + (b.y - my).powi(2)))
+                                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                            if let Some((id, d)) = nearest {
+                                if d <= (14.0 / zoom as f64).powi(2) {
+                                    self.selected_burg = Some(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sea depth + land cells
+        let culture_color = |id: u32| map.cultures.iter().find(|c| c.id == id).map(|c| c.color);
+        for cell in &map.cells {
+            let pos = to_screen(cell.x, cell.y);
+            if !rect.expand(40.0).contains(pos) {
+                continue;
+            }
+            if cell.polygon.len() < 3 {
+                continue;
+            }
+            let pts: Vec<Pos2> = cell.polygon.iter().map(|&(x, y)| to_screen(x, y)).collect();
+            if !cell.is_land() {
+                if self.layers.terrain {
+                    let near_land = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
+                    let near_coast = cell.neighbors.iter().any(|&n| map.cells[n].neighbors.iter().any(|&m| map.cells[m].is_land()));
+                    let col = if near_land { WATER[2] } else if near_coast { WATER[1] } else { WATER[0] };
+                    painter.add(egui::Shape::convex_polygon(pts, c32(col), Stroke::NONE));
+                }
+                continue;
+            }
+            let mut color = if self.layers.terrain { terrain_color(cell.height) } else { WATER[2] };
+            if self.layers.biomes {
+                if let Some(b) = map.biomes.iter().find(|b| b.id == cell.biome) {
+                    color = blend(color, b.color, 0.72);
+                }
+            } else if self.layers.cultures && cell.culture != 0 {
+                if let Some(c) = culture_color(cell.culture) {
+                    color = blend(color, c, 0.62);
+                }
+            } else if self.layers.provinces && cell.province != 0 {
+                if let Some(pr) = map.provinces.iter().find(|p| p.id == cell.province) {
+                    color = blend(color, pr.color, 0.55);
+                }
+            } else if self.layers.kingdoms && cell.state != 0 {
+                if let Some(s) = map.states.iter().find(|s| s.id == cell.state) {
+                    color = blend(color, s.color, self.layers.kingdom_alpha);
+                }
+            }
+            painter.add(egui::Shape::convex_polygon(pts, c32(color), Stroke::NONE));
+        }
+
+        // Coast + borders (shared edges)
+        for (i, cell) in map.cells.iter().enumerate() {
+            for &n in &cell.neighbors {
+                if n <= i {
+                    continue;
+                }
+                let other = &map.cells[n];
+                let coast = cell.is_land() != other.is_land();
+                let border = self.layers.borders
+                    && cell.is_land()
+                    && other.is_land()
+                    && cell.state != 0
+                    && other.state != 0
+                    && cell.state != other.state;
+                if !coast && !border {
+                    continue;
+                }
+                if let Some((a, b)) = shared_edge(cell, other) {
+                    let (a, b) = (to_screen(a.0, a.1), to_screen(b.0, b.1));
+                    if coast {
+                        painter.line_segment([a, b], Stroke::new(1.1, Color32::from_rgb(70, 90, 105)));
+                    } else {
+                        painter.line_segment([a, b], Stroke::new(2.4, Color32::from_rgb(245, 240, 225)));
+                        painter.line_segment([a, b], Stroke::new(1.3, Color32::from_rgb(52, 44, 36)));
+                    }
+                }
+            }
+        }
+
+        if self.layers.routes {
+            for route in &map.routes {
+                let sea = route.group == "searoutes";
+                let color = if sea { Color32::from_rgb(80, 110, 170) } else { Color32::from_rgb(122, 84, 48) };
+                for pair in route.points.windows(2) {
+                    let (a, b) = (to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1));
+                    let len = a.distance(b);
+                    let dashes = (len / 7.0) as usize;
+                    for d in 0..dashes.max(1) {
+                        if d % 2 == 0 {
+                            let t0 = d as f32 / dashes.max(1) as f32;
+                            let t1 = ((d + 1) as f32 / dashes.max(1) as f32).min(1.0);
+                            painter.line_segment([a.lerp(b, t0), a.lerp(b, t1)], Stroke::new(1.1, color));
+                        }
+                    }
+                }
+            }
+        }
+        if self.layers.rivers {
+            for river in &map.rivers {
+                let pts: Vec<Pos2> = river
+                    .cells
+                    .iter()
+                    .filter_map(|&c| map.cells.get(c))
+                    .map(|c| to_screen(c.x, c.y))
+                    .collect();
+                let w = if river.length > 90.0 { 1.8 } else { 1.2 };
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], Stroke::new(w, Color32::from_rgb(52, 102, 186)));
+                }
+            }
+        }
+
+        // Towns + labels with declutter
+        let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
+        let mut placed: Vec<egui::Rect> = Vec::new();
+        if self.layers.labels {
+            for s in map.active_states() {
+                if let Some((x, y)) = map.state_centroid(s.id) {
+                    let pos = to_screen(x, y);
+                    let size = (26.0 * zoom).clamp(13.0, 34.0);
+                    for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                        painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(246, 241, 226));
+                    }
+                    painter.text(pos, egui::Align2::CENTER_CENTER, s.name.to_uppercase(), cinzel(size), Color32::from_rgb(38, 32, 26));
+                    placed.push(egui::Rect::from_center_size(pos, Vec2::new(size * 2.2, size)));
+                }
+            }
+        }
+        if self.layers.towns {
+            let mut burgs: Vec<_> = map.active_burgs().collect();
+            burgs.sort_by(|a, b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));
+            for burg in burgs {
+                let pos = to_screen(burg.x, burg.y);
+                if burg.capital {
+                    painter.circle_filled(pos, 5.0, Color32::from_rgb(250, 247, 238));
+                    painter.circle_filled(pos, 3.2, Color32::from_rgb(25, 22, 18));
+                    painter.circle_filled(pos, 1.3, Color32::from_rgb(250, 247, 238));
+                } else {
+                    painter.circle_filled(pos, 2.4, Color32::from_rgb(250, 247, 238));
+                    painter.circle_filled(pos, 1.5, Color32::from_rgb(45, 40, 34));
+                }
+                if self.selected_burg == Some(burg.id) {
+                    painter.circle_stroke(pos, 10.0, Stroke::new(2.0, ACCENT));
+                }
+                if self.layers.labels && (burg.capital || zoom > 0.85) {
+                    let size = if burg.capital { 15.0 } else { 12.0 };
+                    let label_rect = egui::Rect::from_min_size(pos + Vec2::new(8.0, -8.0), Vec2::new(burg.name.len() as f32 * size * 0.62, size));
+                    if burg.capital || !placed.iter().any(|r| r.intersects(label_rect)) {
+                        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                            painter.text(pos + Vec2::new(8.0 + dx, dy), egui::Align2::LEFT_CENTER, &burg.name, cinzel(size), Color32::from_rgb(246, 241, 226));
+                        }
+                        painter.text(pos + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, &burg.name, cinzel(size), Color32::from_rgb(43, 38, 30));
+                        placed.push(label_rect);
+                    }
+                }
+            }
+        }
+
+        // Measure overlay
+        if self.measure.len() >= 2 {
+            for pair in self.measure.windows(2) {
+                painter.line_segment(
+                    [to_screen(pair[0].0, pair[0].1), to_screen(pair[1].0, pair[1].1)],
+                    Stroke::new(2.0, ACCENT),
+                );
+            }
+        }
+        for &(x, y) in &self.measure {
+            painter.circle_filled(to_screen(x, y), 4.0, ACCENT);
+        }
+
+        // Brush preview
+        if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height) {
+            if let Some(pos) = response.hover_pos() {
+                painter.circle_stroke(pos, self.brush * zoom, Stroke::new(1.5, Color32::WHITE));
+                painter.circle_stroke(pos, self.brush * zoom, Stroke::new(0.7, Color32::from_gray(40)));
+                painter.circle_filled(pos, 2.0, Color32::WHITE);
+            }
+        }
+
+        // Compass + scale + zoom pill
+        let compass = Pos2::new(rect.max.x - 44.0, rect.min.y + 52.0);
+        painter.circle_stroke(compass, 27.0, Stroke::new(1.0, Color32::from_gray(80)));
+        painter.line_segment([compass + Vec2::new(0.0, 20.0), compass + Vec2::new(0.0, -19.0)], Stroke::new(1.6, Color32::from_gray(45)));
+        painter.line_segment([compass + Vec2::new(-7.0, -7.0), compass + Vec2::new(0.0, -21.0)], Stroke::new(1.6, Color32::from_gray(45)));
+        painter.line_segment([compass + Vec2::new(7.0, -7.0), compass + Vec2::new(0.0, -21.0)], Stroke::new(1.6, Color32::from_gray(45)));
+        painter.text(compass + Vec2::new(0.0, -36.0), egui::Align2::CENTER_CENTER, "N", cinzel(16.0), Color32::from_gray(45));
+        let km_raw = 140.0 * map.distance_scale;
+        let km = [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0]
+            .into_iter()
+            .min_by(|a, b| (a - km_raw).abs().partial_cmp(&(b - km_raw).abs()).unwrap())
+            .unwrap();
+        let bar_w = (km / map.distance_scale.max(0.001)) as f32 * zoom;
+        let bar_y = rect.max.y - 24.0;
+        let bar_x = rect.min.x + 24.0;
+        for i in 0..4 {
+            let col = if i % 2 == 0 { Color32::from_gray(40) } else { Color32::from_rgb(246, 241, 226) };
+            painter.rect_filled(
+                egui::Rect::from_min_size(Pos2::new(bar_x + bar_w * i as f32 / 4.0, bar_y), Vec2::new(bar_w / 4.0, 6.0)),
+                0.0,
+                col,
+            );
+        }
+        painter.text(Pos2::new(bar_x, bar_y - 12.0), egui::Align2::CENTER_CENTER, "0", cinzel(13.0), Color32::from_gray(45));
+        painter.text(
+            Pos2::new(bar_x + bar_w, bar_y - 12.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{} {}", km as i64, map.distance_unit),
+            cinzel(13.0),
+            Color32::from_gray(45),
+        );
     }
 }

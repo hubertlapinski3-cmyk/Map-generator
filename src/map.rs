@@ -1291,6 +1291,39 @@ mod tests {
         assert_eq!(reloaded.cells.len(), 4513);
     }
 
+
+    #[test]
+    fn create_fill_delete_kingdom_and_capital() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let ga = map.capitals().into_iter().find(|b| b.name == "Ga").unwrap().clone();
+        let id = map.create_state("Testland".into(), [10, 20, 30], Some((ga.x, ga.y, 30.0)));
+        assert!(map.active_states().any(|s| s.id == id));
+        assert_eq!(map.state_components(id), 1);
+        let out = std::env::temp_dir().join("fantasy-generator-create.map");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.active_states().count(), 11);
+        // Fill whole component back to H, then delete test kingdom.
+        let h = re.active_states().find(|s| s.name == "H").unwrap().id;
+        let mut map = re;
+        assert!(map.fill_state(ga.x, ga.y, h) > 0);
+        assert!(map.delete_state(id));
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.active_states().count(), 10);
+        // Capital reassignment + culture paint round-trip.
+        let mut map = re;
+        let hb = map.active_burgs().find(|b| b.name == "Hb").unwrap().id;
+        assert!(map.set_capital(hb));
+        let cult = map.active_cultures().next().unwrap().id;
+        assert!(map.paint_culture(ga.x, ga.y, 40.0, cult) > 0);
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert!(re.burgs.iter().find(|b| b.id == hb).unwrap().capital);
+        assert!(re.cells.iter().any(|c| c.culture == cult));
+    }
+
     /// Real ARE files, only when MAP_GENERATOR_TEST_MAP is set (not committed).
     #[test]
     fn parses_are_when_provided() {
