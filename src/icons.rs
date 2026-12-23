@@ -46,6 +46,24 @@ impl IconKind {
             Self::Bridge => "Bridge", Self::Ruin => "Ruin",
         }
     }
+    /// Stable sidecar slug (never rename: user files carry these).
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Mountain => "mountain", Self::SnowMountain => "snow-mountain",
+            Self::Hills => "hills", Self::Conifer => "conifer",
+            Self::Deciduous => "deciduous", Self::Cactus => "cactus",
+            Self::Dune => "dune", Self::Swamp => "swamp",
+            Self::Castle => "castle", Self::Town => "town",
+            Self::Village => "village", Self::Port => "port",
+            Self::Tower => "tower", Self::Monastery => "monastery",
+            Self::Compass => "compass", Self::Ship => "ship",
+            Self::Dragon => "dragon", Self::Anchor => "anchor",
+            Self::Bridge => "bridge", Self::Ruin => "ruin",
+        }
+    }
+    pub fn from_slug(slug: &str) -> Option<IconKind> {
+        IconKind::ALL.into_iter().find(|k| k.slug() == slug)
+    }
     pub fn ink(&self) -> [u8; 3] {
         match self {
             Self::Mountain | Self::SnowMountain | Self::Hills => [92, 70, 52],
@@ -313,6 +331,121 @@ pub fn contact_sheet(map_name: &str, width_km: f64, height_km: f64) -> RgbImage 
     img
 }
 
+
+/// One user-placed decorative icon (pass 26). FG-only layer:
+/// Hubert skipped Azgaar markers, so these never enter the .map;
+/// they persist in a JSON sidecar beside it and render into
+/// PNG/SVG exports. Coordinates are map units; size is the icon
+/// box in map units (zoom-independent, like a printed map).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedIcon {
+    pub id: u32,
+    pub kind: IconKind,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+}
+impl PlacedIcon {
+    pub fn clamped(mut self, width: f64, height: f64) -> Self {
+        self.x = if self.x.is_finite() { self.x.clamp(0.0, width) } else { width / 2.0 };
+        self.y = if self.y.is_finite() { self.y.clamp(0.0, height) } else { height / 2.0 };
+        self.size = if self.size.is_finite() { self.size.clamp(8.0, 220.0) } else { 36.0 };
+        self
+    }
+}
+
+/// Sidecar path for a .map: `ARE.map` -> `ARE.map.fg-decor.json`
+/// (appended, so it can never collide with another map's file).
+pub fn sidecar_path(map_path: &std::path::Path) -> std::path::PathBuf {
+    let mut s = map_path.as_os_str().to_os_string();
+    s.push(".fg-decor.json");
+    std::path::PathBuf::from(s)
+}
+
+pub fn decor_to_json(map_name: &str, icons: &[PlacedIcon]) -> String {
+    let arr: Vec<serde_json::Value> = icons.iter().map(|i| serde_json::json!({
+        "id": i.id, "kind": i.kind.slug(),
+        "x": (i.x * 100.0).round() / 100.0,
+        "y": (i.y * 100.0).round() / 100.0,
+        "size": (i.size * 10.0).round() / 10.0,
+    })).collect();
+    serde_json::json!({
+        "fantasyGeneratorDecor": 1,
+        "map": map_name,
+        "note": "FG-only decorative icons; not part of the Azgaar .map. Keep beside it.",
+        "icons": arr,
+    }).to_string()
+}
+
+/// Parse a sidecar. Unknown kinds are skipped (forward-compat),
+/// bad JSON is an error the caller surfaces, never a bricked map.
+pub fn decor_from_json(text: &str, width: f64, height: f64)
+    -> Result<(Vec<PlacedIcon>, usize), String>
+{
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("decor sidecar unparseable: {e}"))?;
+    if v["fantasyGeneratorDecor"].as_u64().unwrap_or(1) > 1 {
+        return Err("decor sidecar is from a newer FantasyGenerator".into());
+    }
+    let Some(arr) = v["icons"].as_array() else {
+        return Err("decor sidecar has no icons array".into());
+    };
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for (n, e) in arr.iter().enumerate() {
+        let Some(kind) = e["kind"].as_str().and_then(IconKind::from_slug) else {
+            skipped += 1; continue;
+        };
+        let (Some(x), Some(y)) = (e["x"].as_f64(), e["y"].as_f64()) else {
+            skipped += 1; continue;
+        };
+        let mut id = e["id"].as_u64().unwrap_or(0) as u32;
+        if id == 0 || !seen.insert(id) {
+            id = (n as u32) + 1;
+            while !seen.insert(id) { id += 1; }
+        }
+        out.push(PlacedIcon { id, kind, x, y,
+            size: e["size"].as_f64().unwrap_or(36.0) }.clamped(width, height));
+    }
+    Ok((out, skipped))
+}
+
+/// SVG group for one placed icon: wobbled ink paths, same glyph
+/// + seed as raster/GUI so exports match the editor.
+pub fn svg_icon(icon: &PlacedIcon) -> String {
+    let ink = icon.kind.ink();
+    let (segs, discs) = glyph(icon.kind);
+    let mut o = format!(
+        "<g data-decor=\"{}\" stroke=\"#{:02x}{:02x}{:02x}\" stroke-width=\"{:.2}\" fill=\"none\" stroke-linecap=\"round\">\n",
+        icon.kind.slug(), ink[0], ink[1], ink[2],
+        (icon.size * 0.055).clamp(0.8, 3.2));
+    // Pale halo disc first (matches atlas PNG readability).
+    o.push_str(&format!(
+        "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"#faf7ee\" fill-opacity=\"0.85\" stroke=\"none\"/>\n",
+        icon.x, icon.y, icon.size * 0.52));
+    for (i, (a, b)) in segs.iter().enumerate() {
+        let seed = (icon.id as u64).wrapping_mul(2654435761)
+            ^ (i as u64).wrapping_mul(0x9E37);
+        let pieces = wobble(*a, *b, seed);
+        let pts: Vec<String> = pieces.iter()
+            .map(|(p, _)| format!("{:.1},{:.1}",
+                icon.x + p.0 * icon.size, icon.y + p.1 * icon.size))
+            .chain(pieces.last().map(|(_, q)| format!("{:.1},{:.1}",
+                icon.x + q.0 * icon.size, icon.y + q.1 * icon.size)))
+            .collect();
+        o.push_str(&format!("<polyline points=\"{}\"/>\n", pts.join(" ")));
+    }
+    for (c, rad) in &discs {
+        o.push_str(&format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"none\"/>\n",
+            icon.x + c.0 * icon.size, icon.y + c.1 * icon.size,
+            rad * icon.size, ink[0], ink[1], ink[2]));
+    }
+    o.push_str("</g>\n");
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +462,33 @@ mod tests {
         }
         let sheet = contact_sheet("ARE", 1066.0, 1598.0);
         assert_eq!(sheet.width(), 1400);
+    }
+
+    #[test]
+    fn decor_sidecar_round_trip_and_svg() {
+        let icons = vec![
+            PlacedIcon { id: 1, kind: IconKind::Dragon, x: 700.25, y: 900.5, size: 64.0 },
+            PlacedIcon { id: 7, kind: IconKind::Ship, x: 120.0, y: 640.0, size: 40.0 },
+        ];
+        let json = decor_to_json("ARE", &icons);
+        let (back, skipped) = decor_from_json(&json, 960.0, 1440.0).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back, icons);
+        // Unknown kind skipped, out-of-bounds clamped, dup ids fixed.
+        let messy = r#"{"icons":[
+            {"id":1,"kind":"ufo","x":1,"y":2,"size":30},
+            {"id":1,"kind":"castle","x":99999,"y":-5,"size":9999},
+            {"id":1,"kind":"ruin","x":10,"y":10}]}"#;
+        let (parsed, skipped) = decor_from_json(messy, 960.0, 1440.0).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!((parsed[0].x, parsed[0].y, parsed[0].size), (960.0, 0.0, 220.0));
+        assert_ne!(parsed[0].id, parsed[1].id);
+        assert!(decor_from_json("not json", 960.0, 1440.0).is_err());
+        assert_eq!(sidecar_path(std::path::Path::new("ARE.map"))
+            .file_name().unwrap(), "ARE.map.fg-decor.json");
+        let svg = svg_icon(&icons[0]);
+        assert!(svg.contains("data-decor=\"dragon\"") && svg.contains("<polyline"));
+        for k in IconKind::ALL { assert_eq!(IconKind::from_slug(k.slug()), Some(k)); }
     }
 }

@@ -444,10 +444,14 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
             .unwrap_or([90, 140, 190]);
         let ocean = blend(deep, [14, 36, 72], 0.62);
         let seg = 96usize;
-        // Atmosphere glow: pale rings just outside the limb.
-        for (r0, r1, col) in [(1.045, 1.10, [70, 110, 160]),
-                              (1.012, 1.045, [110, 160, 215]),
-                              (1.0, 1.012, [170, 205, 240])] {
+        // Atmosphere glow: gradient rings fading into the
+        // backdrop (pass 26: hard 3-band rings read as a seam).
+        let atmo: Vec<(f64, f64, [u8; 3])> = (0..10).map(|i| {
+            let r0 = 1.0 + i as f64 * 0.011;
+            let t = i as f64 / 9.0;
+            (r0, r0 + 0.0115, blend([165, 200, 238], [16, 20, 26], t * t))
+        }).collect();
+        for (r0, r1, col) in atmo {
             for i in 0..seg {
                 let a0 = i as f64 / seg as f64 * std::f64::consts::TAU;
                 let a1 = (i + 1) as f64 / seg as f64 * std::f64::consts::TAU;
@@ -495,6 +499,12 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
             let a = grid[j][i]; let b = grid[j][i + 1];
             let c = grid[j + 1][i]; let d = grid[j + 1][i + 1];
             for (p0, p1, p2) in [(a, b, d), (a, d, c)] {
+                // Globe seam fix: all-water patch triangles are
+                // skipped so the shaded ocean disc shows through
+                // instead of a pasted light-blue rectangle.
+                if view.mode == Mode3d::Globe && !p0.2 && !p1.2 && !p2.2 {
+                    continue;
+                }
                 let rn = raw_normal(p0.0, p1.0, p2.0);
                 if rn[0] * view_dir[0] + rn[1] * view_dir[1] + rn[2] * view_dir[2] <= 0.0 {
                     continue;
@@ -584,13 +594,40 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
         let grat = |pts: Vec<(f64, f64)>, color: [u8; 3], width: f64,
                     lines: &mut Vec<Line3>| {
             let mut run: Vec<(f64, f64)> = Vec::new();
+            let mut prev: Option<([f64; 3], f64)> = None;
             for (lat, lon) in pts {
                 let p = globe_view(globe_point_latlon(map, lat, lon, 8.0), view);
-                if p[2] + 6371.0 > 60.0 {
+                let z = p[2] + 6371.0;
+                if z > 60.0 {
+                    // Interpolate the limb crossing so lines meet
+                    // the disc edge instead of stopping short.
+                    if run.is_empty() {
+                        if let Some((pp, pz)) = prev {
+                            if pz <= 60.0 {
+                                let t = (60.0 - pz) / (z - pz).max(1e-9);
+                                let q = [pp[0] + (p[0] - pp[0]) * t,
+                                         pp[1] + (p[1] - pp[1]) * t,
+                                         pp[2] + (p[2] - pp[2]) * t];
+                                run.push(project(q).0);
+                            }
+                        }
+                    }
                     run.push(project(p).0);
-                } else if run.len() >= 2 {
-                    lines.push(Line3 { pts: std::mem::take(&mut run), depth: 5e5, color, width });
-                } else { run.clear(); }
+                } else {
+                    if let Some((pp, pz)) = prev {
+                        if pz > 60.0 && !run.is_empty() {
+                            let t = (pz - 60.0) / (pz - z).max(1e-9);
+                            let q = [pp[0] + (p[0] - pp[0]) * t,
+                                     pp[1] + (p[1] - pp[1]) * t,
+                                     pp[2] + (p[2] - pp[2]) * t];
+                            run.push(project(q).0);
+                        }
+                    }
+                    if run.len() >= 2 {
+                        lines.push(Line3 { pts: std::mem::take(&mut run), depth: 5e5, color, width });
+                    } else { run.clear(); }
+                }
+                prev = Some((p, z));
             }
             if run.len() >= 2 {
                 lines.push(Line3 { pts: run, depth: 5e5, color, width });
@@ -598,12 +635,12 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
         };
         for lat in (-75..=75).step_by(15) {
             let pts: Vec<_> = (0..=72).map(|i| (lat as f64, -180.0 + i as f64 * 5.0)).collect();
-            let (col, wd) = if lat == 0 { ([200, 220, 245], 1.3) } else { ([150, 185, 225], 0.8) };
+            let (col, wd) = if lat == 0 { ([175, 205, 235], 1.0) } else { ([150, 185, 225], 0.8) };
             grat(pts, col, wd, &mut lines);
         }
         for lon in (-180..180).step_by(15) {
             let pts: Vec<_> = (0..=60).map(|i| (-90.0 + i as f64 * 3.0, lon as f64)).collect();
-            let (col, wd) = if lon == 0 { ([200, 220, 245], 1.3) } else { ([150, 185, 225], 0.8) };
+            let (col, wd) = if lon == 0 { ([175, 205, 235], 1.0) } else { ([150, 185, 225], 0.8) };
             grat(pts, col, wd, &mut lines);
         }
         let (la0, la1, lo0, lo1) = (map.world.lat_s, map.world.lat_n, map.world.lon_w, map.world.lon_e);
@@ -622,14 +659,41 @@ pub fn build_scene_with_grid(map: &MapData, layers: Layers, view: &View3d,
                 labels.push((pos, text));
             }
         };
-        label_at(0.0, map.world.lon_w - 18.0, "0° equator".into(), &mut globe_labels);
-        label_at(map.world.lat_n + 12.0, 0.0, "0°".into(), &mut globe_labels);
-        label_at(la1, lo0, format!("{:.0}°N {:.0}°{}", la1, lo0.abs(), if lo0 < 0.0 { "W" } else { "E" }), &mut globe_labels);
-        label_at(la0, lo1, format!("{:.0}°N {:.0}°{}", la0, lo1.abs(), if lo1 < 0.0 { "W" } else { "E" }), &mut globe_labels);
+        // Priority order for declutter: patch name first.
+        // Corner lat/lon labels only when zoomed enough that the
+        // patch is wide on screen — at planet zoom they stack on
+        // the patch itself (pass 26 readout/label overlap fix).
         let mid_lat = (la0 + la1) / 2.0;
         label_at(mid_lat, lo1 + 9.0, format!("{} {:.0}×{:.0} km", map.name,
             (lo1 - lo0).to_radians() * 6371.0 * mid_lat.to_radians().cos(),
             (la1 - la0).to_radians() * 6371.0), &mut globe_labels);
+        if view.zoom >= 2.5 {
+            label_at(la1, lo0, format!("{:.0}°N {:.0}°{}", la1, lo0.abs(), if lo0 < 0.0 { "W" } else { "E" }), &mut globe_labels);
+            label_at(la0, lo1, format!("{:.0}°N {:.0}°{}", la0, lo1.abs(), if lo1 < 0.0 { "W" } else { "E" }), &mut globe_labels);
+        }
+        label_at(0.0, map.world.lon_w - 18.0, "0° equator".into(), &mut globe_labels);
+        label_at(map.world.lat_n + 12.0, 0.0, "0°".into(), &mut globe_labels);
+        // Declutter: estimated text boxes, shift down then drop.
+        let mut kept: Vec<((f64, f64), String)> = Vec::new();
+        for (pos, text) in globe_labels.drain(..) {
+            let tw = text.chars().count() as f64 * 7.0 + 8.0;
+            let mut placed = None;
+            // First label (patch name) sits east of its anchor so
+            // it never covers the patch itself at planet zoom.
+            let x_off = if kept.is_empty() { tw / 2.0 + 16.0 } else { 0.0 };
+            for dy in [0.0, 20.0, -20.0, 40.0] {
+                let cand = ((pos.0 + x_off).clamp(tw / 2.0 + 4.0, (w - tw / 2.0 - 4.0).max(tw / 2.0 + 4.0)),
+                            (pos.1 + dy).clamp(48.0, (h - 64.0).max(48.0)));
+                let clash = kept.iter().any(|(kp, kt)| {
+                    let kw = kt.chars().count() as f64 * 7.0 + 8.0;
+                    (cand.0 - kp.0).abs() < (tw + kw) / 2.0
+                        && (cand.1 - kp.1).abs() < 18.0
+                });
+                if !clash { placed = Some(cand); break; }
+            }
+            if let Some(cand) = placed { kept.push((cand, text)); }
+        }
+        globe_labels = kept;
     }
     let north = if view.mode == Mode3d::Globe {
         (project(globe_view([0.0, 0.0, 0.0], view)).0,
@@ -942,7 +1006,10 @@ mod tests {
         for mode in [Mode3d::Atlas, Mode3d::TrueScale, Mode3d::Globe, Mode3d::CrossSection] {
             let view = View3d { mode, ..Default::default() };
             let scene = build_scene(&map, Layers::default(), &view, 900.0, 700.0);
-            assert!(scene.tris.len() > 1000, "{mode:?} tris {}", scene.tris.len());
+            // Globe skips all-water patch tris (ocean disc shows
+            // through), so it legitimately has fewer.
+            let min = if mode == Mode3d::Globe { 400 } else { 1000 };
+            assert!(scene.tris.len() > min, "{mode:?} tris {}", scene.tris.len());
             assert!(!scene.readout.is_empty());
             let img = render_scene_png(&map, Layers::default(), &view, 450, 350);
             assert_eq!(img.width(), 450);
@@ -954,7 +1021,7 @@ mod tests {
         let s = build_scene(&map, Layers::default(), &far, 900.0, 700.0);
         // Disc rings+atmosphere only (~5.9k tris); patch culled.
         // Graticule of the visible hemisphere remains, dots gone.
-        assert!(s.tris.len() < 6500, "far globe tris {}", s.tris.len());
+        assert!(s.tris.len() < 8000, "far globe tris {}", s.tris.len());
         assert!(s.dots.is_empty(), "far globe dots {}", s.dots.len());
         assert!(s.readout.contains("12,742") && s.readout.contains("40,075"));
         assert!(s.scale_bar.1 > 50.0 && s.scale_bar.2.contains("km"));
@@ -971,7 +1038,7 @@ mod tests {
         let limb = View3d { mode: Mode3d::Globe,
             yaw: std::f64::consts::FRAC_PI_2 - 0.5, ..Default::default() };
         let s = build_scene(&map, Layers::default(), &limb, 900.0, 700.0);
-        assert!(s.tris.len() > 6500 && s.tris.len() < 45000,
+        assert!(s.tris.len() > 7000 && s.tris.len() < 45000,
             "limb tris {}", s.tris.len());
         assert!(s.tris.iter().all(|t| t.pts.iter()
             .all(|p| p.0.is_finite() && p.1.is_finite())));
@@ -999,5 +1066,26 @@ mod tests {
         let true_view = View3d { mode: Mode3d::TrueScale, ..Default::default() };
         let s = build_scene(&map, Layers::default(), &true_view, 900.0, 700.0);
         assert!(s.readout.contains("true scale"));
+    }
+
+    #[test]
+    fn globe_labels_decluttered_at_planet_zoom() {
+        let map = MapData::load(std::path::Path::new("assets/ARE.map")).unwrap();
+        let view = View3d { mode: Mode3d::Globe, ..Default::default() };
+        let scene = build_scene(&map, Layers::default(), &view, 700.0, 700.0);
+        // Corner lat/lon labels dropped at planet zoom.
+        assert!(!scene.labels.iter().any(|(_, t)| t.contains("54°N")),
+            "corner labels at planet zoom: {:?}", scene.labels);
+        // No two label boxes overlap (estimated widths).
+        for (i, (p, t)) in scene.labels.iter().enumerate() {
+            for (q, u) in scene.labels.iter().skip(i + 1) {
+                let (tw, uw) = (t.chars().count() as f64 * 7.0 + 8.0,
+                                u.chars().count() as f64 * 7.0 + 8.0);
+                assert!((p.0 - q.0).abs() >= (tw + uw) / 2.0
+                    || (p.1 - q.1).abs() >= 18.0,
+                    "labels overlap: {t:?} {p:?} vs {u:?} {q:?}");
+            }
+            assert!(p.0 > 0.0 && p.0 < 700.0 && p.1 > 0.0 && p.1 < 700.0);
+        }
     }
 }

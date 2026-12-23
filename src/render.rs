@@ -273,11 +273,13 @@ pub struct Layers {
     /// Hand-drawn icon style (pass 25): wobbled ink relief +
     /// castle/town/port burg icons instead of dots.
     pub hand_icons: bool,
+    /// User-placed decorative icons (pass 26, FG-only sidecar).
+    pub decor: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default(), hand_icons: true }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default(), hand_icons: true, decor: true }
     }
 }
 
@@ -849,6 +851,16 @@ pub fn render_image_progress(map: &MapData, layers: Layers, scale: f64, atlas: b
                 disc(&mut img, x, y, 2.4*scale.max(0.7), [250,247,238]);
                 disc(&mut img, x, y, 1.5*scale.max(0.7), [45,40,34]);
             }
+        }
+    }
+    if layers.decor {
+        for icon in &map.decor {
+            let (x, y) = pt(icon.x, icon.y);
+            let size = icon.size * scale;
+            disc(&mut img, x, y, size * 0.52, [250, 247, 238]);
+            crate::icons::draw_icon(&mut img, icon.kind, x, y, size,
+                icon.kind.ink(), true,
+                (icon.id as u64).wrapping_mul(2654435761));
         }
     }
     if layers.grid {

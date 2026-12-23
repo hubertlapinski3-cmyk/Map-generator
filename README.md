@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.25, passes 24–25 — polished Earth globe + scale bars everywhere, original hand-drawn icon set; pass 23 generation-counter caches/async heightmap export/synthetic keyboard test):
+Working now (v0.26, pass 26 — decorative icon placement tool with FG sidecar + globe seam/readout fixes; passes 24–25 polished Earth globe, scale bars everywhere, original hand-drawn icon set):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -39,7 +39,7 @@ Working now (v0.25, passes 24–25 — polished Earth globe + scale bars everywh
   #C3733C #AA4B00 #A0321E`)
 - egui shell per docs/DESIGN.md §5: left tool rail (Select/Kingdom/
   Culture/Height/Towns/Fill/Pick/Measure/Label/River/Route/Province/
-  Biome), right
+  Biome/Decor), right
   inspector (tool cards scroll, Layers fixed), layer
   presets (Political/Physical/Height/Culture/Land), search, status bar,
   keyboard shortcuts + help (?), F11 hides chrome (Tab stays

@@ -1,6 +1,6 @@
 # Packaging
 
-Version 0.25.0 (passes 24–25). Pure Rust + egui; the
+Version 0.26.0 (pass 26). Pure Rust + egui; the
 binary embeds the ARE sample and both fonts, so it runs standalone —
 `assets/` in each package is for reference/reuse, not a runtime
 requirement. The only system dependencies are GUI libraries

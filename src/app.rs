@@ -69,6 +69,7 @@ enum Tool {
     Route,
     Province,
     Biome,
+    Decor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,6 +199,12 @@ pub struct App {
     /// Topmost modal last frame + one-shot initial-focus flag:
     /// focus is requested once on the open edge, never per frame
     /// (that would fight Tab inside the dialog).
+    /// Decorative icon tool (pass 26): kind to place, size in
+    /// map units, selected placed icon id.
+    decor_kind: crate::icons::IconKind,
+    decor_size: f32,
+    selected_decor: Option<u32>,
+    decor_resize_undo_taken: bool,
     modal_prev_key: Option<&'static str>,
     modal_focus_pending: bool,
 }
@@ -409,12 +416,29 @@ impl App {
             scene3d_cache: None,
             grid3d_cache: None,
             export_job: None,
+            decor_kind: crate::icons::IconKind::Dragon,
+            decor_size: 44.0,
+            selected_decor: None,
+            decor_resize_undo_taken: false,
             modal_prev_key: None,
             modal_focus_pending: false,
         };
         match initial {
             Some(path) => app.open(path),
             None => app.load_sample(),
+        }
+        if std::env::var("FG_DECOR").is_ok() {
+            app.tool = Tool::Decor;
+            if let Some(map) = &mut app.map {
+                use crate::icons::{IconKind, PlacedIcon};
+                map.decor = vec![
+                    PlacedIcon { id: 1, kind: IconKind::Dragon, x: 700.0, y: 980.0, size: 90.0 },
+                    PlacedIcon { id: 2, kind: IconKind::Ship, x: 180.0, y: 620.0, size: 56.0 },
+                    PlacedIcon { id: 3, kind: IconKind::Compass, x: 820.0, y: 180.0, size: 72.0 },
+                    PlacedIcon { id: 4, kind: IconKind::Castle, x: 430.0, y: 300.0, size: 48.0 },
+                ];
+            }
+            app.selected_decor = Some(1);
         }
         if std::env::var("FG_MEASURE").is_ok() {
             app.measure = vec![(300.0, 300.0), (620.0, 520.0), (430.0, 900.0)];
@@ -463,6 +487,7 @@ impl App {
         self.dirty = false;
         self.fit_pending = true;
         self.selected_burg = None;
+        self.selected_decor = None;
         self.selected_river = None;
         self.selected_route = None;
         self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
@@ -553,6 +578,7 @@ impl App {
                 self.map = Some(map);
                 self.path = Some(path.clone());
                 self.after_load();
+                self.load_decor_sidecar(&path);
                 if newer {
                     mark_dirty!(self);
                 }
@@ -568,6 +594,47 @@ impl App {
         }
     }
 
+    /// Load the FG decor sidecar for a map path, if present.
+    /// Returns whether the file existed (recovery fallback must
+    /// distinguish deleted-all from missing). Broken sidecar is
+    /// recorded on the map and never overwritten on save.
+    fn load_decor_sidecar(&mut self, map_path: &std::path::Path) -> bool {
+        let side = crate::icons::sidecar_path(map_path);
+        let Ok(text) = std::fs::read_to_string(&side) else { return false };
+        if let Some(map) = &mut self.map {
+            match crate::icons::decor_from_json(&text, map.width, map.height) {
+                Ok((icons, skipped)) => {
+                    let n = icons.len();
+                    map.decor = icons;
+                    if skipped > 0 {
+                        map.decor_sidecar_error = Some(format!(
+                            "{skipped} icon(s) use unknown kinds (newer FG?)"));
+                    }
+                    if n > 0 {
+                        self.status = format!("{} · {n} decorative icon(s) from sidecar", self.status);
+                    }
+                }
+                Err(e) => {
+                    map.decor_sidecar_error = Some(e.clone());
+                    self.status = format!("{} — {e} (icons not loaded, sidecar kept)", self.status);
+                }
+            }
+        }
+        true
+    }
+    /// Write decor sidecar beside a saved/autosaved map. Empty
+    /// decor only writes when a sidecar already exists (so
+    /// deleting the last icon persists instead of resurrecting).
+    /// Refuses when the loaded sidecar was unreadable.
+    fn write_decor_sidecar(map: &MapData, map_path: &std::path::Path) -> Result<(), String> {
+        if let Some(e) = &map.decor_sidecar_error {
+            return Err(format!("sidecar not overwritten ({e}); move it aside to save icons"));
+        }
+        let side = crate::icons::sidecar_path(map_path);
+        if map.decor.is_empty() && !side.exists() { return Ok(()); }
+        write_atomic(&side, crate::icons::decor_to_json(&map.name, &map.decor).as_bytes())
+    }
+
     fn save_to(&mut self, path: PathBuf) {
         if let Some(map) = &mut self.map {
             match map.save(&path) {
@@ -581,9 +648,19 @@ impl App {
                         .unwrap_or(0);
                     self.saved_at = Some(format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60));
                     self.status = format!("Saved {} (round-trip verified)", path.display());
+                    match Self::write_decor_sidecar(map, &path) {
+                        Ok(()) if !map.decor.is_empty() => {
+                            self.status = format!("{} · decor sidecar {}", self.status,
+                                crate::icons::sidecar_path(&path).display());
+                        }
+                        Ok(()) => {}
+                        Err(e) => { self.dirty = true; self.status = format!("{} — decor sidecar failed: {e}", self.status); }
+                    }
                     if let Some(w) = map.version_warning() {
                         self.status = format!("{} — {w}", self.status);
                     }
+                    let _ = std::fs::remove_file(crate::icons::sidecar_path(
+                        &path.with_extension("autosave.map")));
                     let _ = std::fs::remove_file(path.with_extension("autosave.map"));
                     if let Some(auto) = self.autosave_path.take() {
                         let _ = std::fs::remove_file(auto);
@@ -1417,6 +1494,7 @@ impl App {
                 .or_else(|| self.autosave_path.clone());
             if let (Some(map), Some(auto)) = (&self.map, target) {
                 if map.save(&auto).is_ok() {
+                    let _ = Self::write_decor_sidecar(map, &auto);
                     self.status = format!("Autosaved recovery copy {}", auto.display());
                 }
             }
@@ -1588,6 +1666,7 @@ impl App {
                     (egui::Key::U, Tool::Route),
                     (egui::Key::P, Tool::Province),
                     (egui::Key::E, Tool::Biome),
+                    (egui::Key::G, Tool::Decor),
                 ]
                 .into_iter()
                 .find(|(k, _)| i.key_pressed(*k))
@@ -1595,6 +1674,22 @@ impl App {
             });
             if let Some(t) = tool_key {
                 self.tool = t;
+            }
+            if self.tool == Tool::Decor && self.selected_decor.is_some()
+                && ctx.input(|i| i.key_pressed(egui::Key::Delete)
+                    || i.key_pressed(egui::Key::Backspace))
+            {
+                if let Some(map) = &mut self.map {
+                    let snap = map.snapshot();
+                    let before = map.decor.len();
+                    map.decor.retain(|i| Some(i.id) != self.selected_decor);
+                    if map.decor.len() != before {
+                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                        mark_dirty!(self);
+                        self.selected_decor = None;
+                        self.status = "Decor icon deleted — sidecar written on Save".into();
+                    }
+                }
             }
             let (smaller, bigger, preset_key) = ctx.input(|i| {
                 if i.modifiers.command || i.modifiers.alt || i.modifiers.shift {
@@ -1811,6 +1906,7 @@ impl App {
                             (Tool::Towns, "Place\nTowns", "T", "Add / move towns"),
                             (Tool::River, "Edit\nRivers", "R", "Click river to select"),
                             (Tool::Route, "Edit\nRoutes", "U", "Click route to select"),
+                            (Tool::Decor, "Place\nIcons", "G", "Place / move decorative icons (FG sidecar)"),
                         ]),
                     ];
                     for (gi, (group, tools)) in groups.iter().enumerate() {
@@ -1896,7 +1992,8 @@ impl App {
         if self.show_help {
             modal(&ctx, "modal-help", "Shortcuts", |ui| {
                 for (k, v) in [
-                    ("V B C H T F I M L R U P E".to_string(), "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome"),
+                    ("V B C H T F I M L R U P E G".to_string(), "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome, Decor icons"),
+                    ("Delete (Decor tool)".into(), "Delete selected decorative icon; right-click icon also deletes"),
                     ("D".into(), "Toggle 3D visualisation"),
                     ("Arrows / Shift+Arrows".into(), "Pan map (orbit in 3D); Shift = faster"),
                     ("+ / −".into(), "Zoom in / out"),
@@ -1963,7 +2060,9 @@ impl App {
                     }
                     if ui.button("Discard").clicked() {
                         if let Some(path) = &self.path {
-                            let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                            let _ = std::fs::remove_file(crate::icons::sidecar_path(
+                        &path.with_extension("autosave.map")));
+                    let _ = std::fs::remove_file(path.with_extension("autosave.map"));
                         }
                         if let Some(auto) = self.autosave_path.take() {
                             let _ = std::fs::remove_file(auto);
@@ -1991,7 +2090,9 @@ impl App {
                     }
                     if ui.button("Discard").clicked() {
                         if let Some(path) = &self.path {
-                            let _ = std::fs::remove_file(path.with_extension("autosave.map"));
+                            let _ = std::fs::remove_file(crate::icons::sidecar_path(
+                        &path.with_extension("autosave.map")));
+                    let _ = std::fs::remove_file(path.with_extension("autosave.map"));
                         }
                         if let Some(auto) = self.autosave_path.take() {
                             let _ = std::fs::remove_file(auto);
@@ -2428,6 +2529,9 @@ impl App {
                                 self.map = Some(map);
                                 self.path = Some(path.clone());
                                 self.after_load();
+                                if !self.load_decor_sidecar(&auto) {
+                                    self.load_decor_sidecar(&path);
+                                }
                                 mark_dirty!(self);
                                 self.status = "Autosave restored — Save to keep it".into();
                             }
@@ -2498,6 +2602,7 @@ impl App {
                                 self.map = Some(map);
                                 self.path = None;
                                 self.after_load();
+                                self.load_decor_sidecar(&auto);
                                 mark_dirty!(self);
                                 self.autosave_path = Some(auto.clone());
                                 self.show_welcome = false;
@@ -2640,6 +2745,7 @@ impl App {
                 Tool::Route => "ROUTE",
                 Tool::Province => "PAINT PROVINCE",
                 Tool::Biome => "PAINT BIOME",
+                Tool::Decor => "DECORATIVE ICONS",
             };
             section(ui, tool_name);
             if matches!(self.tool, Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome) {
@@ -2664,6 +2770,117 @@ impl App {
                         )).strong().size(18.0));
                     }
                 }
+            }
+
+            if self.tool == Tool::Decor {
+                ui.label(egui::RichText::new(
+                    "Click map to place · drag icon to move · right-click / Delete removes. FG-only: saved in a .fg-decor.json sidecar beside the .map, drawn in PNG/SVG exports, never in the Azgaar file.")
+                    .color(MUTED).small());
+                // Icon palette: 4 columns of glyph buttons.
+                let kinds = crate::icons::IconKind::ALL;
+                for row in kinds.chunks(4) {
+                    ui.horizontal(|ui| {
+                        for kind in row {
+                            let active = self.decor_kind == *kind;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(58.0, 46.0), Sense::click());
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 6.0,
+                                if active { ACTIVE_BG } else { CARD2 });
+                            if active {
+                                painter.rect_stroke(rect, 6.0,
+                                    Stroke::new(1.5, Color32::from_rgb(0x8A, 0x91, 0x9C)),
+                                    egui::StrokeKind::Inside);
+                            }
+                            let centre = rect.center() + Vec2::new(0.0, -4.0);
+                            let (segs, discs) = crate::icons::glyph(*kind);
+                            for (i, (a, b)) in segs.iter().enumerate() {
+                                for (p, q) in crate::icons::wobble(*a, *b,
+                                    (i as u64).wrapping_mul(0x9E37)) {
+                                    painter.line_segment([
+                                        centre + Vec2::new(p.0 as f32 * 30.0, p.1 as f32 * 30.0),
+                                        centre + Vec2::new(q.0 as f32 * 30.0, q.1 as f32 * 30.0)],
+                                        Stroke::new(1.3, c32(kind.ink())));
+                                }
+                            }
+                            for (c, rad) in &discs {
+                                painter.circle_filled(
+                                    centre + Vec2::new(c.0 as f32 * 30.0, c.1 as f32 * 30.0),
+                                    *rad as f32 * 30.0, c32(kind.ink()));
+                            }
+                            painter.text(rect.center() + Vec2::new(0.0, 16.0),
+                                egui::Align2::CENTER_CENTER,
+                                kind.name().split(' ').next().unwrap_or(""),
+                                egui::FontId::proportional(10.0),
+                                if active { TEXT } else { MUTED });
+                            resp.widget_info(|| egui::WidgetInfo::selected(
+                                egui::accesskit::Role::Button, true, active,
+                                format!("Decor icon {}", kind.name())));
+                            let enter = resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if resp.on_hover_text(kind.name()).clicked() || enter {
+                                self.decor_kind = *kind;
+                            }
+                        }
+                    });
+                }
+                ui.add(egui::Slider::new(&mut self.decor_size, 12.0..=160.0)
+                    .text("New icon size (map units)"));
+                if let Some(map) = &self.map {
+                    ui.label(egui::RichText::new(format!(
+                        "{} placed icon(s){}", map.decor.len(),
+                        self.selected_decor
+                            .and_then(|id| map.decor.iter().find(|i| i.id == id))
+                            .map(|i| format!(" · selected {} at {:.0},{:.0}",
+                                i.kind.name(), i.x, i.y))
+                            .unwrap_or_default())).color(MUTED).small());
+                }
+                // Selected icon size / delete (undoable).
+                let mut resize: Option<f32> = None;
+                let mut delete = false;
+                if let Some(sel) = self.selected_decor
+                    .and_then(|id| self.map.as_ref()
+                        .and_then(|m| m.decor.iter().find(|i| i.id == id).copied()))
+                {
+                    let mut sz = sel.size as f32;
+                    if ui.add(egui::Slider::new(&mut sz, 8.0..=220.0)
+                        .text("Selected size")).changed() {
+                        resize = Some(sz);
+                    }
+                    if ui.button("Delete selected icon").clicked() { delete = true; }
+                }
+                if resize.is_some() || delete {
+                    if let Some(map) = &mut self.map {
+                        let snap = map.snapshot();
+                        let mut changed = false;
+                        if let Some(sz) = resize {
+                            if let Some(i) = map.decor.iter_mut()
+                                .find(|i| Some(i.id) == self.selected_decor) {
+                                changed = (i.size - sz as f64).abs() > 0.01;
+                                i.size = sz as f64;
+                            }
+                        }
+                        if delete {
+                            let before = map.decor.len();
+                            map.decor.retain(|i| Some(i.id) != self.selected_decor);
+                            changed = map.decor.len() != before;
+                            if changed { self.selected_decor = None; }
+                        }
+                        if changed {
+                            // One undo entry per slider burst.
+                            if delete || !self.decor_resize_undo_taken {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.decor_resize_undo_taken = true;
+                            }
+                            mark_dirty!(self);
+                            self.status = "Decor updated — sidecar written on Save".into();
+                        }
+                    }
+                }
+                if ui.input(|i| i.pointer.any_released()) {
+                    self.decor_resize_undo_taken = false;
+                }
+                ui.checkbox(&mut self.layers.decor, "Show decorative icons");
             }
 
             if let Some(map) = &mut self.map {
@@ -3637,6 +3854,7 @@ impl App {
                 changed |= cols[2].checkbox(&mut self.layers.contours, "Contours").changed();
                 changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
                 changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
+                changed |= cols[2].checkbox(&mut self.layers.decor, "Decor icons").changed();
             });
             ui.checkbox(&mut self.layers.hand_icons,
                 "Hand-drawn icons (castle/town/port, inked relief)");
@@ -3970,10 +4188,29 @@ impl App {
             egui::Align2::CENTER_CENTER,
             format!("{} — {}", map.name, self.view3d.mode.label()),
             egui::FontId::proportional(18.0), Color32::from_rgb(240, 236, 224));
-        painter.text(rect.min + egui::vec2(rect.width() / 2.0, rect.height() - 16.0),
-            egui::Align2::CENTER_CENTER, &scene.readout,
-            egui::FontId::proportional(12.0), Color32::from_rgb(200, 198, 188));
-        self.pointer_info = scene.readout.clone();
+        // Readout: ellipsized to canvas width on a backing strip
+        // (pass 26: the full globe readout clipped both edges and
+        // duplicated into the status bar, overprinting it).
+        {
+            let font = egui::FontId::proportional(12.0);
+            let max_w = (rect.width() - 24.0).max(80.0);
+            let mut text = scene.readout.clone();
+            while painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE)
+                .size().x > max_w && text.chars().count() > 12 {
+                text = text.chars().take(text.chars().count() - 8).collect();
+                if !text.ends_with('…') { text.push('…'); }
+            }
+            let tw = painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE)
+                .size().x;
+            let strip = egui::Rect::from_center_size(
+                rect.min + egui::vec2(rect.width() / 2.0, rect.height() - 16.0),
+                egui::vec2(tw + 16.0, 22.0));
+            painter.rect_filled(strip, 4.0,
+                Color32::from_rgba_unmultiplied(12, 14, 18, 205));
+            painter.text(strip.center(), egui::Align2::CENTER_CENTER, &text,
+                font, Color32::from_rgb(200, 198, 188));
+        }
+        self.pointer_info = format!("{} · {}", map.name, self.view3d.mode.label());
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
@@ -4334,6 +4571,92 @@ impl App {
                         }
                     }
                 }
+                Tool::Decor => {
+                    // Hit test: nearest icon within its box (min 16px).
+                    let hit = map.decor.iter()
+                        .map(|i| (i.id, (i.x - mx).powi(2) + (i.y - my).powi(2),
+                                   (i.size * 0.55).max(16.0 / zoom as f64)))
+                        .filter(|(_, d, r)| *d <= r * r)
+                        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                        .map(|(id, _, _)| id);
+                    if response.secondary_clicked() {
+                        if let Some(id) = hit {
+                            let snap = map.snapshot();
+                            map.decor.retain(|i| i.id != id);
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            mark_dirty!(self);
+                            if self.selected_decor == Some(id) {
+                                self.selected_decor = None;
+                            }
+                            self.status = "Decor icon deleted — sidecar written on Save".into();
+                        }
+                    } else if response.clicked() {
+                        match hit {
+                            Some(id) => {
+                                self.selected_decor = Some(id);
+                                if let Some(i) = map.decor.iter().find(|i| i.id == id) {
+                                    self.decor_kind = i.kind;
+                                    self.status = format!(
+                                        "{} selected — drag to move, Delete removes",
+                                        i.kind.name());
+                                }
+                            }
+                            None => {
+                                if mx >= 0.0 && my >= 0.0
+                                    && mx <= map.width && my <= map.height {
+                                    let snap = map.snapshot();
+                                    let id = map.decor.iter().map(|i| i.id)
+                                        .max().unwrap_or(0) + 1;
+                                    map.decor.push(crate::icons::PlacedIcon {
+                                        id, kind: self.decor_kind, x: mx, y: my,
+                                        size: self.decor_size as f64,
+                                    }.clamped(map.width, map.height));
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    mark_dirty!(self);
+                                    self.selected_decor = Some(id);
+                                    self.layers.decor = true;
+                                    self.status = format!(
+                                        "{} placed — sidecar written on Save",
+                                        self.decor_kind.name());
+                                }
+                            }
+                        }
+                    } else if response.dragged() && !space_pan {
+                        // Drag must start on the selected icon.
+                        let start_hit = ui.input(|i| i.pointer.press_origin())
+                            .map(|sp| to_map(sp))
+                            .and_then(|(sx, sy)| map.decor.iter()
+                                .filter(|i| (i.x - sx).powi(2) + (i.y - sy).powi(2)
+                                    <= ((i.size * 0.55).max(16.0 / zoom as f64)).powi(2))
+                                .min_by(|a, b| ((a.x - sx).powi(2) + (a.y - sy).powi(2))
+                                    .partial_cmp(&((b.x - sx).powi(2) + (b.y - sy).powi(2)))
+                                    .unwrap())
+                                .map(|i| i.id));
+                        if let Some(id) = start_hit { self.selected_decor = Some(id); }
+                        if let Some(id) = start_hit {
+                            if !self.stroke_snapshot_taken
+                                && self.pending_stroke_snapshot.is_none() {
+                                self.pending_stroke_snapshot = Some(map.snapshot());
+                            }
+                            let (w, h) = (map.width, map.height);
+                            if let Some(i) = map.decor.iter_mut().find(|i| i.id == id) {
+                                let (nx, ny) = (mx.clamp(0.0, w), my.clamp(0.0, h));
+                                if (i.x - nx).abs() > 0.01 || (i.y - ny).abs() > 0.01 {
+                                    i.x = nx; i.y = ny;
+                                    if !self.stroke_snapshot_taken {
+                                        if let Some(snap) =
+                                            self.pending_stroke_snapshot.take() {
+                                            push_snapshot_raw(
+                                                &mut self.undo, &mut self.redo, snap);
+                                        }
+                                        self.stroke_snapshot_taken = true;
+                                    }
+                                    mark_dirty!(self);
+                                }
+                            }
+                        }
+                    }
+                }
                 Tool::Select => {
                     if response.clicked() {
                         if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
@@ -4628,6 +4951,13 @@ impl App {
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
         let mut placed: Vec<egui::Rect> = Vec::new();
+        if self.layers.decor {
+            for icon in &map.decor {
+                let sz = (icon.size as f32 * zoom).clamp(10.0, 320.0);
+                placed.push(egui::Rect::from_center_size(
+                    to_screen(icon.x, icon.y), Vec2::splat(sz * 1.1)));
+            }
+        }
         // Label declutter helpers: measured text, overlap-area scoring.
         let overlap_area = |a: egui::Rect, b: egui::Rect| -> f32 {
             let x = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0);
@@ -4732,6 +5062,60 @@ impl App {
                 }
             }
         }
+        // Decorative placed icons (pass 26) over towns, under labels.
+        if self.layers.decor {
+            for icon in &map.decor {
+                let pos = to_screen(icon.x, icon.y);
+                let size = (icon.size as f32 * zoom).clamp(10.0, 320.0);
+                painter.circle_filled(pos, size * 0.52,
+                    Color32::from_rgba_unmultiplied(250, 247, 238, 200));
+                let (segs, discs) = crate::icons::glyph(icon.kind);
+                for (i, (a, b)) in segs.iter().enumerate() {
+                    let seed = (icon.id as u64).wrapping_mul(2654435761)
+                        ^ (i as u64).wrapping_mul(0x9E37);
+                    for (p, q) in crate::icons::wobble(*a, *b, seed) {
+                        painter.line_segment([
+                            pos + Vec2::new(p.0 as f32 * size, p.1 as f32 * size),
+                            pos + Vec2::new(q.0 as f32 * size, q.1 as f32 * size)],
+                            Stroke::new((size * 0.055).clamp(1.0, 3.2),
+                                c32(icon.kind.ink())));
+                    }
+                }
+                for (c, rad) in &discs {
+                    painter.circle_filled(
+                        pos + Vec2::new(c.0 as f32 * size, c.1 as f32 * size),
+                        *rad as f32 * size, c32(icon.kind.ink()));
+                }
+                if self.selected_decor == Some(icon.id) {
+                    painter.circle_stroke(pos, size * 0.60,
+                        Stroke::new(1.8, TEXT));
+                }
+            }
+            // Ghost preview of the icon to place.
+            if self.tool == Tool::Decor {
+                let over_icon = response.hover_pos().map(|pos| {
+                    let (hx, hy) = to_map(pos);
+                    map.decor.iter().any(|i| (i.x - hx).powi(2) + (i.y - hy).powi(2)
+                        <= ((i.size * 0.55).max(16.0 / zoom as f64)).powi(2))
+                }).unwrap_or(false);
+                if !over_icon {
+                if let Some(pos) = response.hover_pos() {
+                    let size = (self.decor_size * zoom).clamp(10.0, 320.0);
+                    painter.circle_stroke(pos, size * 0.52,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)));
+                    let (segs, _) = crate::icons::glyph(self.decor_kind);
+                    for (a, b) in &segs {
+                        painter.line_segment([
+                            pos + Vec2::new(a.0 as f32 * size, a.1 as f32 * size),
+                            pos + Vec2::new(b.0 as f32 * size, b.1 as f32 * size)],
+                            Stroke::new(1.2,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 170)));
+                    }
+                }
+                }
+            }
+        }
+
         if self.layers.towns {
             let mut burgs: Vec<_> = map.active_burgs().collect();
             burgs.sort_by(|a, b| b.capital.cmp(&a.capital).then(b.population.partial_cmp(&a.population).unwrap()));

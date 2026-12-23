@@ -323,6 +323,13 @@ pub struct MapData {
     geometry_dirty: bool,
     pub rivers: Vec<River>,
     pub routes: Vec<Route>,
+    /// FG-only decorative icons (pass 26): never written into
+    /// the Azgaar .map (Hubert skipped markers); persisted by
+    /// the app in a `.fg-decor.json` sidecar, drawn in exports.
+    pub decor: Vec<crate::icons::PlacedIcon>,
+    /// Sidecar existed but could not be fully read: app must not
+    /// overwrite it on save (would destroy the unread icons).
+    pub decor_sidecar_error: Option<String>,
     pub cells: Vec<Cell>,
     /// Raw file lines, kept so saving can rewrite only what changed.
     lines: Vec<String>,
@@ -471,7 +478,23 @@ impl SubmapReport {
 impl MapData {
     pub fn load(path: &Path) -> Result<MapData> {
         let text = std::fs::read_to_string(path)?;
-        Self::parse(&text)
+        let mut map = Self::parse(&text)?;
+        // FG decor sidecar (pass 26): CLI exports inherit it too.
+        // Missing = none; broken = recorded, never bricks the map.
+        let side = crate::icons::sidecar_path(path);
+        if let Ok(text) = std::fs::read_to_string(&side) {
+            match crate::icons::decor_from_json(&text, map.width, map.height) {
+                Ok((icons, 0)) => map.decor = icons,
+                Ok((icons, skipped)) => {
+                    map.decor = icons;
+                    map.decor_sidecar_error = Some(format!(
+                        "{skipped} icon(s) in {} use unknown kinds (newer FG?)",
+                        side.display()));
+                }
+                Err(e) => map.decor_sidecar_error = Some(e),
+            }
+        }
+        Ok(map)
     }
 
     pub fn parse(text: &str) -> Result<MapData> {
@@ -736,6 +759,8 @@ impl MapData {
             geometry_dirty: false,
             rivers,
             routes,
+            decor: Vec::new(),
+            decor_sidecar_error: None,
             cells,
             raw_states,
             raw_burgs,
@@ -2852,6 +2877,11 @@ impl MapData {
             }
         }
         map.geometry_dirty = true;
+        // Decor follows the geometry (FG-only, re-parsed map has none).
+        map.decor = self.decor.iter().map(|i| {
+            let (x, y) = t.apply(i.x, i.y, w, h);
+            crate::icons::PlacedIcon { x, y, ..*i }.clamped(nw, nh)
+        }).collect();
         Ok(map)
     }
 
@@ -3792,6 +3822,15 @@ impl MapData {
                 return Err(bad("submap aborted: save preflight count drift".into()));
             }
         }
+        // Decor inside the region follows, projected like towns;
+        // outside icons drop with the rest of the cropped world.
+        map.decor = self.decor.iter()
+            .filter(|i| i.x >= x0 && i.x <= x1 && i.y >= y0 && i.y <= y1)
+            .map(|i| {
+                let (x, y) = proj(i.x, i.y);
+                crate::icons::PlacedIcon { x, y, size: i.size * scale, ..*i }
+                    .clamped(out_w, out_h)
+            }).collect();
         let report = SubmapReport {
             width: out_w, height: out_h,
             cells: map.cells.len(), land: map.land_cells(),
@@ -3934,6 +3973,7 @@ impl MapData {
             climate_applied_precip: self.climate_applied_precip,
             grid_temp: self.grid_temp.clone(),
             grid_prec: self.grid_prec.clone(),
+            decor: self.decor.clone(),
             full: None,
         }
     }
@@ -3982,6 +4022,7 @@ impl MapData {
         self.climate_applied_precip = snap.climate_applied_precip;
         self.grid_temp = snap.grid_temp.clone();
         self.grid_prec = snap.grid_prec.clone();
+        self.decor = snap.decor.clone();
         for cell in &mut self.cells {
             cell.precip = self.grid_prec.get(cell.grid).copied().unwrap_or(0.0);
         }
@@ -4808,6 +4849,11 @@ impl MapData {
                     halo_attrs(ls.route), Self::esc(&route.name)));
             }
         }
+        if layers.decor {
+            for icon in &self.decor {
+                o.push_str(&crate::icons::svg_icon(icon));
+            }
+        }
         for b in self.active_burgs().filter(|_| layers.towns) {
             let r = if b.capital { 3.4 } else { 1.7 };
             o.push_str(&format!(
@@ -4915,6 +4961,13 @@ impl MapData {
                 "properties": {"kind": "route", "id": r.id, "name": r.name, "group": r.group}
             }));
         }
+        for i in &self.decor {
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [round2(i.x), round2(self.height - i.y)]},
+                "properties": {"kind": "decor-icon", "id": i.id, "icon": i.kind.slug(), "size": i.size}
+            }));
+        }
         serde_json::json!({"type": "FeatureCollection", "name": self.name,
             "fantasyGenerator": {"units": "map units, y flipped (north up)",
                 "distanceScale": self.distance_scale, "distanceUnit": self.distance_unit},
@@ -4929,6 +4982,9 @@ impl MapData {
             "name": self.name, "version": self.version, "seed": self.seed,
             "canvas": [self.width, self.height],
             "distance": {"scale": self.distance_scale, "unit": self.distance_unit},
+            "decorIcons": self.decor.iter().map(|i| serde_json::json!({
+                "id": i.id, "icon": i.kind.slug(), "x": round2(i.x), "y": round2(i.y),
+                "size": i.size })).collect::<Vec<_>>(),
             "kingdoms": self.active_states().map(|s| {
                 let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
                 serde_json::json!({"id": s.id, "name": s.name, "fullName": s.full_name,
@@ -5947,6 +6003,7 @@ pub struct Snapshot {
     climate_applied_precip: f64,
     grid_temp: Vec<f64>,
     grid_prec: Vec<f64>,
+    decor: Vec<crate::icons::PlacedIcon>,
     /// Full-map snapshot (transform undo: geometry/lines change).
     full: Option<Box<MapData>>,
 }
@@ -7199,6 +7256,57 @@ mod tests {
         l2.legend = true;
         let with_legend = crate::render::render_image(&map, l2, 0.5, true);
         assert!(with_legend.height() > no_legend.height() + 20);
+    }
+
+    #[test]
+    fn decor_sidecar_exports_snapshot_transform() {
+        use crate::icons::{IconKind, PlacedIcon};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        map.decor = vec![
+            PlacedIcon { id: 1, kind: IconKind::Dragon, x: 700.0, y: 980.0, size: 90.0 },
+            PlacedIcon { id: 2, kind: IconKind::Ship, x: 180.0, y: 620.0, size: 56.0 },
+            PlacedIcon { id: 3, kind: IconKind::Castle, x: 430.0, y: 300.0, size: 48.0 },
+        ];
+        // SVG + GeoJSON + JSON carry decor; layer off hides SVG.
+        let svg = map.export_svg_layers(crate::render::Layers::default());
+        assert!(svg.contains("data-decor=\"dragon\"") && svg.contains("data-decor=\"ship\""));
+        let mut off = crate::render::Layers::default();
+        off.decor = false;
+        assert!(!map.export_svg_layers(off).contains("data-decor"));
+        assert!(map.export_geojson().contains("decor-icon"));
+        assert!(map.export_json().contains("decorIcons"));
+        // .map save does NOT embed decor; sidecar beside it loads.
+        let dir = std::env::temp_dir().join("fg-decor-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("ARE.map");
+        map.save(&out).unwrap();
+        assert!(!std::fs::read_to_string(&out).unwrap().contains("fg-decor"));
+        assert!(MapData::load(&out).unwrap().decor.is_empty(),
+            "no sidecar yet, no decor");
+        std::fs::write(crate::icons::sidecar_path(&out),
+            crate::icons::decor_to_json(&map.name, &map.decor)).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.decor, map.decor);
+        assert!(re.decor_sidecar_error.is_none());
+        // Broken sidecar: recorded, map still loads.
+        std::fs::write(crate::icons::sidecar_path(&out), "{broken").unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert!(re.decor.is_empty() && re.decor_sidecar_error.is_some());
+        // Undo snapshot carries decor.
+        let snap = map.snapshot();
+        map.decor.clear();
+        map.restore(&snap);
+        assert_eq!(map.decor.len(), 3);
+        // Transform mirrors decor; crop keeps only in-region.
+        let flipped = map.transformed(Transform::FlipH).unwrap();
+        assert_eq!(flipped.decor.len(), 3);
+        assert!((flipped.decor[0].x - (map.width - 700.0)).abs() < 0.01);
+        let (sub, _) = map.cropped(240.0, 60.0, 720.0, 540.0, 2.0).unwrap();
+        assert_eq!(sub.decor.len(), 1);
+        assert_eq!(sub.decor[0].kind, IconKind::Castle);
+        assert!((sub.decor[0].x - 380.0).abs() < 0.01
+            && (sub.decor[0].size - 96.0).abs() < 0.01);
     }
 
     #[test]
