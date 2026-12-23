@@ -59,9 +59,9 @@ whole world on open; controls hide behind a top-left arrow / `Tab` [A1][A2].
   Depress / Align / Smooth / Disrupt / Fill / Line, plus Template Editor
   and Image Converter; editing an existing map forces a choice of
   Erase (regenerate everything), Keep (coastline locked, data kept) or
-  Risk (coastline changes, data carried over, losses possible) [A1][A4].
+  Risk (coastline changes, data carried over, losses possible) [A1][A3].
 - **Search as navigation.** The Omnibar (`Space`) searches names, notes
-  and commands (`>` prefix) [A2][A5].
+  and commands (`>` prefix) [A2][A4].
 - **Save ≠ Export, stated plainly.** `.map` is the editable file;
   PNG/SVG/JPEG/GeoJSON/JSON are exports that cannot be loaded back [A1][A2].
 
@@ -75,17 +75,17 @@ whole world on open; controls hide behind a top-left arrow / `Tab` [A1][A2].
 - **No global undo.** Undo/redo exist only inside some editors
   (heightmap, paint, wrap, notes, routes, transform); the rest of the
   map has no safety net, which is why irreversible actions lean on
-  confirmation dialogs (skippable with `Shift`+click) [A2][A5].
+  confirmation dialogs (skippable with `Shift`+click) [A2][A4].
 - **Save asks every time.** `Ctrl+S` asks for a name/location and makes
   a *new* file each time; overwriting the last file is the shifted
   variant (`Ctrl+Shift+S`). Browser saves/autosaves are explicitly
   "only a backup… can be purged", and the tutorial recommends saving
-  every 30 minutes because FMG cannot restore a lost map [A1][A2][A5].
+  every 30 minutes because FMG cannot restore a lost map [A1][A2][A4].
 - **Colour entry was palette-first.** Azgaar's own update notes call the
   old picker "a fixed palette… clumsy to use"; the reworked picker and
   typed `#rrggbb` fields in Style rows are recent fixes, not the
   experience ARE was built with, where the exact Islamabad hex stops
-  could not be entered through the native picker by automation [A2][A6].
+  could not be entered through the native picker by automation [A2][A5].
 - **Styling is indirect.** To see two full-map layers at once you must
   find Style → Select element → opacity slider, and it may not work with
   clipping on. The control is three levels away from the layer you are
@@ -206,13 +206,13 @@ labels, layers organise it all; autosave plus high-resolution export
 | First screen | Random finished map, chrome hidden [A1] | Empty ocean, pick a theme [W2] | Dashboard → style/template [I2] | ARE sample + Open + New-from-doodle; never a blank grey void (§6.7) |
 | Layout | Full-screen map, tab menu overlay, floating dialogs [A2] | Category tabs, left toolbar, right Tool Options [W2] | Top / left tools / canvas / right layers / bottom bar [I1] | Inkarnate skeleton, Wonderdraft categories, no floating editors (§5) |
 | Tool organisation | Tools tab: Edit / Regenerate / Add / Show / Create, ~20 editors [A1] | Water / Landmass / Symbols / Labels / Overlay [W2] | Select / Land / Brush / Stamp / Line & Shape / Text [I1] | Workflow stages as left-rail groups; ≤12 tools total (§6.2) |
-| Brush UX | Height/paint brushes, `+`/`-`/`[`/`]` size, mode gate (Erase/Keep/Risk) [A4][A5] | Beautified coastlines, group symbol painting, `Alt` invert [W1][W4] | Size/opacity/softness, `Shift`+wheel, Recently Used [I5] | Visible ring + live cell preview + stroke = one undo; `Alt` invert/erase (§6.4) |
+| Brush UX | Height/paint brushes, `+`/`-`/`[`/`]` size, mode gate (Erase/Keep/Risk) [A3][A4] | Beautified coastlines, group symbol painting, `Alt` invert [W1][W4] | Size/opacity/softness, `Shift`+wheel, Recently Used [I5] | Visible ring + live cell preview + stroke = one undo; `Alt` invert/erase (§6.4) |
 | Layers | Presets + toggles + drag order + per-layer shortcut [A1] | Fixed categories, visibility toggles [W2] | Typed freeform layers, remembered active layer [I4] | Fixed semantic stack + presets (Political/Physical/Height/Culture/Land) (§6.3) |
 | Labels | Label groups with zoom bounds, click-to-edit [A1][A2] | Preset tiers (Town/City/Water/Region), custom fonts [W1][W3] | Curve, outline, shadow, fantasy fonts [I6] | Preset tiers in Cinzel-like serif, zoom-gated, halo always (§6.5) |
-| Colour picking | Palette-first historically; typed hex is a recent fix [A6] | Theme palettes, custom assets/fonts [W3] | Field + hue + eyedropper + exact HEX/RGB/HSL/HSV [I7] | Swatch + hex field always visible together; paste exact hex, eyedropper, palette import (§6.6) |
+| Colour picking | Palette-first historically; typed hex is a recent fix [A5] | Theme palettes, custom assets/fonts [W3] | Field + hue + eyedropper + exact HEX/RGB/HSL/HSV [I7] | Swatch + hex field always visible together; paste exact hex, eyedropper, palette import (§6.6) |
 | Save | New file every `Ctrl+S`; overwrite is shifted; browser save is fragile [A2] | `Ctrl+S` / `Ctrl+Shift+S` desktop convention [W4] | Autosave to account [I3] | `Cmd/Ctrl+S` overwrites the open file silently; separate recovery autosave (§6.8) |
 | Export | PNG/SVG/JPEG/GeoJSON/JSON, clearly not a save [A2] | PNG/JPEG, `Ctrl+E` [W2] | High-res image from top bar [I2] | `Cmd/Ctrl+E`, PNG scale presets now, SVG later; never conflated with save (§6.8) |
-| Undo | Per-editor only, no global undo [A5] | Global `Ctrl+Z/Y` [W4] | Top-bar undo/redo [I1] | **Global undo for everything**, one stroke/action = one step (§4) |
+| Undo | Per-editor only, no global undo [A4] | Global `Ctrl+Z/Y` [W4] | Top-bar undo/redo [I1] | **Global undo for everything**, one stroke/action = one step (§4) |
 | Onboarding | Quick Start wiki + video + Discord [A1] | 9-step suggested workflow [W2] | Make-one-small-map guide [I2] | In-app 6-stage checklist following the ARE build order (§6.7) |
 | Search | Omnibar names/notes/commands [A2] | — | Catalog search | `Cmd/Ctrl+K` jump-to kingdom/town/tool (§7) |
 | Data model | Semantic cells + simulation [A1] | Bitmap + symbols [W2] | Pixels + stamp objects [I3] | Semantic cells (Azgaar-compatible); pixels only at export |
@@ -235,12 +235,12 @@ regression test in §11.
 2. **Hex colours you cannot type.** The Islamabad palette is nine exact
    hex stops; a palette-grid picker that cannot accept `#AAC378` by
    typing/pasting is broken for this product, however pretty. Azgaar
-   has since added typed hex and a reworked picker [A2][A6] — we start
+   has since added typed hex and a reworked picker [A2][A5] — we start
    there and never go back: **every colour control is swatch + hex
    text field, side by side, always** (§6.6).
 3. **Save that interrogates you.** A new filename/location prompt on
    every save, with overwrite as the hidden shifted variant, trains
-   people to save rarely and hoard `map (37).map` files [A2][A5].
+   people to save rarely and hoard `map (37).map` files [A2][A4].
    **Rule:** Save overwrites the open file with no dialog and no
    confirmation; Save As is the only prompt; dirty state is a dot,
    saved state is a timestamp (§6.8).
@@ -267,7 +267,7 @@ regression test in §11.
    Cancel, and is one undo step after applying.
 8. **Scope creep as UI.** Religions, military, emblems, goods, markets,
    journeys, trade animation… each adds an editor, a layer and a
-   shortcut until the shortcut list needs its own wiki page [A1][A5].
+   shortcut until the shortcut list needs its own wiki page [A1][A4].
    FantasyGenerator's out-of-scope list (religions, markers, military,
    emblems — README) is a UI decision as much as a feature one.
    **Rule:** a new tool must evict or merge an old one; the rail holds
@@ -292,7 +292,7 @@ account [I4][I5]; any editor's "sign in to save".
 2. **The map is the hero.** Chrome is dark, flat and quiet so the
    parchment/Islamabad canvas carries all the colour. Panels collapse;
    `Tab` hides all chrome for a clean look at the map (Azgaar's one
-   chrome idea worth keeping verbatim [A5]).
+   chrome idea worth keeping verbatim [A4]).
 3. **One tool, one panel, one target.** Selecting a tool swaps the
    inspector; the inspector's header names the tool and what it will
    change ("Paint kingdom → B", "Raise height → land only").
@@ -360,7 +360,7 @@ click-to-edit without the dialog [A2]. `Esc` returns to the tool panel.
 
 **Canvas.** Pan: drag with Select/Hand, `Space`+drag or middle-drag
 with any tool (Wonderdraft convention [W4] — note Azgaar uses `Space`
-for its Omnibar [A5]; we use `Cmd/Ctrl+K` for search so `Space` can
+for its Omnibar [A4]; we use `Cmd/Ctrl+K` for search so `Space` can
 pan, the universal editor gesture). Zoom: wheel/pinch to cursor,
 `Cmd/Ctrl+0` fit, `Cmd/Ctrl+1` 100%, double-click zoom in,
 `Shift`+double-click out [A1]. Bottom-left floating pill: zoom %,
@@ -450,7 +450,7 @@ than fighting the user:
 | **Land** | Terrain only (+ Trace if present) — the doodle-check view |
 
 Layer shortcuts are *not* single letters (Azgaar spends the whole
-alphabet on layer toggles, forcing `Shift`+letter for tools [A5]).
+alphabet on layer toggles, forcing `Shift`+letter for tools [A4]).
 Tools get the letters; layers get `1`–`5` for presets and clicks for
 eyes. The active paint target is always named in the inspector header
 and status bar, so "painted on the wrong layer" (Inkarnate's known
@@ -590,7 +590,7 @@ the status bar notes what was dropped — honesty over blocking.
 
 `Cmd` on macOS, `Ctrl` on Windows, shown correctly per platform in
 tooltips. Shortcuts are inactive while a text field has focus
-(Azgaar's rule [A5]), except `Esc` (blur/cancel) and `Cmd/Ctrl+S`.
+(Azgaar's rule [A4]), except `Esc` (blur/cancel) and `Cmd/Ctrl+S`.
 
 | Keys | Action |
 |---|---|
@@ -690,3 +690,100 @@ this document does not change it:
   dialogs native; window title = `ARE — FantasyGenerator` (+ `•` when
   dirty).
 
+---
+
+## 9. Worked example — repainting ARE's G/F border
+
+The task that hurt in Azgaar, as it should feel here:
+
+1. Open `ARE-A-J-10-kingdoms.map` → Political preset, checklist shows
+   Kingdoms ✓. Press `B` (kingdom paint). Inspector: chips A–J with
+   swatches and cell counts; header "Paint kingdom → —".
+2. Click chip **G**, or `Alt`+click G's territory to pick it. Header:
+   "Paint kingdom → G". Brush ring appears at 25 km; `[` shrinks it.
+3. Drag along the F/G border. Cells tint live, status bar counts
+   "+18 cells → G", F's chip count drops in real time. Drag over sea:
+   badge "Sea — kingdoms paint on land", zero cells claimed, no
+   mystery. Release: one undo step. If G is now two components, a
+   warning row appears with Undo / Keep.
+4. `Cmd/Ctrl+S`. No dialog. Status bar: "Saved 09:41". `Cmd/Ctrl+E`,
+   PNG 2×, Export. Done — four shortcuts, zero windows opened.
+
+## 10. Build order implied by this design
+
+1. **Chrome shell:** layout §5, tokens §8, presets, status bar,
+   global undo skeleton, save/save-as/export-PNG done right (§6.8).
+2. **Now tools:** Select/inspector, Kingdom paint (§6.4), Town,
+   Label tiers (§6.5), colour component (§6.6), search `Cmd/Ctrl+K`.
+3. **Next tools:** Height brush + Doodle/trace + palette import,
+   Culture paint, Rivers/Routes regenerate-with-diff.
+4. **Later:** Measure, SVG export, relief styling, annotation layers.
+
+Each step ships usable on ARE; no step requires the next.
+
+## 11. Acceptance checklist (verify, don't assume)
+
+- [ ] Empty state: no map → §6.7 card, ARE sample opens in one click.
+- [ ] ARE at fit view: 10 kingdoms, capitals labelled, Political
+      preset, 60 fps pan/zoom on Hubert's Mac; screenshot checked.
+- [ ] Paint stroke: preview ring + count, sea badge, one `Cmd+Z`
+      undoes the whole stroke, split-kingdom warning fires.
+- [ ] Hex: paste `#AAC378` into a kingdom colour → exact colour,
+      invalid hex reverts with reason, eyedropper matches canvas.
+- [ ] Save: edit → dirty dot → `Cmd+S` → no dialog → reload file →
+      edit present; autosave recovery offered after a forced quit.
+- [ ] Export: PNG 2× matches canvas preset; `.map` still opens in
+      Azgaar; export never overwrites the `.map`.
+- [ ] Chrome: `Tab` hides all, `?` sheet matches §7, every tooltip
+      shows its shortcut, inspector collapses and is remembered.
+- [ ] Labels: realm names readable at fit, town names appear ≥60%,
+      halo keeps text legible over `#A0321E` highland.
+
+## 12. Open questions for Hubert
+
+1. Accent colour: atlas gold `#C8A24A` (proposed) or keep a
+   BVB/DataHub-style lime accent for family resemblance?
+2. Label serif: bundle Cinzel itself (licence permitting) or a
+   Cinzel-like alternative? Any diacritics needed beyond Latin?
+3. Default preset on open: Political (Azgaar/ARE habit) or Physical
+   (terrain-first, kingdoms on demand)?
+4. Kingdom paint over sea: hard-block (proposed) or allow painting
+   sea cells as claimed waters later?
+5. Export title cartouche: wanted for book-cover-style exports, or
+   keep exports clean map-only?
+
+---
+
+## Sources
+
+Accessed 2026-12-23. Primary docs preferred; one independent review
+for Wonderdraft details its own site does not document.
+
+**Azgaar Fantasy Map Generator**
+- [A1] Quick Start Tutorial — https://github.com/Azgaar/Fantasy-Map-Generator/wiki/Quick-Start-Tutorial
+- [A2] User Interface — https://github.com/Azgaar/Fantasy-Map-Generator/wiki/User-Interface
+- [A3] Heightmap customization — https://github.com/Azgaar/Fantasy-Map-Generator/wiki/Heightmap-customization
+- [A4] Hotkeys — https://github.com/Azgaar/Fantasy-Map-Generator/wiki/Hotkeys
+- [A5] Azgaar update notes v1.155.0 (colour picker rework) — https://www.patreon.com/azgaar/posts/update-v1-155-0-173171714
+- Q&A (save/export, performance) — https://github.com/Azgaar/Fantasy-Map-Generator/wiki/Q&A
+
+**Wonderdraft**
+- [W1] Official site / features — https://wonderdraft.net/sitemap.html
+- [W2] Quick Guide (Megasploot wiki) — https://github-wiki-see.page/m/Megasploot/Wonderdraft/wiki/Quick-Guide
+- [W3] Independent review (trace layer, regions, themes, Mac status) — https://authortoolstack.com/listings/wonderdraft/
+- [W4] Shortcuts (Megasploot wiki) — https://github-wiki-see.page/m/Megasploot/Wonderdraft/wiki/Shortcuts
+
+**Inkarnate**
+- [I1] Editor Overview — https://help.inkarnate.com/articles/6452044-editor-overview
+- [I2] Create your First Map — https://help.inkarnate.com/articles/5374358-create-your-first-map
+- [I3] What is Inkarnate — https://help.inkarnate.com/articles/2068557-what-is-inkarnate
+- [I4] Layer Panel — https://help.inkarnate.com/articles/4641701-layer-panel
+- [I5] Brush Tool — https://help.inkarnate.com/articles/4018103-brush-tool
+- [I6] Text Tool — https://help.inkarnate.com/articles/5385303-text-tool
+- [I7] Color Picker — https://help.inkarnate.com/articles/6227909-color-picker
+- Line & Shape Tools — https://help.inkarnate.com/articles/3822773-line-and-shape-tools
+
+**This repo**
+- `README.md` (roadmap, scope, Islamabad palette), `src/render.rs`
+  (exact palette stops), `src/app.rs` (provisional shell this design
+  replaces).
