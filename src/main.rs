@@ -1,9 +1,7 @@
 //! FantasyGenerator — Hubert's own fantasy map app (pure Rust + egui).
 //!
-//! Groundwork stage: `.map` parser, geometry reconstruction, headless
-//! check/render CLI, and a minimal egui shell. UI/UX design is pending
-//! Hubert's answers to the design questions; do not treat the shell
-//! layout as final.
+//! Editor-first app: `.map` parser + geometry reconstruction, egui
+//! shell (tool rail / inspector / presets), headless check/render/bench CLI.
 
 mod app;
 mod labels;
@@ -83,6 +81,7 @@ fn main() -> ExitCode {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
+            if inp == out { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             let run = || -> Result<String, String> {
                 let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
                 // Paint a visible border change: disc on the A/B frontier
@@ -106,8 +105,18 @@ fn main() -> ExitCode {
                 if let Some(r) = m.rivers.iter_mut().find(|r| !r.removed) {
                     r.name = format!("{}-Edited", r.name);
                 }
+                // Exercise tombstones: delete a river + a route, rename a route.
+                if let Some(r) = m.rivers.iter_mut().filter(|r| !r.removed).nth(1) {
+                    r.removed = true;
+                }
+                if let Some(r) = m.routes.iter_mut().find(|r| !r.removed) {
+                    r.name = format!("{}-Edited", r.name);
+                }
+                if let Some(r) = m.routes.iter_mut().filter(|r| !r.removed).nth(1) {
+                    r.removed = true;
+                }
                 m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
-                Ok(format!("painted {painted} cells, renamed capital+river, saved {out}"))
+                Ok(format!("painted {painted} cells, renamed capital+river+route, deleted 1 river + 1 route, saved {out}"))
             };
             match run() {
                 Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }

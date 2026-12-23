@@ -808,6 +808,12 @@ impl MapData {
         if check.cells.len() != self.cells.len()
             || check.active_burgs().count() != self.active_burgs().count()
             || check.active_states().count() != self.active_states().count()
+            || check.active_rivers().count() != self.active_rivers().count()
+            || check.active_routes().count() != self.active_routes().count()
+            || check.rivers.iter().any(|r| self.rivers.iter().find(|o| o.id == r.id)
+                .map(|o| o.name != r.name || o.removed != r.removed).unwrap_or(true))
+            || check.routes.iter().any(|r| self.routes.iter().find(|o| o.id == r.id)
+                .map(|o| o.name != r.name || o.removed != r.removed).unwrap_or(true))
             || check.integrity_error().is_some()
         {
             return Err(MapError::Format(
@@ -894,12 +900,15 @@ impl MapData {
     }
 
     pub fn set_state_color_hex(&mut self, id: u32, hex: &str) -> bool {
+        if id == 0 { return false; }
         let h = hex.trim().trim_start_matches('#');
         if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
             return false;
         }
-        if let Some(s) = self.states.iter_mut().find(|s| s.id == id) {
-            s.color = parse_hex_color(hex);
+        if let Some(s) = self.states.iter_mut().find(|s| s.id == id && !s.removed) {
+            let c = parse_hex_color(h);
+            if s.color == c { return false; } // no-op: no undo/dirty churn
+            s.color = c;
             true
         } else {
             false
@@ -907,10 +916,13 @@ impl MapData {
     }
 
     pub fn set_culture_color_hex(&mut self, id: u32, hex: &str) -> bool {
+        if id == 0 { return false; }
         let h = hex.trim().trim_start_matches('#');
         if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) { return false; }
-        if let Some(c) = self.cultures.iter_mut().find(|c| c.id == id) {
-            c.color = parse_hex_color(hex); true
+        if let Some(c) = self.cultures.iter_mut().find(|c| c.id == id && !c.removed) {
+            let col = parse_hex_color(h);
+            if c.color == col { return false; }
+            c.color = col; true
         } else { false }
     }
     pub fn delete_river(&mut self, id: u32) -> bool {
@@ -1171,7 +1183,7 @@ impl MapData {
             "Capitals: {}\n",
             self.capitals().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(" ")
         ));
-        out.push_str(&format!("Cultures: {}\n", self.cultures.iter().filter(|c| c.id != 0).count()));
+        out.push_str(&format!("Cultures: {}\n", self.active_cultures().count()));
         out.push_str(&format!("Rivers: {}\n", self.active_rivers().count()));
         out.push_str(&format!("Routes: {}\n", self.active_routes().count()));
         out

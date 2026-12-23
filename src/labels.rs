@@ -148,8 +148,16 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             score += over * 2.0;
             if best.map(|(bs,_,_)| score < bs).unwrap_or(true) { best = Some((score,*lx,*ly)); }
         }
-        let (score,lx,ly) = best.unwrap();
-        if !b.capital && score >= 100.0 { continue; }
+        let (score, mut lx, mut ly) = best.unwrap();
+        // Hard rule: never draw a label mostly off-panel.
+        let overflow = (panel.0 - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - panel.2).max(0.0)
+                     + (panel.1 - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - panel.3).max(0.0);
+        if !b.capital && (score >= 100.0 || overflow > 6.0) { continue; }
+        if b.capital {
+            // Clamp into the image (margin placement allowed).
+            lx = lx.clamp(w/2.0 + 14.0, img.width() as f64 - w/2.0 - 14.0);
+            ly = ly.clamp(h/2.0 + 14.0, img.height() as f64 - h/2.0 - 14.0);
+        }
         draw_text(img,&gf,&b.name,lx,ly,px,0.3,INK,true);
         placed.push(Placed{x:lx,y:ly,w:w+4.0,h:h+2.0});
     }

@@ -60,12 +60,14 @@ pub fn cell_color(map: &MapData, idx: usize, layers: Layers) -> [u8; 3] {
         let (mut gx, mut gy, mut gn) = (0.0, 0.0, 0.0);
         for &nb in &cell.neighbors {
             let o = &map.cells[nb];
+            if !o.is_land() { continue; } // coast is not a cliff
             let (dx, dy) = (o.x - cell.x, o.y - cell.y);
             let d2 = dx * dx + dy * dy;
             if d2 > 0.0 { gx += (o.height - cell.height) * dx / d2; gy += (o.height - cell.height) * dy / d2; gn += 1.0; }
         }
         if gn > 0.0 {
-            let shade = (-(gx / gn) * 0.55 - (gy / gn) * 0.55).clamp(-0.16, 0.16);
+            // Light from NW: slopes facing NW (height rising to SE) brighten.
+            let shade = ((gx / gn) * 0.55 + (gy / gn) * 0.55).clamp(-0.16, 0.16);
             color = if shade >= 0.0 { blend(color, [255, 252, 240], shade) }
                     else { blend(color, [38, 30, 24], -shade) };
         }

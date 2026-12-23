@@ -181,7 +181,16 @@ impl App {
         self.dirty = false;
         self.fit_pending = true;
         self.selected_burg = None;
+        self.selected_river = None;
+        self.selected_route = None;
+        self.terrain_cache = None;
+        self.saved_at = None;
         self.measure.clear();
+        if let Some(map) = &self.map {
+            if let Some(c) = map.cultures.iter().find(|c| c.id == self.paint_culture) {
+                self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]);
+            }
+        }
     }
 
     fn load_sample(&mut self) {
@@ -399,6 +408,12 @@ fn push_snapshot_raw(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, snap: S
 }
 fn push_snapshot(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, map: &MapData) {
     push_snapshot_raw(undo, redo, map.snapshot());
+}
+fn point_segment_dist2(p: (f64,f64), a: (f64,f64), b: (f64,f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
+    (p.0 - (a.0 + t * dx)).powi(2) + (p.1 - (a.1 + t * dy)).powi(2)
 }
 fn c32(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -1077,7 +1092,7 @@ impl App {
                     let snap = map.snapshot();
                     let mut delete = false;
                     if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id && !r.removed) {
-                        ui.label(format!("River · {:.0} km", r.length * map.distance_scale));
+                        ui.label(format!("River · {:.0} {}", r.length, map.distance_unit));
                         let resp = ui.text_edit_singleline(&mut r.name);
                         if resp.gained_focus() { self.text_undo_armed = true; }
                         if resp.changed() {
@@ -1230,6 +1245,7 @@ impl App {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
+        let canvas_start = Instant::now();
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
         self.last_canvas = rect;
@@ -1354,6 +1370,9 @@ impl App {
                             }
                             if culture != 0 {
                                 self.paint_culture = culture;
+                                if let Some(c) = map.cultures.iter().find(|c| c.id == culture) {
+                                    self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]);
+                                }
                             }
                             self.status = "Picked kingdom/culture under cursor".into();
                             self.tool = Tool::Kingdom;
@@ -1443,38 +1462,42 @@ impl App {
                 }
                 Tool::River => {
                     if response.clicked() {
-                        let mut best: Option<(u32, f64)> = None;
+                        let mut best: Option<(u32, String, f64)> = None;
                         for r in map.active_rivers() {
-                            for &c in &r.cells {
-                                if let Some(cell) = map.cells.get(c) {
-                                    let d = (cell.x - mx).powi(2) + (cell.y - my).powi(2);
-                                    if best.map(|(_, bd)| d < bd).unwrap_or(true) { best = Some((r.id, d)); }
+                            let pts: Vec<(f64,f64)> = r.cells.iter()
+                                .filter_map(|&c| map.cells.get(c)).map(|c| (c.x, c.y)).collect();
+                            for pair in pts.windows(2) {
+                                let d = point_segment_dist2((mx, my), pair[0], pair[1]);
+                                if best.as_ref().map(|(_, _, bd)| d < *bd).unwrap_or(true) {
+                                    best = Some((r.id, r.name.clone(), d));
                                 }
                             }
                         }
-                        if let Some((id, d)) = best {
-                            if d <= (18.0 / zoom as f64).powi(2) {
+                        if let Some((id, name, d)) = best {
+                            if d <= (14.0 / zoom as f64).powi(2) {
                                 self.selected_river = Some(id);
                                 self.layers.rivers = true;
-                                self.status = "River selected — rename/delete in inspector".into();
+                                self.status = format!("River {name} selected — rename/delete in inspector");
                             } else { self.status = "No river near click".into(); }
                         }
                     }
                 }
                 Tool::Route => {
                     if response.clicked() {
-                        let mut best: Option<(u32, f64)> = None;
+                        let mut best: Option<(u32, String, f64)> = None;
                         for r in map.active_routes() {
-                            for &(x, y) in &r.points {
-                                let d = (x - mx).powi(2) + (y - my).powi(2);
-                                if best.map(|(_, bd)| d < bd).unwrap_or(true) { best = Some((r.id, d)); }
+                            for pair in r.points.windows(2) {
+                                let d = point_segment_dist2((mx, my), pair[0], pair[1]);
+                                if best.as_ref().map(|(_, _, bd)| d < *bd).unwrap_or(true) {
+                                    best = Some((r.id, r.name.clone(), d));
+                                }
                             }
                         }
-                        if let Some((id, d)) = best {
-                            if d <= (18.0 / zoom as f64).powi(2) {
+                        if let Some((id, name, d)) = best {
+                            if d <= (14.0 / zoom as f64).powi(2) {
                                 self.selected_route = Some(id);
                                 self.layers.routes = true;
-                                self.status = "Route selected — rename/delete in inspector".into();
+                                self.status = format!("Route {name} selected — rename/delete in inspector");
                             } else { self.status = "No route near click".into(); }
                         }
                     }
@@ -1508,7 +1531,6 @@ impl App {
         // Terrain as a cached mesh in map coordinates: rebuilt only
         // when cell data / layers / colours change (hash), transformed
         // per frame. Was: tessellating every Voronoi polygon per frame.
-        let frame_start = Instant::now();
         {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -1573,7 +1595,6 @@ impl App {
                 painter.add(egui::Shape::mesh(m));
             }
         }
-        self.frame_ms = self.frame_ms * 0.9 + frame_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
 
         // Coast + borders (shared edges)
         for (i, cell) in map.cells.iter().enumerate() {
@@ -1776,5 +1797,6 @@ impl App {
             cinzel(13.0),
             Color32::from_gray(45),
         );
+        self.frame_ms = self.frame_ms * 0.9 + canvas_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
     }
 }
