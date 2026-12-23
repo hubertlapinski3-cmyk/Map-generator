@@ -1,6 +1,6 @@
 # Packaging
 
-Version 0.22.0 (pass 22, modal focus trap + background export + caches). Pure Rust + egui; the
+Version 0.23.0 (pass 23). Pure Rust + egui; the
 binary embeds the ARE sample and both fonts, so it runs standalone —
 `assets/` in each package is for reference/reuse, not a runtime
 requirement. The only system dependencies are GUI libraries

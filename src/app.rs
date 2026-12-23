@@ -33,6 +33,19 @@ const OK: Color32 = Color32::from_rgb(0x7B, 0xA0, 0x5B);
 /// Platform command-key label (shortcuts use modifiers.command,
 /// which is Cmd on macOS and Ctrl elsewhere).
 const MOD: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+/// Mark the map edited AND bump the generation counter that keys
+/// every render cache (terrain/relief/label-grid/3D). A macro, not
+/// a method: call sites hold `&mut self.map`, and disjoint-field
+/// writes compile where `&mut self` would not. Every map mutation
+/// must go through this (or bump in after_load) — pass 23 replaced
+/// per-frame O(cells) checksums with this counter.
+macro_rules! mark_dirty {
+    ($app:expr) => {{
+        $app.map_generation = $app.map_generation.wrapping_add(1);
+        $app.dirty = true;
+    }};
+}
 fn safe_file_stem(name: &str) -> String {
     let stem: String = name.chars()
         .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '-' })
@@ -92,7 +105,7 @@ pub struct App {
     paint_biome: u32,
     new_province_name: String,
     province_hex_text: String,
-    heightmap: Option<HeightmapImage>,
+    heightmap: Option<std::sync::Arc<HeightmapImage>>,
     heightmap_strength: f32,
     heightmap_texture: Option<egui::TextureHandle>,
     show_welcome: bool,
@@ -124,6 +137,9 @@ pub struct App {
     pending_untitled_recovery: Option<PathBuf>,
     erase_province_mode: bool,
     dirty: bool,
+    /// Bumped on every map mutation/load (mark_dirty!); keys all
+    /// render caches so idle frames hash nothing (pass 23).
+    map_generation: u64,
     last_paint_pos: Option<(f64, f64)>,
     search: String,
     search_focus: bool,
@@ -171,7 +187,7 @@ pub struct App {
     names_draft: Option<NamesDraft>,
     view3d_on: bool,
     view3d: View3d,
-    /// Cached 3D scene keyed by view/layers/map checksum, so idle
+    /// Cached 3D scene keyed by view/layers/map generation, so idle
     /// frames don't rebuild the mesh + sampler (pass 18).
     scene3d_cache: Option<(u64, std::rc::Rc<Scene>)>,
     /// Orbit-invariant sampled grid (pass 22): yaw/pitch/zoom/
@@ -350,6 +366,7 @@ impl App {
             pending_untitled_recovery: None,
             erase_province_mode: false,
             dirty: false,
+            map_generation: 0,
             last_paint_pos: None,
             search: String::new(),
             search_focus: false,
@@ -412,6 +429,7 @@ impl App {
     }
 
     fn after_load(&mut self) {
+        self.map_generation = self.map_generation.wrapping_add(1);
         self.label_edit = None;
         self.rename_session = None;
         // A newly loaded map does not own the untitled recovery file;
@@ -532,7 +550,7 @@ impl App {
                 self.path = Some(path.clone());
                 self.after_load();
                 if newer {
-                    self.dirty = true;
+                    mark_dirty!(self);
                 }
                 self.recent.retain(|p| p != &path);
                 self.recent.insert(0, path);
@@ -559,6 +577,9 @@ impl App {
                         .unwrap_or(0);
                     self.saved_at = Some(format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60));
                     self.status = format!("Saved {} (round-trip verified)", path.display());
+                    if let Some(w) = map.version_warning() {
+                        self.status = format!("{} — {w}", self.status);
+                    }
                     let _ = std::fs::remove_file(path.with_extension("autosave.map"));
                     if let Some(auto) = self.autosave_path.take() {
                         let _ = std::fs::remove_file(auto);
@@ -597,7 +618,7 @@ impl App {
         }
         if changed {
             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-            self.dirty = true;
+            mark_dirty!(self);
             self.duplicate_cache = map.duplicate_names();
         }
     }
@@ -745,7 +766,7 @@ impl App {
             match HeightmapImage::load(&p) {
                 Ok(hm) => {
                     self.status = format!("Heightmap ready: {}", hm.summary());
-                    self.heightmap = Some(hm);
+                    self.heightmap = Some(std::sync::Arc::new(hm));
                     self.heightmap_texture = None;
                 }
                 Err(e) => self.status = format!("heightmap error: {e}"),
@@ -766,7 +787,7 @@ impl App {
                 self.heightmap_texture = None;
                 self.show_welcome = false;
                 self.after_load();
-                self.dirty = true; // unsaved scaffold
+                mark_dirty!(self); // unsaved scaffold
                 self.tool = Tool::Kingdom;
                 // Immediate recovery copy: an unsaved scaffold has no
                 // file for the beside-the-file autosave to sit next to.
@@ -856,7 +877,7 @@ impl App {
                 self.layers.label_style = map.label_style;
             self.layers.relief_density = map.relief_density;
             self.layers.relief_size = map.relief_size;
-                self.dirty = true;
+                mark_dirty!(self);
                 self.status = "Label style applied — saved into the .map style record".into();
             } else {
                 self.status = "Label style unchanged".into();
@@ -898,7 +919,7 @@ impl App {
             let applied = map.apply_name_proposals(&draft.proposals);
             if applied > 0 {
                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                self.dirty = true;
+                mark_dirty!(self);
                 self.duplicate_cache = map.duplicate_names();
                 self.status = format!("Renamed {applied} places (undo available)");
             } else {
@@ -920,7 +941,7 @@ impl App {
                 draft.recompute_climate || draft.recompute_biomes, draft.recompute_biomes) {
                 Some((changed, lo, hi)) => {
                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                    self.dirty = true;
+                    mark_dirty!(self);
                     self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                     self.status = if draft.recompute_biomes {
                         format!("World applied · temp {lo:.0}–{hi:.0}°C · {changed} biome cells re-derived")
@@ -944,7 +965,7 @@ impl App {
                 self.map = Some(new_map);
                 // Keep any unapplied climate draft open on the
                 // transformed map instead of discarding it silently.
-                self.dirty = true;
+                mark_dirty!(self);
                 self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
@@ -977,7 +998,7 @@ impl App {
                 self.map = Some(new_map);
                 self.path = None;
                 self.world_draft = None;
-                self.dirty = true;
+                mark_dirty!(self);
                 self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
@@ -1015,7 +1036,7 @@ impl App {
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
             self.label_grid_cache = None;
-            self.dirty = true;
+            mark_dirty!(self);
             self.status = "Undo".into();
             self.revalidate_targets();
         }
@@ -1035,7 +1056,7 @@ impl App {
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
             self.label_grid_cache = None;
-            self.dirty = true;
+            mark_dirty!(self);
             self.status = "Redo".into();
             self.revalidate_targets();
         }
@@ -1322,6 +1343,14 @@ fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: 
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_inner(ui);
+    }
+}
+
+impl App {
+    /// Whole UI, Frame-free so synthetic keyboard/modal tests can
+    /// drive it through egui::Context::run_ui (pass 23).
+    fn ui_inner(&mut self, ui: &mut egui::Ui) {
         theme(ui.ctx());
         if !self.fonts_installed {
             install_fonts(ui.ctx());
@@ -1369,7 +1398,7 @@ impl eframe::App for App {
         if let Some(p) = dropped.into_iter().next() {
             if p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false) {
                 match HeightmapImage::load(&p) {
-                    Ok(hm) => { self.heightmap = Some(hm); self.heightmap_texture = None; }
+                    Ok(hm) => { self.heightmap = Some(std::sync::Arc::new(hm)); self.heightmap_texture = None; }
                     Err(e) => self.status = format!("heightmap error: {e}"),
                 }
             } else {
@@ -1529,7 +1558,10 @@ impl eframe::App for App {
         }
         // ? / F1 toggles help even while help is open (modal gate
         // used to make ? unable to close its own window).
-        if !typing && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt
+        // While help is open the modal trap means no text field
+        // can receive the ?, even though the focused Close button
+        // makes egui_wants_keyboard_input true (synthetic test).
+        if (!typing || self.show_help) && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt
             && (i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1))) {
             if self.show_help || !modal_open { self.show_help = !self.show_help; }
         }
@@ -1661,7 +1693,7 @@ impl eframe::App for App {
                     if let Some(map) = &mut self.map {
                         let resp = ui.add(egui::TextEdit::singleline(&mut map.name)
                             .desired_width(if ui.ctx().content_rect().width() < 1020.0 { 64.0 } else { 96.0 }).font(egui::FontId::proportional(15.0)));
-                        if resp.changed() { self.dirty = true; }
+                        if resp.changed() { mark_dirty!(self); }
                     }
                     if self.dirty {
                         ui.label(egui::RichText::new("●").color(MUTED).size(12.0))
@@ -1896,7 +1928,7 @@ impl eframe::App for App {
                         if let Some(map) = &mut self.map {
                             map.delete_state(id);
                         }
-                        self.dirty = true;
+                        mark_dirty!(self);
                         if self.paint_state == id {
                             self.paint_state = self.map.as_ref()
                                 .and_then(|m| m.active_states().next().map(|s| s.id)).unwrap_or(0);
@@ -2324,7 +2356,8 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if primary_focus(ui, "Apply to map", f_heightmap).clicked() { apply = true; }
                     if pill(ui, "Create new map", false).clicked() { scaffold = true; }
-                    if pill(ui, "Export 15-colour PNG", false).clicked() { export15 = true; }
+                    if pill(ui, if self.export_job.is_some() { "Export running…" } else { "Export 15-colour PNG" }, false).clicked()
+                        && self.export_job.is_none() { export15 = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2339,13 +2372,29 @@ impl eframe::App for App {
                 // keep stored, dialog hidden below via pending check
             }
             if export15 {
-                if let Some(hm) = &self.heightmap {
+                // Async (pass 23): Arc snapshot into the export
+                // worker — a huge doodle no longer encodes on the
+                // UI thread or clones its height array.
+                if let Some(hm) = self.heightmap.clone() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"])
                         .set_file_name("heightmap-15colours.png").save_file() {
-                        self.status = match hm.save_quantized_png(&p) {
-                            Ok(()) => format!("Exported {} — load it in Azgaar via Heightmap → Image Converter", p.display()),
-                            Err(e) => format!("export error: {e}"),
-                        };
+                        self.start_export(&ctx, "15-colour heightmap PNG".into(), move |prog| {
+                            let img = hm.quantized_image(&|frac| prog.report(frac * 0.8, "quantizing"))
+                                .ok_or_else(|| "cancelled".to_string())?;
+                            if !prog.report(0.85, "encoding PNG") { return Err("cancelled".into()); }
+                            let tmp = p.with_extension("fg-tmp.png");
+                            img.save(&tmp).map_err(|e| e.to_string())?;
+                            if prog.cancelled() {
+                                let _ = std::fs::remove_file(&tmp);
+                                return Err("cancelled".into());
+                            }
+                            std::fs::rename(&tmp, &p).map_err(|e| {
+                                let _ = std::fs::remove_file(&tmp);
+                                e.to_string()
+                            })?;
+                            prog.report(1.0, "done");
+                            Ok(format!("Exported {} — load it in Azgaar via Heightmap → Image Converter", p.display()))
+                        });
                     }
                 }
             }
@@ -2355,7 +2404,7 @@ impl eframe::App for App {
                     let (changed, clamped) = map.apply_heightmap(&hm, self.heightmap_strength as f64);
                     if changed > 0 {
                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                        self.dirty = true;
+                        mark_dirty!(self);
                     }
                     self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
                     self.status = format!(
@@ -2375,7 +2424,7 @@ impl eframe::App for App {
                                 self.map = Some(map);
                                 self.path = Some(path.clone());
                                 self.after_load();
-                                self.dirty = true;
+                                mark_dirty!(self);
                                 self.status = "Autosave restored — Save to keep it".into();
                             }
                             Err(e) => self.status = format!("recovery error: {e}"),
@@ -2445,7 +2494,7 @@ impl App {
                                 self.map = Some(map);
                                 self.path = None;
                                 self.after_load();
-                                self.dirty = true;
+                                mark_dirty!(self);
                                 self.autosave_path = Some(auto.clone());
                                 self.show_welcome = false;
                                 self.status = "Unsaved world restored — Save to keep it".into();
@@ -2697,7 +2746,7 @@ impl App {
                             if self.paint_state != 0 {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                                 self.tool = Tool::Kingdom;
-                                self.dirty = true;
+                                mark_dirty!(self);
                                 self.status = "Kingdom created empty — paint its territory".into();
                                 self.hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                             }
@@ -2727,7 +2776,7 @@ impl App {
                                     }
                                     s.name = name;
                                 }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -2750,7 +2799,7 @@ impl App {
                         let snap = map.snapshot();
                         let ok = map.set_state_color_hex(self.paint_state, &self.hex_text.clone());
                         if ok { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
-                        self.dirty |= ok;
+                        if ok { mark_dirty!(self); }
                         self.status = if ok {
                             format!("Colour set to {}", self.hex_text)
                         } else {
@@ -2767,7 +2816,7 @@ impl App {
                         let snap = map.snapshot();
                         if map.set_state_color_hex(self.paint_state, &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.hex_text = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                         }
                     }
@@ -2785,7 +2834,7 @@ impl App {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                                 self.text_undo_armed = false;
                             }
-                            self.dirty = true;
+                            mark_dirty!(self);
                         }
                     }
                 }
@@ -2809,7 +2858,7 @@ impl App {
                             let snap = map.snapshot();
                             if map.set_state_form(st.id, f) {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                self.dirty = true;
+                                mark_dirty!(self);
                                 self.status = format!("{} is now a {f}", st.name);
                             }
                         }
@@ -2831,7 +2880,7 @@ impl App {
                                 let snap = map.snapshot();
                                 if map.set_state_props(st.id, &kind, exp) {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                    self.dirty = true;
+                                    mark_dirty!(self);
                                 }
                             }
                         }
@@ -2895,7 +2944,7 @@ impl App {
                         self.province_hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                         self.tool = Tool::Province;
                         self.layers.provinces = true; self.preset = Preset::Custom;
-                        self.dirty = true;
+                        mark_dirty!(self);
                         self.status = "Province created — paint it inside its kingdom".into();
                         }
                         }
@@ -2919,7 +2968,7 @@ impl App {
                                 if let Some(pr) = map.provinces.iter_mut().find(|p| p.id == self.paint_province) {
                                     pr.name = name;
                                 }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -2936,7 +2985,7 @@ impl App {
                             let snap = map.snapshot();
                             let ok = map.set_province_color_hex(self.paint_province, &self.province_hex_text.clone());
                             if ok { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
-                            self.dirty |= ok;
+                            if ok { mark_dirty!(self); }
                             self.status = if ok { "Province colour set".into() } else { "Invalid hex — use #rrggbb".into() };
                         }
                         if ui.button("Delete").clicked() { delete_prov = true; }
@@ -2946,7 +2995,7 @@ impl App {
                         if map.delete_province(self.paint_province) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.paint_province = 0;
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = "Province deleted (undo available)".into();
                         }
                     }
@@ -3013,7 +3062,7 @@ impl App {
                                 if let Some(c) = map.cultures.iter_mut().find(|c| c.id == self.paint_culture) {
                                     c.name = name;
                                 }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -3037,7 +3086,7 @@ impl App {
                         let snap = map.snapshot();
                         let ok = map.set_culture_color_hex(self.paint_culture, &self.culture_hex_text.clone());
                         if ok { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
-                        self.dirty |= ok;
+                        if ok { mark_dirty!(self); }
                         self.status = if ok { format!("Culture colour {}", self.culture_hex_text) }
                             else { "Invalid hex — use #rrggbb".into() };
                     }
@@ -3047,7 +3096,7 @@ impl App {
                         let snap = map.snapshot();
                         if map.set_culture_color_hex(self.paint_culture, &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                         }
                     }
@@ -3071,7 +3120,7 @@ impl App {
                                 let snap = map.snapshot();
                                 if map.set_culture_props(cu.id, &kind, exp, &cu.code) {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                    self.dirty = true;
+                                    mark_dirty!(self);
                                 }
                             }
                         }
@@ -3094,7 +3143,7 @@ impl App {
                         let snap = map.snapshot();
                         if map.delete_culture(self.paint_culture) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
                             self.status = "Culture deleted — its land/towns are Wildlands now (undo available)".into();
                         }
@@ -3133,7 +3182,7 @@ impl App {
                                     match done {
                                         Some(id) => {
                                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                            self.dirty = true;
+                                            mark_dirty!(self);
                                             self.selected_river = Some(id);
                                             self.draft_river = None;
                                             self.draft_edit_river = None;
@@ -3183,7 +3232,7 @@ impl App {
                             match done {
                                 Some(id) => {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                    self.dirty = true;
+                                    mark_dirty!(self);
                                     self.selected_route = Some(id);
                                     self.draft_route = None;
                                     self.draft_edit_route = None;
@@ -3209,7 +3258,7 @@ impl App {
                                     &self.new_route_group.clone(), self.new_route_name.clone()) {
                                     Some(id) => {
                                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                        self.dirty = true;
+                                        mark_dirty!(self);
                                         self.selected_route = Some(id);
                                         self.layers.routes = true;
                                         self.status = "Route built along cheapest cell path".into();
@@ -3236,7 +3285,7 @@ impl App {
                                     self.text_undo_armed = false;
                                 }
                                 if let Some(r) = map.rivers.iter_mut().find(|r| r.id == id) { r.name = name; }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -3258,7 +3307,7 @@ impl App {
                                     let snap = map.snapshot();
                                     if map.set_river_group(id, &g) {
                                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                        self.dirty = true;
+                                        mark_dirty!(self);
                                     }
                                 }
                             });
@@ -3286,7 +3335,7 @@ impl App {
                         if n > 0 {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.selected_river = None;
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = if n == 1 { "River deleted (undo available)".into() }
                                 else { format!("River + {} tributaries deleted (undo available)", n - 1) };
                         }
@@ -3307,7 +3356,7 @@ impl App {
                                     self.text_undo_armed = false;
                                 }
                                 if let Some(r) = map.routes.iter_mut().find(|r| r.id == id) { r.name = name; }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -3328,7 +3377,7 @@ impl App {
                                 let snap = map.snapshot();
                                 if map.set_route_group(id, &g) {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                    self.dirty = true;
+                                    mark_dirty!(self);
                                 }
                             }
                         });
@@ -3349,7 +3398,7 @@ impl App {
                         if map.delete_route(id) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.selected_route = None;
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = "Route deleted (undo available)".into();
                         }
                     }
@@ -3378,7 +3427,7 @@ impl App {
                                     self.text_undo_armed = false;
                                 }
                                 if let Some(b) = map.burgs.iter_mut().find(|b| b.id == id) { b.name = name; }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             RenameOutcome::Duplicate(name) => {
                                 self.duplicate_cache = map.duplicate_names();
@@ -3397,7 +3446,7 @@ impl App {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
                             }
                             if resp.changed() {
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                         });
                         ui.label("Town note:");
@@ -3409,7 +3458,7 @@ impl App {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
                                 self.text_undo_armed = false;
                             }
-                            self.dirty = true;
+                            mark_dirty!(self);
                         }
                         if !b.capital {
                             ui.horizontal(|ui| {
@@ -3424,7 +3473,7 @@ impl App {
                                     });
                                 if g != before {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap.clone());
-                                    b.group = g; self.dirty = true;
+                                    b.group = g; mark_dirty!(self);
                                 }
                             });
                         }
@@ -3439,7 +3488,7 @@ impl App {
                         let snap = map.snapshot();
                         if map.set_capital(id) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = "Capital reassigned".into();
                         }
                     }
@@ -3448,7 +3497,7 @@ impl App {
                         if map.delete_burg(id) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                             self.selected_burg = None;
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = "Town deleted (undo available)".into();
                         } else {
                             self.status = "Capitals cannot be deleted — reassign capital first".into();
@@ -3467,7 +3516,7 @@ impl App {
                             let unit = map.distance_unit.clone();
                             if map.set_distance(scale, &unit) {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                self.dirty = true;
+                                mark_dirty!(self);
                                 self.status = format!("Scale set: 1 unit = {scale} {unit}");
                             }
                         }
@@ -3482,7 +3531,7 @@ impl App {
                         let scale = map.distance_scale;
                         if map.set_distance(scale, &unit) {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                         } else { self.status = "Unit refused (empty or too long)".into(); }
                     }
                 });
@@ -3540,7 +3589,7 @@ impl App {
                                 }).unwrap_or(None);
                             if let Some(snap) = changed {
                                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                             self.layers.palette = i;
                             self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
@@ -3608,7 +3657,7 @@ impl App {
                     self.layers.relief_size = size as f64;
                     if let Some(map) = &mut self.map {
                         if map.set_relief(density as f64, size as f64, regen) {
-                            self.dirty = true;
+                            mark_dirty!(self);
                         }
                     }
                     self.relief_cache = None;
@@ -3670,7 +3719,7 @@ impl App {
                             }).unwrap_or(None);
                         if let Some(snap) = changed {
                             push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                            self.dirty = true;
+                            mark_dirty!(self);
                         }
                         self.layers.palette = i;
                         self.terrain_cache = None; self.scene3d_cache = None; self.relief_cache = None;
@@ -3800,46 +3849,10 @@ impl App {
         let scene = {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
-            // Map checksum: edits that change the 3D picture.
-            // Pass 22 critic: distance scale, route group, world
-            // frame and canvas geometry were missing (stale km
-            // readout / searoute colour / globe patch).
-            let mut checksum: u64 = 0;
-            let mut mix = |v: u64| {
-                checksum = checksum.wrapping_mul(1099511628211) ^ v;
-            };
-            for f in [map.width, map.height, map.spacing, map.distance_scale,
-                      map.world.lat_n, map.world.lat_s,
-                      map.world.lon_w, map.world.lon_e] {
-                mix(f.to_bits());
-            }
-            for c in &map.cells {
-                mix(c.height.to_bits() ^ (c.state as u64) << 8
-                    ^ (c.biome as u64) << 24 ^ (c.culture as u64) << 40
-                    ^ c.x.to_bits().rotate_left(7) ^ c.y.to_bits().rotate_left(29));
-            }
-            for st in map.active_states() {
-                mix(u64::from_le_bytes([st.color[0], st.color[1], st.color[2], 0, 0, 0, 0, 0])
-                    ^ (st.id as u64) << 32);
-            }
-            for b in &map.biomes {
-                mix(u64::from_le_bytes([b.color[0], b.color[1], b.color[2], 0, 0, 0, 0, 0])
-                    ^ (b.id as u64) << 32);
-            }
-            for burg in map.active_burgs() {
-                mix(burg.x.to_bits() ^ burg.y.to_bits().rotate_left(17)
-                    ^ (burg.capital as u64) << 60);
-                for byte in burg.name.bytes() { mix(byte as u64); }
-            }
-            for river in map.active_rivers() {
-                for &c in &river.cells { mix(c as u64); }
-            }
-            for route in map.active_routes() {
-                for byte in route.group.bytes() { mix(byte as u64); }
-                for &(x, y) in &route.points {
-                    mix(x.to_bits() ^ y.to_bits().rotate_left(23));
-                }
-            }
+            // Pass 23: generation counter replaces the O(cells)
+            // checksum hashed every frame; mark_dirty!/after_load
+            // bump it on every mutation/load.
+            let checksum = self.map_generation;
             let v = &self.view3d;
             // Grid key: map content + colour inputs only. Mode
             // is excluded (grid is map-space; globe/flat/true
@@ -4026,7 +4039,7 @@ impl App {
                                 Some(id) => {
                                     map.paint_culture(mx, my, self.brush as f64, id);
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                                    self.dirty = true;
+                                    mark_dirty!(self);
                                     self.paint_culture = id;
                                     self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                                     self.placing_culture = false;
@@ -4074,7 +4087,7 @@ impl App {
                                 }
                                 self.stroke_snapshot_taken = true;
                             }
-                            self.dirty = true;
+                            mark_dirty!(self);
                             self.status = format!("Edited {changed} cells — Undo available");
                         }
                     }
@@ -4084,7 +4097,7 @@ impl App {
                         let snap = map.snapshot();
                         let changed = map.fill_state(mx, my, self.paint_state);
                         if changed > 0 { push_snapshot_raw(&mut self.undo, &mut self.redo, snap); }
-                        self.dirty |= changed > 0;
+                        if changed > 0 { mark_dirty!(self); }
                         self.status = if changed > 0 { format!("Filled {changed} cells") }
                             else { "Fill: click land in another kingdom".into() };
                     }
@@ -4139,7 +4152,7 @@ impl App {
                                 if self.selected_burg.is_some() {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                                 }
-                                self.dirty |= self.selected_burg.is_some();
+                                if self.selected_burg.is_some() { mark_dirty!(self); }
                                 self.status = if self.selected_burg.is_some() {
                                     "Town added".into()
                                 } else if dup {
@@ -4171,7 +4184,7 @@ impl App {
                                     }
                                     self.stroke_snapshot_taken = true;
                                 }
-                                self.dirty = true;
+                                mark_dirty!(self);
                             }
                         }
                     }
@@ -4313,25 +4326,18 @@ impl App {
         }
 
         // Terrain as a cached mesh in map coordinates: rebuilt only
-        // when cell data / layers / colours change (hash), transformed
+        // when cell data / layers / colours change (generation key), transformed
         // per frame. Was: tessellating every Voronoi polygon per frame.
         {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
             let mut hasher = DefaultHasher::new();
             (self.layers.terrain, self.layers.kingdoms, self.layers.cultures,
-             self.layers.biomes, self.layers.provinces, self.layers.hillshade)
+             self.layers.biomes, self.layers.provinces, self.layers.hillshade,
+             self.map_generation)
                 .hash(&mut hasher);
             self.layers.kingdom_alpha.to_bits().hash(&mut hasher);
             self.layers.palette.hash(&mut hasher);
-            for c in &map.cells {
-                (c.state, c.culture, c.biome, c.province).hash(&mut hasher);
-                c.height.to_bits().hash(&mut hasher);
-            }
-            for st in &map.states { st.color.hash(&mut hasher); }
-            for cu in &map.cultures { cu.color.hash(&mut hasher); }
-            for pr in &map.provinces { pr.color.hash(&mut hasher); }
-            for bi in &map.biomes { bi.color.hash(&mut hasher); }
             let key = hasher.finish();
             if self.terrain_cache.as_ref().map(|(k, _)| *k) != Some(key) {
                 let mut mesh = egui::Mesh::default();
@@ -4443,20 +4449,13 @@ impl App {
 
 
         if self.layers.relief && self.layers.terrain {
-            // Cached derived icons (height/biome/burg/river hash).
+            // Cached derived icons (map generation key).
             let key = {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
                 let mut h = DefaultHasher::new();
-                (map.width.to_bits(), map.height.to_bits(), map.cells.len(),
+                (self.map_generation,
                      self.layers.relief_density.to_bits(), self.layers.relief_size.to_bits()).hash(&mut h);
-                for (i, c) in map.cells.iter().enumerate() {
-                    (c.biome, c.burg, c.river_owner, c.height.to_bits(),
-                     map.cell_temp(i).to_bits()).hash(&mut h);
-                }
-                for b in &map.biomes {
-                    (b.id, b.icons_density.to_bits(), b.icons.len()).hash(&mut h);
-                }
                 h.finish()
             };
             if self.relief_cache.as_ref().map(|(k, _)| *k) != Some(key) {
@@ -4542,7 +4541,7 @@ impl App {
         }
 
         // Coarse land/state grid for label scoring, CACHED keyed by
-        // cell state+height hash (was rebuilt every frame). Kingdom
+        // map generation (was rebuilt every frame). Kingdom
         // labels score against their own territory, capitals against
         // land — HAVSTRAND/QASRAL escaped their territory at fit
         // zoom because only water was penalised.
@@ -4550,8 +4549,7 @@ impl App {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
             let mut hasher = DefaultHasher::new();
-            (map.width.to_bits(), map.height.to_bits(), map.cells.len()).hash(&mut hasher);
-            for c in &map.cells { (c.state, c.height.to_bits()).hash(&mut hasher); }
+            self.map_generation.hash(&mut hasher);
             let key = hasher.finish();
             if self.label_grid_cache.as_ref().map(|(k, _, _)| *k) != Some(key) {
                 let (cols, rows) = (96usize, 144usize);
@@ -4860,7 +4858,7 @@ impl App {
                     };
                     if changed {
                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
-                        self.dirty = true;
+                        mark_dirty!(self);
                         self.status = format!("Renamed to {name}");
                     }
                 }
@@ -5007,5 +5005,87 @@ mod tests {
         let phases = phases.borrow();
         assert!(phases.windows(2).all(|w| w[0] <= w[1]), "progress monotonic: {phases:?}");
         assert!(*phases.last().unwrap() > 0.9);
+    }
+    /// Synthetic keyboard/modal test (pass 23): drives the real
+    /// ui_inner through egui::Context with fabricated key events.
+    /// Pins: tool keys work bare, are inert while a modal is open,
+    /// Esc closes exactly one layer, delete-kingdom initial focus
+    /// lands on Cancel (Enter keeps the kingdom), Tab stays in
+    /// the modal, ? toggles help open and closed.
+    #[test]
+    fn synthetic_keyboard_and_modal_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None);
+        app.show_welcome = false;
+        app.pending_untitled_recovery = None;
+        let mut time = 0.0f64;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_inner(ui));
+            out.textures_delta.clear();
+        };
+        // Press only per frame (press+release in one frame makes
+        // egui focus navigation step twice / surrender).
+        let key = |k: egui::Key| vec![
+            egui::Event::Key { key: k, physical_key: None, pressed: true,
+                               repeat: false, modifiers: egui::Modifiers::NONE },
+        ];
+        frame(&mut app, vec![]);
+        // Bare tool key switches tool.
+        frame(&mut app, key(egui::Key::T));
+        assert_eq!(app.tool, Tool::Towns);
+        // ? opens help; tool keys inert while modal open; ? closes.
+        frame(&mut app, key(egui::Key::Questionmark));
+        frame(&mut app, vec![]);
+        assert!(app.show_help, "? opens help");
+        frame(&mut app, key(egui::Key::B));
+        assert_eq!(app.tool, Tool::Towns, "tool key inert under modal");
+        frame(&mut app, key(egui::Key::Questionmark));
+        assert!(!app.show_help, "? closes help");
+        // Delete-kingdom: initial focus = Cancel, Enter keeps it.
+        let victim = app.map.as_ref().unwrap().active_states().next().unwrap().id;
+        let before = app.map.as_ref().unwrap().active_states().count();
+        app.confirm_delete_kingdom = Some(victim);
+        frame(&mut app, vec![]); // open edge: focus requested
+        frame(&mut app, vec![]); // settle
+        assert!(ctx.memory(|m| m.focused().is_some()), "modal takes focus");
+        // Tab cycles inside the modal (focus never escapes to None
+        // or chrome): collect focused ids over several Tabs.
+        // egui wrap: Tab past the last modal widget yields one
+        // unfocused frame, next Tab re-enters at the first modal
+        // widget — focus never lands on chrome behind the modal.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            frame(&mut app, key(egui::Key::Tab));
+            if let Some(f) = ctx.memory(|m| m.focused()) { seen.insert(f); }
+        }
+        assert!(!seen.is_empty() && seen.len() <= 3,
+            "Tab cycled beyond modal controls: {}", seen.len());
+        // Esc closes exactly this layer.
+        frame(&mut app, key(egui::Key::Escape));
+        assert!(app.confirm_delete_kingdom.is_none(), "Esc closes delete modal");
+        assert_eq!(app.map.as_ref().unwrap().active_states().count(), before);
+        // Reopen and press Enter on the initially-focused Cancel.
+        app.confirm_delete_kingdom = Some(victim);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, key(egui::Key::Enter));
+        frame(&mut app, vec![]);
+        assert!(app.confirm_delete_kingdom.is_none(), "Enter activated Cancel");
+        assert_eq!(app.map.as_ref().unwrap().active_states().count(), before,
+            "kingdom survives Enter on Cancel");
+        // Generation counter: a mutation bumps it exactly via macro.
+        let g = app.map_generation;
+        mark_dirty!(app);
+        assert_eq!(app.map_generation, g + 1);
+        assert!(app.dirty);
     }
 }

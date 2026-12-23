@@ -4012,10 +4012,18 @@ impl MapData {
             }).collect()).unwrap_or_default()
     }
     pub fn version_warning(&self) -> Option<String> {
-        let parts: Vec<u32> = self.version.split('.').map(|x| x.parse().unwrap_or(0)).collect();
-        let v = (parts.first().copied().unwrap_or(0), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
-        if v > (1, 162, 999) {
-            Some(format!("Map format {} is newer than this editor knows (1.162.x) — loading best-effort, saving may drop new fields.", self.version))
+        // Known-good ceiling: 1.163.x (reload-verified in Azgaar
+        // 1.163.2). Unparseable is distinct from ancient — garbage
+        // headers used to read as (0,0,0) "ancient" (pass 23).
+        let parts: Vec<Option<u32>> = self.version.split('.')
+            .map(|x| x.parse().ok()).collect();
+        if parts.len() < 2 || parts.iter().take(2).any(|p| p.is_none()) {
+            return Some(format!("Map format version '{}' is unrecognised — loading best-effort, saving may drop fields.", self.version));
+        }
+        let v = (parts[0].unwrap(), parts[1].unwrap(),
+                 parts.get(2).copied().flatten().unwrap_or(0));
+        if v >= (1, 164, 0) {
+            Some(format!("Map format {} is newer than this editor knows (1.163.x) — loading best-effort, saving may drop new fields.", self.version))
         } else if v < (0, 70, 0) {
             Some(format!("Map format {} is ancient (<0.70) — Azgaar itself needs an old version for these.", self.version))
         } else { None }
@@ -5132,12 +5140,25 @@ impl HeightmapImage {
     /// Save the quantized 15-grey PNG (Azgaar Image Converter ready) —
     /// the new-map scaffold: doodle -> this file -> Azgaar, or apply
     /// straight onto an existing map in-app.
-    pub fn save_quantized_png(&self, path: &Path) -> Result<()> {
+    /// Quantized 15-grey image; progress callback per row chunk,
+    /// false cancels (async export worker, pass 23).
+    pub fn quantized_image(&self, progress: &dyn Fn(f32) -> bool)
+        -> Option<image::GrayImage> {
         let mut img = image::GrayImage::new(self.width, self.height);
-        for (i, &hv) in self.heights.iter().enumerate() {
-            let grey = (hv / 100.0 * 255.0).round() as u8;
-            img.put_pixel(i as u32 % self.width, i as u32 / self.width, image::Luma([grey]));
+        for y in 0..self.height {
+            if y % 64 == 0 && !progress(y as f32 / self.height.max(1) as f32) {
+                return None;
+            }
+            for x in 0..self.width {
+                let hv = self.heights[(y * self.width + x) as usize];
+                let grey = (hv / 100.0 * 255.0).round() as u8;
+                img.put_pixel(x, y, image::Luma([grey]));
+            }
         }
+        Some(img)
+    }
+    pub fn save_quantized_png(&self, path: &Path) -> Result<()> {
+        let img = self.quantized_image(&|_| true).expect("never cancels");
         img.save(path).map_err(|e| MapError::Format(format!("heightmap save: {e}")))?;
         Ok(())
     }
@@ -6860,7 +6881,7 @@ mod tests {
         assert!(warn.map(|w| w.contains("clamped")).unwrap_or(false));
         // Other Azgaar format versions: header variants parse and
         // warn appropriately (no real old/new fixture files exist).
-        for (ver, warn) in [("1.162.0", false), ("1.200.0", true), ("0.60.0", true)] {
+        for (ver, warn) in [("1.162.0", false), ("1.163.2", false), ("1.164.0", true), ("1.200.0", true), ("0.70.0", false), ("0.60.0", true), ("garbage", true), ("", true)] {
             let text = include_str!("../assets/ARE.map").replacen("1.162.0", ver, 1);
             // ARE header may carry a different version; force first field.
             let mut lines: Vec<&str> = text.lines().collect();
