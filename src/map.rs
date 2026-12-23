@@ -90,6 +90,10 @@ pub struct River {
     pub width: f64,
     pub group: String,
     pub kind: String,
+    pub source: usize,
+    pub mouth: usize,
+    pub width_factor: f64,
+    pub source_width: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -98,6 +102,10 @@ pub struct Route {
     pub group: String,
     pub name: String,
     pub points: Vec<(f64, f64)>,
+    /// Azgaar route points are [x, y, cell]; cell per point, parallel.
+    pub point_cells: Vec<usize>,
+    pub feature: u32,
+    pub length: f64,
     pub removed: bool,
 }
 
@@ -109,6 +117,9 @@ pub struct Culture {
     pub kind: String,
     pub expansionism: f64,
     pub code: String,
+    pub center: Option<usize>,
+    pub base: String,
+    pub origins: Vec<u32>,
     pub removed: bool,
 }
 
@@ -159,6 +170,10 @@ pub struct Cell {
     pub province: u32,
     pub burg: u32,
     pub population: f64,
+    /// Pack flux / river owner / confluence (Azgaar cells.fl/.r/.conf).
+    pub flux: f64,
+    pub river_owner: u32,
+    pub confluence: f64,
     pub neighbors: Vec<usize>,
     /// Voronoi cell polygon (circumcentres of adjacent Delaunay triangles).
     pub polygon: Vec<(f64, f64)>,
@@ -403,6 +418,9 @@ impl MapData {
         let burg_arr = csv_u32(at(11)?);
         let culture_arr = csv_u32(at(13)?);
         let pop = csv_f64(at(15)?);
+        let conf_arr = csv_f64(at(12).unwrap_or(""));
+        let flux_arr = csv_f64(at(14).unwrap_or(""));
+        let river_arr = csv_u32(at(16).unwrap_or(""));
         let state_arr = csv_u32(at(19)?);
         let province_arr = csv_u32(at(21).unwrap_or(""));
 
@@ -435,6 +453,9 @@ impl MapData {
                 province: 0,
                 burg: 0,
                 population: 0.0,
+                flux: 0.0,
+                river_owner: 0,
+                confluence: 0.0,
                 neighbors: Vec::new(),
                 polygon: Vec::new(),
             });
@@ -460,6 +481,9 @@ impl MapData {
                         province: 0,
                         burg: 0,
                         population: 0.0,
+                        flux: 0.0,
+                        river_owner: 0,
+                        confluence: 0.0,
                         neighbors: Vec::new(),
                         polygon: Vec::new(),
                     });
@@ -483,6 +507,9 @@ impl MapData {
             cell.burg = burg_arr.get(i).copied().unwrap_or(0);
             cell.culture = culture_arr.get(i).copied().unwrap_or(0);
             cell.population = pop.get(i).copied().unwrap_or(0.0);
+            cell.confluence = conf_arr.get(i).copied().unwrap_or(0.0);
+            cell.flux = flux_arr.get(i).copied().unwrap_or(0.0);
+            cell.river_owner = river_arr.get(i).copied().unwrap_or(0);
             cell.neighbors = neigh[i].clone();
             cell.polygon = polygons[i].clone();
         }
@@ -667,6 +694,20 @@ impl MapData {
             let towns = self.active_burgs().filter(|b| b.state == s.id).count();
             if towns > 0 && caps.len() != 1 { return Some(format!("kingdom {} has {} capitals", s.name, caps.len())); }
             if caps.len() == 1 && s.capital_burg != caps[0].id { return Some(format!("kingdom {} capital mismatch", s.name)); }
+        }
+        for b in self.active_burgs() {
+            if !self.culture_is_active(b.culture) { return Some(format!("town {} in removed culture", b.name)); }
+        }
+        for r in self.active_rivers() {
+            if r.cells.is_empty() || r.cells.iter().any(|&c| c >= self.cells.len()) {
+                return Some(format!("river {} course invalid", r.name));
+            }
+        }
+        for r in self.active_routes() {
+            if r.points.len() < 2 || r.point_cells.len() != r.points.len()
+                || r.point_cells.iter().any(|&c| c >= self.cells.len()) {
+                return Some(format!("route {} points invalid", r.name));
+            }
         }
         let alive: std::collections::HashSet<u32> = self.active_rivers().map(|r| r.id).collect();
         for r in self.active_rivers() {
@@ -909,18 +950,60 @@ impl MapData {
         }
         lines[self.burgs_line] = serde_json::to_string(&Value::Array(raw_burgs))?;
         let mut raw_cultures = self.raw_cultures.clone();
-        for entry in raw_cultures.iter_mut() {
-            if let Some(id) = entry["i"].as_u64() {
-                if let Some(c) = self.cultures.iter().find(|c| c.id as u64 == id) {
-                    if c.id == 0 { continue; } // Wildlands sentinel untouched
-                    entry["name"] = Value::String(c.name.clone());
-                    entry["color"] = Value::String(format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]));
-                    let cells = self.cells.iter().filter(|x| x.is_land() && x.culture == c.id).count();
-                    entry["cells"] = Value::from(cells);
-                    entry["type"] = Value::String(if c.kind.is_empty() { "Generic".into() } else { c.kind.clone() });
-                    entry["expansionism"] = Value::from(c.expansionism.clamp(0.0, 99.0));
-                    entry["code"] = Value::String(c.code.clone());
+        {
+            let max_cid = self.cultures.iter().map(|c| c.id).max().unwrap_or(0) as usize;
+            while raw_cultures.len() <= max_cid { raw_cultures.push(Value::Null); }
+            let dead: std::collections::HashSet<u32> = self.cultures.iter()
+                .filter(|c| c.removed).map(|c| c.id).collect();
+            for c in &self.cultures {
+                if c.id == 0 { continue; } // Wildlands sentinel untouched
+                let slot = &mut raw_cultures[c.id as usize];
+                if c.removed {
+                    if slot.is_object() { slot["removed"] = Value::Bool(true); }
+                    else { *slot = serde_json::json!({"i": c.id, "name": c.name, "removed": true}); }
+                    continue;
                 }
+                if !slot.is_object() {
+                    // Azgaar Cultures.add record shape.
+                    *slot = serde_json::json!({
+                        "name": c.name, "color": "#888888", "base": c.base,
+                        "center": c.center.unwrap_or(0), "i": c.id,
+                        "expansionism": 1, "development": 20, "type": "Generic",
+                        "cells": 0, "area": 0, "rural": 0, "urban": 0,
+                        "origins": c.origins, "code": c.code, "shield": "round", "tags": []
+                    });
+                }
+                slot["name"] = Value::String(c.name.clone());
+                slot["color"] = Value::String(format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]));
+                let cells = self.cells.iter().filter(|x| x.is_land() && x.culture == c.id).count();
+                slot["cells"] = Value::from(cells);
+                // Area: Azgaar's stored unit is not spacing^2*scale^2
+                // (pass-12 critic); keep existing values, estimate new
+                // cultures from the file's own area-per-cell ratio.
+                if slot["area"].as_f64().unwrap_or(0.0) == 0.0 && cells > 0 {
+                    let (mut ta, mut tc) = (0.0f64, 0.0f64);
+                    for e in self.raw_cultures.iter().filter(|e| e.is_object()) {
+                        ta += e["area"].as_f64().unwrap_or(0.0);
+                        tc += e["cells"].as_f64().unwrap_or(0.0);
+                    }
+                    let per_cell = if tc > 0.0 { ta / tc } else { self.spacing * self.spacing };
+                    slot["area"] = Value::from((cells as f64 * per_cell).round() as u64);
+                }
+                slot["rural"] = Value::from((self.cells.iter()
+                    .filter(|x| x.is_land() && x.culture == c.id).map(|x| x.population).sum::<f64>()
+                    * 1000.0).round() / 1000.0);
+                slot["urban"] = Value::from((self.active_burgs().filter(|b| b.culture == c.id)
+                    .map(|b| b.population).sum::<f64>() * 1000.0).round() / 1000.0);
+                slot["type"] = Value::String(if c.kind.is_empty() { "Generic".into() } else { c.kind.clone() });
+                slot["expansionism"] = Value::from(c.expansionism.clamp(0.0, 99.0));
+                slot["code"] = Value::String(c.code.clone());
+                if !c.base.is_empty() { slot["base"] = Value::String(c.base.clone()); }
+                if let Some(center) = c.center { slot["center"] = Value::from(center); }
+                let mut origins: Vec<u32> = c.origins.iter().copied()
+                    .filter(|o| *o != c.id && !dead.contains(o)).collect();
+                if origins.is_empty() { origins.push(0); }
+                slot["origins"] = Value::Array(origins.into_iter().map(Value::from).collect());
+                if let Some(o) = slot.as_object_mut() { o.remove("removed"); }
             }
         }
         lines[self.culture_line - 6] = serde_json::to_string(&Value::Array(raw_cultures))?;
@@ -1006,6 +1089,10 @@ impl MapData {
             self.rivers.iter().filter(|r| r.removed).map(|r| r.id).collect();
         let removed_routes: std::collections::HashSet<u32> =
             self.routes.iter().filter(|r| r.removed).map(|r| r.id).collect();
+        let raw_river_ids: std::collections::HashSet<u32> = self.raw_rivers.iter()
+            .filter_map(|e| e["i"].as_u64().map(|i| i as u32)).collect();
+        let raw_route_ids: std::collections::HashSet<u32> = self.raw_routes.iter()
+            .filter_map(|e| e["i"].as_u64().map(|i| i as u32)).collect();
         let mut raw_rivers: Vec<Value> = Vec::new();
         for mut entry in self.raw_rivers.clone() {
             if let Some(id) = entry["i"].as_u64() {
@@ -1014,14 +1101,53 @@ impl MapData {
                     entry["name"] = Value::String(r.name.clone());
                     if !r.group.is_empty() { entry["group"] = Value::String(r.group.clone()); }
                     if !r.kind.is_empty() { entry["type"] = Value::String(r.kind.clone()); }
-                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
+                    entry["cells"] = Value::Array(r.cells.iter().map(|&c| Value::from(c)).collect());
+                    entry["source"] = Value::from(r.source);
+                    entry["mouth"] = Value::from(r.mouth);
+                    entry["parent"] = Value::from(r.parent);
+                    entry["basin"] = Value::from(r.basin);
+                    entry["discharge"] = Value::from(r.discharge);
+                    entry["length"] = Value::from(r.length);
+                    entry["width"] = Value::from(r.width);
+                    if r.width_factor > 0.0 { entry["widthFactor"] = Value::from(r.width_factor); }
+                    if r.source_width > 0.0 { entry["sourceWidth"] = Value::from(r.source_width); }
+                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); o.remove("points"); }
                 }
             }
             raw_rivers.push(entry);
         }
+        for r in self.active_rivers().filter(|r| !raw_river_ids.contains(&r.id)) {
+            // Azgaar Rivers.create record shape.
+            raw_rivers.push(serde_json::json!({
+                "i": r.id, "source": r.source, "mouth": r.mouth,
+                "discharge": r.discharge, "length": r.length, "width": r.width,
+                "widthFactor": r.width_factor, "sourceWidth": r.source_width,
+                "parent": r.parent, "cells": r.cells, "basin": r.basin,
+                "name": r.name, "type": r.kind, "group": r.group, "tags": []
+            }));
+        }
         if self.rivers_line < lines.len() {
             lines[self.rivers_line] = serde_json::to_string(&Value::Array(raw_rivers))?;
         }
+        // Pack river arrays (conf +12, fl +14, r +16) from cell state.
+        {
+            let fmt = |vals: &[f64]| vals.iter().map(|v| {
+                if v.fract() == 0.0 { format!("{}", *v as i64) } else { format!("{v}") }
+            }).collect::<Vec<_>>().join(",");
+            for (off, vals) in [
+                (12usize, self.cells.iter().map(|c| c.confluence).collect::<Vec<_>>()),
+                (14, self.cells.iter().map(|c| c.flux).collect()),
+                (16, self.cells.iter().map(|c| c.river_owner as f64).collect()),
+            ] {
+                let idx = self.grid_line + off;
+                if idx >= lines.len() || csv_f64(&lines[idx]).len() != self.cells.len() {
+                    return Err(MapError::Format(format!(
+                        "save aborted: pack river record +{off} length mismatch (layout?)")));
+                }
+                lines[idx] = fmt(&vals);
+            }
+        }
+        let mut edited_routes: std::collections::HashSet<u32> = Default::default();
         let mut raw_routes: Vec<Value> = Vec::new();
         for mut entry in self.raw_routes.clone() {
             if let Some(id) = entry["i"].as_u64() {
@@ -1029,10 +1155,27 @@ impl MapData {
                 if let Some(r) = self.routes.iter().find(|r| r.id as u64 == id) {
                     entry["name"] = Value::String(r.name.clone());
                     if !r.group.is_empty() { entry["group"] = Value::String(r.group.clone()); }
+                    let pts: Vec<Value> = r.points.iter().zip(&r.point_cells)
+                        .map(|(p, c)| serde_json::json!([round2(p.0), round2(p.1), c])).collect();
+                    if entry["points"] != Value::Array(pts.clone()) { edited_routes.insert(r.id); }
+                    entry["points"] = Value::Array(pts);
+                    entry["feature"] = Value::from(r.feature);
+                    entry["length"] = Value::from(r.length);
                     if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
                 }
             }
             raw_routes.push(entry);
+        }
+        for r in self.active_routes().filter(|r| !raw_route_ids.contains(&r.id)) {
+            edited_routes.insert(r.id);
+            // Azgaar Routes.create/add record shape.
+            raw_routes.push(serde_json::json!({
+                "i": r.id, "group": r.group, "feature": r.feature, "name": r.name,
+                "points": r.points.iter().zip(&r.point_cells)
+                    .map(|(p, c)| serde_json::json!([round2(p.0), round2(p.1), c]))
+                    .collect::<Vec<_>>(),
+                "length": r.length, "tags": []
+            }));
         }
         if self.routes_line < lines.len() {
             lines[self.routes_line] = serde_json::to_string(&Value::Array(raw_routes.clone()))?;
@@ -1127,7 +1270,7 @@ impl MapData {
             }
             if changed { lines[fidx] = serde_json::to_string(&feats)?; }
         }
-        if !removed_routes.is_empty() {
+        if !removed_routes.is_empty() || !edited_routes.is_empty() {
             // Filter original cell-route links; never rebuild from scratch
             // (preserves links not derivable from points).
             let idx = self.grid_line + 30;
@@ -1142,9 +1285,23 @@ impl MapData {
                 let inner = m.as_object_mut().ok_or_else(|| MapError::Format(
                     "save aborted: cell-routes link is not an object".into()))?;
                 inner.retain(|_, v| v.as_u64()
-                    .map(|id| !removed_routes.contains(&(id as u32))).unwrap_or(false));
+                    .map(|id| !removed_routes.contains(&(id as u32))
+                        && !edited_routes.contains(&(id as u32))).unwrap_or(false));
             }
             obj.retain(|_, m| m.as_object().map(|i| !i.is_empty()).unwrap_or(false));
+            // Azgaar Routes.link: consecutive point cells, both ways.
+            for r in self.active_routes().filter(|r| edited_routes.contains(&r.id)) {
+                for pair in r.point_cells.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    if a == b { continue; }
+                    for (from, to) in [(a, b), (b, a)] {
+                        obj.entry(from.to_string())
+                            .or_insert_with(|| Value::Object(Default::default()))
+                            .as_object_mut().unwrap()
+                            .insert(to.to_string(), Value::from(r.id));
+                    }
+                }
+            }
             lines[idx] = serde_json::to_string(&links)?;
         }
 
@@ -1167,7 +1324,15 @@ impl MapData {
             || check.rivers.iter().any(|r| self.rivers.iter().find(|o| o.id == r.id)
                 .map(|o| o.name != r.name || o.removed).unwrap_or(true))
             || check.routes.iter().any(|r| self.routes.iter().find(|o| o.id == r.id)
-                .map(|o| o.name != r.name || o.removed).unwrap_or(true))
+                .map(|o| o.name != r.name || o.removed || o.points.len() != r.points.len()
+                    || o.point_cells != r.point_cells).unwrap_or(true))
+            || check.rivers.iter().any(|r| self.rivers.iter().find(|o| o.id == r.id)
+                .map(|o| o.cells != r.cells || o.parent != r.parent).unwrap_or(true))
+            || check.active_cultures().count() != self.active_cultures().count()
+            || check.cultures.iter().any(|c| self.cultures.iter().find(|o| o.id == c.id)
+                .map(|o| o.name != c.name || o.removed != c.removed).unwrap_or(true))
+            || check.cells.iter().zip(&self.cells).any(|(a, b)|
+                a.river_owner != b.river_owner || a.culture != b.culture)
             || check.integrity_error().is_some()
             || {
                 // No removed river/route id may survive in any record.
@@ -1322,6 +1487,19 @@ impl MapData {
         for r in self.rivers.iter_mut() {
             if dead.contains(&r.id) && !r.removed { r.removed = true; n += 1; }
         }
+        // Cells: hand confluences to a surviving river, else free them.
+        let mut survivor: std::collections::HashMap<usize, u32> = Default::default();
+        for r in self.rivers.iter().filter(|r| !r.removed) {
+            for &c in &r.cells { survivor.entry(c).or_insert(r.id); }
+        }
+        for (i, cell) in self.cells.iter_mut().enumerate() {
+            if dead.contains(&cell.river_owner) {
+                match survivor.get(&i) {
+                    Some(&owner) => cell.river_owner = owner,
+                    None => { cell.river_owner = 0; cell.flux = 0.0; cell.confluence = 0.0; }
+                }
+            }
+        }
         n
     }
     pub fn delete_route(&mut self, id: u32) -> bool {
@@ -1329,6 +1507,256 @@ impl MapData {
             r.removed = true; true
         } else { false }
     }
+
+    /// Shortest neighbour path between cells (Dijkstra over cell
+    /// centres). `passable(cell)` gates intermediate cells; endpoints
+    /// always allowed. Used to turn clicked waypoints into a legal
+    /// river course / route cell chain.
+    pub fn path_cells(&self, from: usize, to: usize, passable: impl Fn(&Cell) -> bool) -> Option<Vec<usize>> {
+        if from >= self.cells.len() || to >= self.cells.len() { return None; }
+        if from == to { return Some(vec![from]); }
+        let mut dist = vec![f64::INFINITY; self.cells.len()];
+        let mut prev = vec![usize::MAX; self.cells.len()];
+        let mut heap = std::collections::BinaryHeap::new();
+        dist[from] = 0.0;
+        heap.push(std::cmp::Reverse((0u64, from)));
+        while let Some(std::cmp::Reverse((_, u))) = heap.pop() {
+            if u == to { break; }
+            for &v in &self.cells[u].neighbors {
+                if v != to && !passable(&self.cells[v]) { continue; }
+                let w = ((self.cells[u].x - self.cells[v].x).powi(2)
+                    + (self.cells[u].y - self.cells[v].y).powi(2)).sqrt();
+                if dist[u] + w < dist[v] {
+                    dist[v] = dist[u] + w;
+                    prev[v] = u;
+                    heap.push(std::cmp::Reverse(((dist[v] * 1000.0) as u64, v)));
+                }
+            }
+        }
+        if prev[to] == usize::MAX { return None; }
+        let mut path = vec![to];
+        let mut cur = to;
+        while cur != from { cur = prev[cur]; path.push(cur); }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Join clicked waypoints into one neighbour-contiguous cell chain.
+    pub fn chain_through(&self, waypoints: &[usize], land_only: bool) -> Option<Vec<usize>> {
+        if waypoints.len() < 2 { return None; }
+        let mut out: Vec<usize> = Vec::new();
+        for pair in waypoints.windows(2) {
+            let seg = self.path_cells(pair[0], pair[1], |c| !land_only || c.is_land())?;
+            for c in seg {
+                if out.last() != Some(&c) { out.push(c); }
+            }
+        }
+        // A river/route passes each cell once (Azgaar create() rule):
+        // drop later repeats, keeping first occurrence order.
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|c| seen.insert(*c));
+        if out.len() < 2 { None } else { Some(out) }
+    }
+
+    fn river_length(&self, cells: &[usize]) -> f64 {
+        let units: f64 = cells.windows(2).map(|w| {
+            let (a, b) = (&self.cells[w[0]], &self.cells[w[1]]);
+            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+        }).sum();
+        round2(units * self.distance_scale)
+    }
+
+    /// Azgaar Rivers.create: cells source->mouth, parent = river owning
+    /// the last cell (else itself), basin follows parent, unowned land
+    /// cells take ownership. Name required (Azgaar auto-names; we ask).
+    pub fn create_river(&mut self, cells: Vec<usize>, name: String) -> Option<u32> {
+        if cells.len() < 2 || name.trim().is_empty() { return None; }
+        let mut seen = std::collections::HashSet::new();
+        if cells.iter().any(|&c| c >= self.cells.len() || !seen.insert(c)) { return None; }
+        if !self.cells[cells[0]].is_land() { return None; }
+        let id = self.rivers.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let last_owner = self.cells[*cells.last().unwrap()].river_owner;
+        let parent = if last_owner != 0
+            && self.rivers.iter().any(|r| r.id == last_owner && !r.removed) { last_owner } else { id };
+        let basin = if parent == id { id } else {
+            self.rivers.iter().find(|r| r.id == parent).map(|r| if r.basin == 0 { parent } else { r.basin }).unwrap_or(parent)
+        };
+        let mouth = if parent == id { *cells.last().unwrap() } else { cells[cells.len() - 2] };
+        // Claim unowned land cells; flux carries downstream (syncCells).
+        let mut upstream = 0.0f64;
+        for &c in &cells {
+            if !self.cells[c].is_land() { continue; }
+            if self.cells[c].river_owner == 0 {
+                self.cells[c].river_owner = id;
+                self.cells[c].flux = self.cells[c].flux.max(upstream);
+            }
+            if self.cells[c].river_owner == id { upstream = self.cells[c].flux; }
+        }
+        let discharge = self.cells[mouth].flux;
+        let source_width = round2((self.cells[cells[0]].flux.max(1.0)).sqrt() / 250.0);
+        let width_factor = 1.2;
+        let width = round2((0.03 + discharge.max(0.0).sqrt() * 0.005) * width_factor / 1.2);
+        let length = self.river_length(&cells);
+        self.rivers.push(River {
+            id, name: name.trim().to_string(), source: cells[0], mouth, cells,
+            length, parent, basin, removed: false, discharge, width,
+            group: "regular".into(), kind: "River".into(),
+            width_factor, source_width: source_width.max(0.01),
+        });
+        Some(id)
+    }
+
+    /// Replace a river's course (point editing): cells it left are
+    /// freed (flux reset to precipitation-ish 0/conf 0), cells it took
+    /// carry its water — Azgaar Rivers.syncCells semantics.
+    pub fn set_river_cells(&mut self, id: u32, cells: Vec<usize>) -> bool {
+        if cells.len() < 2 { return false; }
+        let mut seen = std::collections::HashSet::new();
+        if cells.iter().any(|&c| c >= self.cells.len() || !seen.insert(c)) { return false; }
+        if !self.cells[cells[0]].is_land() { return false; }
+        if !self.rivers.iter().any(|r| r.id == id && !r.removed) { return false; }
+        let course: std::collections::HashSet<usize> = cells.iter().copied().collect();
+        for (i, cell) in self.cells.iter_mut().enumerate() {
+            if cell.river_owner == id && !course.contains(&i) {
+                cell.river_owner = 0;
+                cell.flux = 0.0;
+                cell.confluence = 0.0;
+            }
+        }
+        let mut upstream = 0.0f64;
+        for &c in &cells {
+            if !self.cells[c].is_land() { continue; }
+            if self.cells[c].river_owner == 0 {
+                self.cells[c].river_owner = id;
+                self.cells[c].flux = self.cells[c].flux.max(upstream);
+            }
+            if self.cells[c].river_owner == id { upstream = self.cells[c].flux; }
+        }
+        let last_owner = self.cells[*cells.last().unwrap()].river_owner;
+        let parent = if last_owner != 0 && last_owner != id { last_owner } else { id };
+        let basin = if parent == id { id } else {
+            self.rivers.iter().find(|r| r.id == parent).map(|r| if r.basin == 0 { parent } else { r.basin }).unwrap_or(parent)
+        };
+        let mouth = if parent == id { *cells.last().unwrap() } else { cells[cells.len() - 2] };
+        let discharge = self.cells[mouth].flux;
+        let length = self.river_length(&cells);
+        if let Some(r) = self.rivers.iter_mut().find(|r| r.id == id) {
+            r.source = cells[0];
+            r.mouth = mouth;
+            r.cells = cells;
+            r.parent = parent;
+            r.basin = basin;
+            r.discharge = discharge;
+            r.length = length;
+            r.width = round2((0.03 + discharge.max(0.0).sqrt() * 0.005) * r.width_factor.max(0.1) / 1.2);
+        }
+        true
+    }
+
+    fn route_length(points: &[(f64, f64)]) -> f64 {
+        round2(points.windows(2).map(|w|
+            ((w[0].0 - w[1].0).powi(2) + (w[0].1 - w[1].1).powi(2)).sqrt()).sum())
+    }
+
+    /// Azgaar Routes.create: points [x,y] each snapped to its cell.
+    pub fn create_route(&mut self, points: Vec<(f64, f64)>, group: &str, name: String) -> Option<u32> {
+        if points.len() < 2 || !ROUTE_GROUPS.contains(&group) { return None; }
+        if points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) { return None; }
+        let point_cells: Vec<usize> = points.iter()
+            .map(|p| self.cell_at(p.0, p.1)).collect::<Option<Vec<_>>>()?;
+        let feature = self.cells[point_cells[0]].feature;
+        let id = self.routes.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let length = Self::route_length(&points);
+        self.routes.push(Route {
+            id, group: group.to_string(),
+            name: if name.trim().is_empty() { format!("Route {id}") } else { name.trim().to_string() },
+            points, point_cells, feature, length, removed: false,
+        });
+        Some(id)
+    }
+
+    /// Azgaar Routes.add: cheapest cell path between two towns —
+    /// land for roads/trails, water for searoutes.
+    pub fn create_route_between_burgs(&mut self, from: u32, to: u32, group: &str, name: String) -> Option<u32> {
+        if from == to || !ROUTE_GROUPS.contains(&group) { return None; }
+        let a = self.burgs.iter().find(|b| b.id == from && !b.removed)?.clone();
+        let b = self.burgs.iter().find(|b| b.id == to && !b.removed)?.clone();
+        let sea = group == "searoutes";
+        let cells = self.path_cells(a.cell, b.cell, |c| if sea { !c.is_land() } else { c.is_land() })?;
+        if cells.len() < 2 { return None; }
+        let mut points: Vec<(f64, f64)> = cells.iter().map(|&c| (self.cells[c].x, self.cells[c].y)).collect();
+        points[0] = (a.x, a.y);
+        *points.last_mut().unwrap() = (b.x, b.y);
+        let feature = self.cells[a.cell].feature;
+        let id = self.routes.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let length = Self::route_length(&points);
+        self.routes.push(Route {
+            id, group: group.to_string(),
+            name: if name.trim().is_empty() { format!("{}–{} {}", a.name, b.name,
+                if sea { "sea route" } else if group == "roads" { "road" } else { "trail" }) }
+                else { name.trim().to_string() },
+            points, point_cells: cells, feature, length, removed: false,
+        });
+        Some(id)
+    }
+
+    /// Replace a route's points (point editing); cells re-derived.
+    pub fn set_route_points(&mut self, id: u32, points: Vec<(f64, f64)>) -> bool {
+        if points.len() < 2 || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) { return false; }
+        let Some(point_cells) = points.iter().map(|p| self.cell_at(p.0, p.1)).collect::<Option<Vec<_>>>()
+            else { return false };
+        let feature = self.cells[point_cells[0]].feature;
+        let length = Self::route_length(&points);
+        if let Some(r) = self.routes.iter_mut().find(|r| r.id == id && !r.removed) {
+            r.points = points;
+            r.point_cells = point_cells;
+            r.feature = feature;
+            r.length = length;
+            true
+        } else { false }
+    }
+
+    /// Azgaar Cultures.add: new culture centred on a land cell,
+    /// origins = culture it split from. Cells are painted afterwards.
+    pub fn create_culture(&mut self, name: String, color: [u8; 3], center: usize) -> Option<u32> {
+        if name.trim().is_empty() || center >= self.cells.len() || !self.cells[center].is_land() { return None; }
+        if self.name_taken("culture", name.trim(), 0) { return None; }
+        if self.cultures.iter().any(|c| !c.removed && c.center == Some(center)) { return None; }
+        let id = (self.raw_cultures.len() as u32)
+            .max(self.cultures.iter().map(|c| c.id + 1).max().unwrap_or(1));
+        let origin = self.cells[center].culture;
+        let base = self.cultures.iter().find(|c| c.id == origin && !c.removed)
+            .map(|c| c.base.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "english".into());
+        // Unique 2-letter code, Azgaar abbreviate-style.
+        let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).collect();
+        let mut code = String::new();
+        if let Some(f) = letters.first() { code.push(f.to_ascii_uppercase()); }
+        for ch in letters.iter().skip(1) {
+            let cand = format!("{code}{}", ch.to_ascii_lowercase());
+            if !self.cultures.iter().any(|c| c.code == cand) { code = cand; break; }
+        }
+        if code.len() < 2 { code.push('x'); }
+        self.cultures.push(Culture {
+            id, name: name.trim().to_string(), color, kind: "Generic".into(),
+            expansionism: 1.0, code, center: Some(center), base, origins: vec![origin], removed: false,
+        });
+        Some(id)
+    }
+
+    /// Azgaar Cultures.remove: cells/burgs fall back to Wildlands (0),
+    /// record tombstoned. Wildlands itself cannot be removed.
+    pub fn delete_culture(&mut self, id: u32) -> bool {
+        if id == 0 || !self.cultures.iter().any(|c| c.id == id && !c.removed) { return false; }
+        for cell in &mut self.cells {
+            if cell.culture == id { cell.culture = 0; }
+        }
+        for b in &mut self.burgs {
+            if b.culture == id { b.culture = 0; }
+        }
+        if let Some(c) = self.cultures.iter_mut().find(|c| c.id == id) { c.removed = true; }
+        true
+    }
+
     pub fn active_rivers(&self) -> impl Iterator<Item = &River> {
         self.rivers.iter().filter(|r| !r.removed)
     }
@@ -1374,6 +1802,9 @@ impl MapData {
             cells_culture: self.cells.iter().map(|c| c.culture).collect(),
             cells_province: self.cells.iter().map(|c| c.province).collect(),
             cells_biome: self.cells.iter().map(|c| c.biome).collect(),
+            cells_flux: self.cells.iter().map(|c| c.flux).collect(),
+            cells_river: self.cells.iter().map(|c| c.river_owner).collect(),
+            cells_conf: self.cells.iter().map(|c| c.confluence).collect(),
             provinces: self.provinces.clone(),
             distance_scale: self.distance_scale,
             distance_unit: self.distance_unit.clone(),
@@ -1387,6 +1818,9 @@ impl MapData {
             if let Some(&v) = snap.cells_culture.get(i) { cell.culture = v; }
             if let Some(&v) = snap.cells_province.get(i) { cell.province = v; }
             if let Some(&v) = snap.cells_biome.get(i) { cell.biome = v; }
+            if let Some(&v) = snap.cells_flux.get(i) { cell.flux = v; }
+            if let Some(&v) = snap.cells_river.get(i) { cell.river_owner = v; }
+            if let Some(&v) = snap.cells_conf.get(i) { cell.confluence = v; }
         }
         self.grid_heights = snap.grid_heights.clone();
         self.states = snap.states.clone();
@@ -1846,20 +2280,36 @@ impl MapData {
     /// routes, towns, kingdom/capital labels, title, scale bar, legend.
     /// Coordinates are map units; print-ready at any size.
     pub fn export_svg(&self) -> String {
+        let mut layers = crate::render::Layers::default();
+        layers.legend = true;
+        self.export_svg_layers(layers)
+    }
+
+    /// SVG honouring the editor's current layer toggles.
+    pub fn export_svg_layers(&self, layers: crate::render::Layers) -> String {
         let (w, h) = (self.width, self.height);
         // Legend layout first so the canvas grows instead of dropping
         // kingdoms: wrap entries into rows under the panel.
-        let mut legend: Vec<(f64, f64, &State)> = Vec::new();
+        let legend_entries: Vec<(String, [u8; 3])> = if !layers.legend { Vec::new() }
+            else if layers.cultures && !layers.kingdoms {
+                self.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
+            } else if layers.biomes {
+                self.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
+            } else {
+                self.active_states().map(|s| (s.full_name.clone(), s.color)).collect()
+            };
+        let mut legend: Vec<(f64, f64, &(String, [u8; 3]))> = Vec::new();
         {
             let (mut lx, mut row) = (40.0f64, 0usize);
-            for s in self.active_states() {
-                let ew = 24.0 + 7.0 * s.full_name.chars().count() as f64;
+            for e in &legend_entries {
+                let ew = 24.0 + 7.0 * e.0.chars().count() as f64;
                 if lx + ew > w + 40.0 && lx > 40.0 { lx = 40.0; row += 1; }
-                legend.push((lx, row as f64, s));
+                legend.push((lx, row as f64, e));
                 lx += ew;
             }
         }
-        let legend_rows = legend.iter().map(|e| e.1).fold(0.0, f64::max) + 1.0;
+        let legend_rows = if legend.is_empty() { 0.0 }
+            else { legend.iter().map(|e| e.1).fold(0.0, f64::max) + 1.0 };
         let extra = 96.0 + legend_rows * 18.0 + 34.0;
         let mut o = String::with_capacity(1 << 20);
         o.push_str(&format!(
@@ -1873,7 +2323,7 @@ impl MapData {
         o.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"#b9e1ff\"/>\n"));
         for (i, cell) in self.cells.iter().enumerate() {
             if cell.polygon.len() < 3 { continue; }
-            let c = crate::render::cell_color(self, i, crate::render::Layers::default());
+            let c = crate::render::cell_color(self, i, layers);
             let pts: Vec<String> = cell.polygon.iter()
                 .map(|p| format!("{:.1},{:.1}", p.0, p.1)).collect();
             o.push_str(&format!("<polygon points=\"{}\" fill=\"#{:02x}{:02x}{:02x}\"/>\n",
@@ -1884,8 +2334,8 @@ impl MapData {
             for &n in &cell.neighbors {
                 if n <= i { continue; }
                 let other = &self.cells[n];
-                let coast = cell.is_land() != other.is_land();
-                let border = cell.is_land() && other.is_land()
+                let coast = layers.terrain && cell.is_land() != other.is_land();
+                let border = layers.borders && cell.is_land() && other.is_land()
                     && cell.state != 0 && other.state != 0 && cell.state != other.state;
                 if !coast && !border { continue; }
                 if let Some((a, b)) = crate::render::shared_edge(cell, other) {
@@ -1896,7 +2346,7 @@ impl MapData {
                 }
             }
         }
-        for route in self.active_routes() {
+        for route in self.active_routes().filter(|_| layers.routes) {
             let sea = route.group == "searoutes";
             let pts: Vec<String> = route.points.iter()
                 .map(|p| format!("{:.1},{:.1}", p.0, p.1)).collect();
@@ -1904,7 +2354,7 @@ impl MapData {
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\" stroke-dasharray=\"4 3\"/>\n",
                 pts.join(" "), if sea { "#506eaa" } else { "#7a5430" }));
         }
-        for river in self.active_rivers() {
+        for river in self.active_rivers().filter(|_| layers.rivers) {
             let raw: Vec<(f64, f64)> = river.cells.iter()
                 .filter_map(|&c| self.cells.get(c)).map(|c| (c.x, c.y)).collect();
             let pts = crate::render::chaikin(&raw, 2);
@@ -1915,19 +2365,31 @@ impl MapData {
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"#3466ba\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>\n",
                 p.join(" "), sw * 1.6));
         }
-        for s in self.active_states() {
+        if layers.grid {
+            let mut gx = 100.0;
+            while gx < w {
+                o.push_str(&format!("<line x1=\"{gx}\" y1=\"0\" x2=\"{gx}\" y2=\"{h}\" stroke=\"#78828c\" stroke-width=\"0.5\"/>\n"));
+                gx += 100.0;
+            }
+            let mut gy = 100.0;
+            while gy < h {
+                o.push_str(&format!("<line x1=\"0\" y1=\"{gy}\" x2=\"{w}\" y2=\"{gy}\" stroke=\"#78828c\" stroke-width=\"0.5\"/>\n"));
+                gy += 100.0;
+            }
+        }
+        for s in self.active_states().filter(|_| layers.labels && layers.kingdoms) {
             if let Some((x, y)) = self.state_centroid(s.id) {
                 o.push_str(&format!(
                     "<text x=\"{x:.0}\" y=\"{y:.0}\" text-anchor=\"middle\" font-family=\"Cinzel,serif\" font-size=\"17\" letter-spacing=\"3\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.6\">{}</text>\n",
                     Self::esc(&s.name.to_uppercase())));
             }
         }
-        for b in self.active_burgs() {
+        for b in self.active_burgs().filter(|_| layers.towns) {
             let r = if b.capital { 3.4 } else { 1.7 };
             o.push_str(&format!(
                 "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r}\" fill=\"#faf7ee\" stroke=\"#2b261e\" stroke-width=\"1.2\"/>\n",
                 b.x, b.y));
-            if b.capital {
+            if b.capital && layers.labels {
                 o.push_str(&format!(
                     "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"12\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.5\">{}</text>\n",
                     b.x, b.y - 7.0, Self::esc(&b.name)));
@@ -1937,16 +2399,16 @@ impl MapData {
         o.push_str("</g>\n");
         // Legend (all kingdoms, wrapped) + scale bar under the panel.
         let ly0 = h + 92.0;
-        for (lx, row, s) in &legend {
+        for (lx, row, e) in &legend {
             let ly = ly0 + row * 18.0;
             o.push_str(&format!(
                 "<rect x=\"{lx:.0}\" y=\"{:.0}\" width=\"12\" height=\"12\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"#2b261e\"/>\n",
-                ly - 10.0, s.color[0], s.color[1], s.color[2]));
+                ly - 10.0, e.1[0], e.1[1], e.1[2]));
             o.push_str(&format!(
                 "<text x=\"{:.0}\" y=\"{ly:.0}\" font-family=\"Georgia,serif\" font-size=\"12\" fill=\"#2b261e\">{}</text>\n",
-                lx + 16.0, Self::esc(&s.full_name)));
+                lx + 16.0, Self::esc(&e.0)));
         }
-        let ly = ly0 + (legend_rows - 1.0) * 18.0;
+        let ly = ly0 + (legend_rows - 1.0).max(0.0) * 18.0;
         // Nice-number scale bar that fits the panel at any scale.
         let target = 160.0 * self.distance_scale;
         let nice = [1.0,2.0,5.0,10.0,20.0,25.0,50.0,100.0,200.0,250.0,500.0,1000.0,2000.0,5000.0,10000.0,20000.0,50000.0,100000.0]
@@ -2815,6 +3277,9 @@ pub struct Snapshot {
     cells_culture: Vec<u32>,
     cells_province: Vec<u32>,
     cells_biome: Vec<u32>,
+    cells_flux: Vec<f64>,
+    cells_river: Vec<u32>,
+    cells_conf: Vec<f64>,
     provinces: Vec<Province>,
     distance_scale: f64,
     distance_unit: String,
@@ -2877,6 +3342,9 @@ fn parse_cultures(line: &str) -> Result<Vec<Culture>> {
             kind: c["type"].as_str().unwrap_or("Generic").to_string(),
             expansionism: c["expansionism"].as_f64().unwrap_or(1.0),
             code: c["code"].as_str().unwrap_or("").to_string(),
+            center: c["center"].as_u64().map(|v| v as usize),
+            base: c["base"].as_str().unwrap_or("english").to_string(),
+            origins: c["origins"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
             removed: c["removed"].as_bool().unwrap_or(false),
         })
         .collect())
@@ -2923,6 +3391,10 @@ fn parse_rivers(line: &str) -> Result<Vec<River>> {
             width: r["width"].as_f64().unwrap_or(0.0),
             group: r["group"].as_str().unwrap_or("regular").to_string(),
             kind: r["type"].as_str().unwrap_or("River").to_string(),
+            source: r["source"].as_u64().unwrap_or(0) as usize,
+            mouth: r["mouth"].as_u64().unwrap_or(0) as usize,
+            width_factor: r["widthFactor"].as_f64().unwrap_or(1.0),
+            source_width: r["sourceWidth"].as_f64().unwrap_or(0.0),
         })
         .collect())
 }
@@ -2943,6 +3415,11 @@ fn parse_routes(line: &str) -> Result<Vec<Route>> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            point_cells: r["points"].as_array()
+                .map(|a| a.iter().map(|p| p[2].as_u64().unwrap_or(0) as usize).collect())
+                .unwrap_or_default(),
+            feature: r["feature"].as_u64().unwrap_or(0) as u32,
+            length: r["length"].as_f64().unwrap_or(0.0),
             removed: r["removed"].as_bool().unwrap_or(false),
         })
         .collect())
@@ -3680,4 +4157,102 @@ mod tests {
         let re = MapData::load(&out).unwrap();
         assert!(re.integrity_error().is_none());
     }
+    #[test]
+    fn pass13_create_edit_delete_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let (rivers0, routes0, cultures0) = (
+            map.active_rivers().count(), map.active_routes().count(),
+            map.active_cultures().count());
+        let aa = map.capitals().into_iter().find(|b| b.name == "Aa").unwrap().clone();
+        let ab = map.active_burgs().find(|b| b.name == "Ab").unwrap().clone();
+
+        // New river: waypoint chain Aa -> Ab (land path), named.
+        let cells = map.chain_through(&[aa.cell, ab.cell], true).expect("land chain");
+        assert!(cells.len() >= 2);
+        assert!(cells.windows(2).all(|w| map.cells[w[0]].neighbors.contains(&w[1])),
+            "river course must be neighbour-contiguous");
+        let rid = map.create_river(cells.clone(), "FG Test River".into()).expect("create river");
+        assert!(map.create_river(cells.clone(), "  ".into()).is_none(), "unnamed river refused");
+        assert!(map.create_river(vec![aa.cell, aa.cell], "Dup".into()).is_none());
+
+        // Edit its course shorter, then route between towns + point edit.
+        let shorter = map.chain_through(&[aa.cell, cells[cells.len() / 2]], true).unwrap();
+        assert!(map.set_river_cells(rid, shorter));
+        let route_id = map.create_route_between_burgs(aa.id, ab.id, "roads", "FG Test Route".into())
+            .expect("route between towns");
+        let mut pts = map.routes.iter().find(|r| r.id == route_id).unwrap().points.clone();
+        pts.insert(1, ((pts[0].0 + pts[1].0) / 2.0, (pts[0].1 + pts[1].1) / 2.0 + 5.0));
+        assert!(map.set_route_points(route_id, pts.clone()));
+        assert!(map.create_route(vec![(aa.x, aa.y)], "roads", "x".into()).is_none());
+        assert!(map.create_route_between_burgs(aa.id, aa.id, "roads", "x".into()).is_none());
+
+        // Culture create (centre offset from Aa so not an existing
+        // centre), paint, duplicate refused, delete another culture.
+        let center = map.nearest_land_cell(aa.x + 60.0, aa.y).unwrap();
+        let cid = map.create_culture("FG Test Culture".into(), [0xC0, 0x39, 0x2B], center)
+            .expect("create culture");
+        assert!(map.create_culture("FG Test Culture".into(), [0, 0, 0], center).is_none());
+        let (cx, cy) = (map.cells[center].x, map.cells[center].y);
+        assert!(map.paint_culture(cx, cy, 45.0, cid) > 0);
+        assert!(!map.delete_culture(0), "Wildlands cannot be deleted");
+
+        let out = std::env::temp_dir().join("fantasy-generator-pass13.map");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.active_rivers().count(), rivers0 + 1);
+        assert_eq!(re.active_routes().count(), routes0 + 1);
+        assert_eq!(re.active_cultures().count(), cultures0 + 1);
+        let river = re.rivers.iter().find(|r| r.id == rid).unwrap();
+        assert_eq!(river.name, "FG Test River");
+        assert_eq!(river.source, aa.cell);
+        assert!(re.cells.iter().any(|c| c.river_owner == rid), "cell r record carries new river");
+        let route = re.routes.iter().find(|r| r.id == route_id).unwrap();
+        assert_eq!(route.points.len(), pts.len());
+        assert_eq!(route.point_cells.len(), pts.len());
+        let culture = re.cultures.iter().find(|c| c.id == cid).unwrap();
+        assert_eq!(culture.name, "FG Test Culture");
+        assert_eq!(culture.center, Some(center));
+        assert!(re.cells.iter().any(|c| c.culture == cid));
+
+        // Delete culture + river + route: counts return, no dangling refs.
+        let mut map2 = re;
+        assert!(map2.delete_culture(cid));
+        assert_eq!(map2.delete_river(rid), 1);
+        assert!(map2.delete_route(route_id));
+        assert!(map2.integrity_error().is_none());
+        map2.save(&out).unwrap();
+        let re2 = MapData::load(&out).unwrap();
+        assert_eq!(re2.active_rivers().count(), rivers0);
+        assert_eq!(re2.active_routes().count(), routes0);
+        assert_eq!(re2.active_cultures().count(), cultures0);
+        assert!(re2.cells.iter().all(|c| c.culture != cid && c.river_owner != rid));
+    }
+
+    #[test]
+    fn svg_respects_layers_and_png_legend_labelled() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let map = MapData::load(&path).unwrap();
+        let mut layers = crate::render::Layers::default();
+        layers.legend = true;
+        let full = map.export_svg_layers(layers);
+        assert!(full.contains(">A<") || full.contains("A</text>"), "kingdom legend/label present");
+        layers.rivers = false;
+        layers.routes = false;
+        layers.towns = false;
+        layers.labels = false;
+        layers.legend = false;
+        layers.grid = true;
+        let bare = map.export_svg_layers(layers);
+        assert!(bare.len() < full.len(), "hidden layers shrink SVG");
+        assert!(!bare.contains("stroke-dasharray"), "no routes when routes off");
+        assert!(bare.contains("#78828c"), "grid drawn when on");
+        // PNG legend band adds height vs no legend.
+        let mut l2 = crate::render::Layers::default();
+        let no_legend = crate::render::render_image(&map, l2, 0.5, true);
+        l2.legend = true;
+        let with_legend = crate::render::render_image(&map, l2, 0.5, true);
+        assert!(with_legend.height() > no_legend.height() + 20);
+    }
+
 }

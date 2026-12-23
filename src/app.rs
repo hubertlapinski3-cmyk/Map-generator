@@ -136,6 +136,19 @@ pub struct App {
     rename_session: Option<(String, u32, String, String)>,
     duplicate_cache: Vec<String>,
     duplicates_dismissed: bool,
+    /// River/route point editing drafts. River: waypoint cells
+    /// (joined by neighbour paths on finish). Route: raw points,
+    /// draggable. `draft_edit_*` = existing id being re-coursed,
+    /// None = creating new.
+    draft_river: Option<Vec<usize>>,
+    draft_edit_river: Option<u32>,
+    draft_route: Option<Vec<(f64, f64)>>,
+    draft_edit_route: Option<u32>,
+    new_river_name: String,
+    new_route_name: String,
+    new_route_group: String,
+    new_culture_name: String,
+    placing_culture: bool,
 }
 
 fn recent_file() -> PathBuf {
@@ -233,6 +246,15 @@ impl App {
             rename_session: None,
             duplicate_cache: Vec::new(),
             duplicates_dismissed: false,
+            draft_river: None,
+            draft_edit_river: None,
+            draft_route: None,
+            draft_edit_route: None,
+            new_river_name: String::new(),
+            new_route_name: String::new(),
+            new_route_group: "roads".into(),
+            new_culture_name: String::new(),
+            placing_culture: false,
         };
         match initial {
             Some(path) => app.open(path),
@@ -290,6 +312,11 @@ impl App {
         self.erase_province_mode = false;
         self.saved_at = None;
         self.measure.clear();
+        self.draft_river = None;
+        self.draft_route = None;
+        self.draft_edit_river = None;
+        self.draft_edit_route = None;
+        self.placing_culture = false;
         if let Some(map) = &self.map {
             if let Some(c) = map.cultures.iter().find(|c| c.id == self.paint_culture) {
                 self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]);
@@ -465,7 +492,7 @@ impl App {
     fn export_text(&mut self, kind: &str) {
         let Some(map) = &self.map else { return };
         let (ext, label, body) = match kind {
-            "svg" => ("svg", "SVG atlas", map.export_svg()),
+            "svg" => ("svg", "SVG atlas", map.export_svg_layers(self.layers)),
             "geojson" => ("geojson", "GeoJSON", map.export_geojson()),
             _ => ("json", "JSON summary", map.export_json()),
         };
@@ -944,6 +971,13 @@ impl eframe::App for App {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
+            } else if self.draft_river.is_some() || self.draft_route.is_some() || self.placing_culture {
+                self.draft_river = None;
+                self.draft_route = None;
+                self.draft_edit_river = None;
+                self.draft_edit_route = None;
+                self.placing_culture = false;
+                self.status = "Draft cancelled".into();
             } else if !self.measure.is_empty() {
                 self.measure.clear();
             }
@@ -1548,7 +1582,7 @@ impl App {
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
-        let layers_h = (avail * 0.46).clamp(90.0, 282.0);
+        let layers_h = (avail * 0.38).clamp(90.0, 240.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1702,7 +1736,7 @@ impl App {
                     let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
                     let selected = self.paint_state == s.id;
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width() - 12.0, 23.0), Sense::click());
+                        Vec2::new(ui.available_width() - 12.0, 21.0), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, if selected { ACTIVE_BG } else { CARD2 });
                     }
@@ -1710,9 +1744,9 @@ impl App {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, TEXT);
                     }
-                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 4.5), Vec2::splat(14.0));
+                    let sw = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 3.5), Vec2::splat(14.0));
                     ui.painter().rect_filled(sw, 3.0, c32(s.color));
-                    ui.painter().with_clip_rect(rect).text(rect.min + Vec2::new(32.0, 11.5), egui::Align2::LEFT_CENTER,
+                    ui.painter().with_clip_rect(rect).text(rect.min + Vec2::new(32.0, 10.5), egui::Align2::LEFT_CENTER,
                         format!("{} — {cells} cells · {towns} towns", s.name),
                         egui::FontId::proportional(13.0), TEXT);
                     if resp.clicked() {
@@ -2123,9 +2157,147 @@ impl App {
                     });
                 }
 
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_culture_name)
+                        .hint_text("New culture name").desired_width(120.0));
+                    if ui.button(if self.placing_culture { "Click land…" } else { "New culture" }).clicked() {
+                        if self.new_culture_name.trim().is_empty() {
+                            self.status = "Name the new culture first".into();
+                        } else {
+                            self.placing_culture = true;
+                            self.tool = Tool::Culture;
+                            self.status = "Click land to centre the new culture (Esc cancels)".into();
+                        }
+                    }
+                    if ui.button("Delete culture").clicked() {
+                        let snap = map.snapshot();
+                        if map.delete_culture(self.paint_culture) {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                            self.dirty = true;
+                            self.paint_culture = map.active_cultures().next().map(|c| c.id).unwrap_or(0);
+                            self.status = "Culture deleted — its land/towns are Wildlands now (undo available)".into();
+                        }
+                    }
+                });
+
                 // Rivers / routes (select on canvas with River/Route tool)
                 section(ui, "RIVERS & ROUTES");
-                ui.label(egui::RichText::new("River tool (R) / Route tool (U): click on the map to select.").color(MUTED).small());
+                ui.label(egui::RichText::new("River tool (R) / Route tool (U): click to select. New/Edit: click waypoints, drag route points, Finish applies.").color(MUTED).small());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_river_name)
+                        .hint_text("New river name").desired_width(110.0));
+                    if ui.button("New river").clicked() {
+                        self.draft_river = Some(Vec::new());
+                        self.draft_edit_river = None;
+                        self.tool = Tool::River;
+                        self.layers.rivers = true;
+                        self.status = "Click source, then waypoints downstream to the mouth".into();
+                    }
+                });
+                if let Some(draft) = &self.draft_river {
+                    ui.label(format!("River draft: {} waypoint(s)", draft.len()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Undo point").clicked() {
+                            if let Some(d) = &mut self.draft_river { d.pop(); }
+                        }
+                        if ui.button("Finish river").clicked() {
+                            let waypoints = self.draft_river.clone().unwrap_or_default();
+                            match map.chain_through(&waypoints, true) {
+                                Some(cells) => {
+                                    let snap = map.snapshot();
+                                    let done = match self.draft_edit_river {
+                                        Some(id) => map.set_river_cells(id, cells).then_some(id),
+                                        None => map.create_river(cells, self.new_river_name.clone()),
+                                    };
+                                    match done {
+                                        Some(id) => {
+                                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                            self.dirty = true;
+                                            self.selected_river = Some(id);
+                                            self.draft_river = None;
+                                            self.draft_edit_river = None;
+                                            self.status = "River saved to map (undo available)".into();
+                                        }
+                                        None => self.status = "River refused: name it, source on land, 2+ distinct cells".into(),
+                                    }
+                                }
+                                None => self.status = "No land path through those waypoints".into(),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.draft_river = None;
+                            self.draft_edit_river = None;
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_route_name)
+                        .hint_text("New route name").desired_width(110.0));
+                    egui::ComboBox::from_id_salt("new-route-group").width(84.0)
+                        .selected_text(self.new_route_group.clone()).show_ui(ui, |ui| {
+                            for t in ROUTE_GROUPS { ui.selectable_value(&mut self.new_route_group, t.to_string(), t); }
+                        });
+                    if ui.button("New route").clicked() {
+                        self.draft_route = Some(Vec::new());
+                        self.draft_edit_route = None;
+                        self.tool = Tool::Route;
+                        self.layers.routes = true;
+                        self.status = "Click route points (drag to move, Esc cancels)".into();
+                    }
+                });
+                if let Some(draft) = &self.draft_route {
+                    ui.label(format!("Route draft: {} point(s)", draft.len()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Undo point").clicked() {
+                            if let Some(d) = &mut self.draft_route { d.pop(); }
+                        }
+                        if ui.button("Finish route").clicked() {
+                            let points = self.draft_route.clone().unwrap_or_default();
+                            let snap = map.snapshot();
+                            let done = match self.draft_edit_route {
+                                Some(id) => map.set_route_points(id, points).then_some(id),
+                                None => map.create_route(points, &self.new_route_group.clone(),
+                                    self.new_route_name.clone()),
+                            };
+                            match done {
+                                Some(id) => {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.dirty = true;
+                                    self.selected_route = Some(id);
+                                    self.draft_route = None;
+                                    self.draft_edit_route = None;
+                                    self.status = "Route saved to map (undo available)".into();
+                                }
+                                None => self.status = "Route needs 2+ points".into(),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.draft_route = None;
+                            self.draft_edit_route = None;
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Route between selected town + capital").clicked() {
+                        match (self.selected_burg, map.capitals().first().map(|b| b.id)) {
+                            (Some(from), Some(to)) if from != to => {
+                                let snap = map.snapshot();
+                                match map.create_route_between_burgs(from, to,
+                                    &self.new_route_group.clone(), self.new_route_name.clone()) {
+                                    Some(id) => {
+                                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                        self.dirty = true;
+                                        self.selected_route = Some(id);
+                                        self.layers.routes = true;
+                                        self.status = "Route built along cheapest cell path".into();
+                                    }
+                                    None => self.status = "No path between those towns for that group".into(),
+                                }
+                            }
+                            _ => self.status = "Select a non-capital town first (Towns tool)".into(),
+                        }
+                    }
+                });
                 if let Some(id) = self.selected_river {
                     let snap = map.snapshot();
                     let mut delete = false;
@@ -2168,7 +2340,22 @@ impl App {
                                 }
                             });
                         }
-                        if ui.button("Delete river").clicked() { delete = true; }
+                        ui.horizontal(|ui| {
+                            if ui.button("Edit course").clicked() {
+                                if let Some(r) = map.rivers.iter().find(|r| r.id == id) {
+                                    // Waypoints: source, every 4th cell, mouth.
+                                    let mut wp: Vec<usize> = r.cells.iter().step_by(4).copied().collect();
+                                    if wp.last() != r.cells.last() {
+                                        if let Some(&last) = r.cells.last() { wp.push(last); }
+                                    }
+                                    self.draft_river = Some(wp);
+                                    self.draft_edit_river = Some(id);
+                                    self.tool = Tool::River;
+                                    self.status = "Click to add waypoints, Undo point removes, Finish re-courses".into();
+                                }
+                            }
+                            if ui.button("Delete river").clicked() { delete = true; }
+                        });
                     }
                     if delete {
                         let snap = map.snapshot();
@@ -2222,7 +2409,17 @@ impl App {
                                 }
                             }
                         });
-                        if ui.button("Delete route").clicked() { delete = true; }
+                        ui.horizontal(|ui| {
+                            if ui.button("Edit points").clicked() {
+                                if let Some(r) = map.routes.iter().find(|r| r.id == id) {
+                                    self.draft_route = Some(r.points.clone());
+                                    self.draft_edit_route = Some(id);
+                                    self.tool = Tool::Route;
+                                    self.status = "Drag points to move, click map to add, Finish applies".into();
+                                }
+                            }
+                            if ui.button("Delete route").clicked() { delete = true; }
+                        });
                     }
                     if delete {
                         let snap = map.snapshot();
@@ -2511,6 +2708,33 @@ impl App {
         if let Some(pos) = response.interact_pointer_pos() {
             let (mx, my) = to_map(pos);
             match self.tool {
+                Tool::Culture if self.placing_culture => {
+                    if response.clicked() {
+                        if let Some(cell) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
+                            let snap = map.snapshot();
+                            let palette = [[0xC0,0x39,0x2B],[0x27,0xAE,0x60],[0x24,0x70,0xA3],
+                                [0xB7,0x95,0x0B],[0x6C,0x34,0x8E],[0xCA,0x6F,0x1E]];
+                            let color = palette[map.cultures.len() % palette.len()];
+                            match map.create_culture(self.new_culture_name.clone(), color, cell) {
+                                Some(id) => {
+                                    map.paint_culture(mx, my, self.brush as f64, id);
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    self.dirty = true;
+                                    self.paint_culture = id;
+                                    self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+                                    self.placing_culture = false;
+                                    self.layers.cultures = true;
+                                    self.layers.kingdoms = false;
+                                    self.preset = Preset::Custom;
+                                    self.status = "Culture created + seeded — paint its land".into();
+                                }
+                                None => self.status = "Culture refused: duplicate name or centre taken".into(),
+                            }
+                        } else {
+                            self.status = "Culture centre must be on land".into();
+                        }
+                    }
+                }
                 Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome => {
                     if (response.dragged() || response.clicked()) && !space_pan {
                         if !self.stroke_snapshot_taken && self.pending_stroke_snapshot.is_none() {
@@ -2679,6 +2903,37 @@ impl App {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                Tool::River if self.draft_river.is_some() => {
+                    if response.clicked() {
+                        if let Some(cell) = map.cell_at(mx, my) {
+                            if self.draft_river.as_ref().map(|d| d.is_empty()).unwrap_or(false)
+                                && !map.cells[cell].is_land() {
+                                self.status = "River source must be on land".into();
+                            } else if let Some(d) = &mut self.draft_river {
+                                if d.last() != Some(&cell) { d.push(cell); }
+                                self.status = format!("{} waypoint(s) — Finish river in inspector", d.len());
+                            }
+                        }
+                    }
+                }
+                Tool::Route if self.draft_route.is_some() => {
+                    // Drag an existing draft point to move it.
+                    if response.dragged() {
+                        if let Some(d) = &mut self.draft_route {
+                            let near = d.iter().enumerate()
+                                .map(|(i, p)| (i, (p.0 - mx).powi(2) + (p.1 - my).powi(2)))
+                                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                            if let Some((i, dist)) = near {
+                                if dist <= (16.0 / zoom as f64).powi(2) { d[i] = (mx, my); }
+                            }
+                        }
+                    } else if response.clicked() {
+                        if let Some(d) = &mut self.draft_route {
+                            d.push((mx, my));
+                            self.status = format!("{} point(s) — Finish route in inspector", d.len());
                         }
                     }
                 }
@@ -3243,6 +3498,27 @@ impl App {
         }
         for &(x, y) in &self.measure {
             painter.circle_filled(to_screen(x, y), 4.0, Color32::WHITE);
+        }
+        if let Some(draft) = &self.draft_river {
+            let pts: Vec<Pos2> = draft.iter().filter_map(|&c| map.cells.get(c))
+                .map(|c| to_screen(c.x, c.y)).collect();
+            for pair in pts.windows(2) {
+                painter.line_segment([pair[0], pair[1]], Stroke::new(2.4, Color32::from_rgb(90, 170, 255)));
+            }
+            for p in pts {
+                painter.circle_filled(p, 4.5, Color32::from_rgb(90, 170, 255));
+                painter.circle_stroke(p, 4.5, Stroke::new(1.2, Color32::WHITE));
+            }
+        }
+        if let Some(draft) = &self.draft_route {
+            let pts: Vec<Pos2> = draft.iter().map(|p| to_screen(p.0, p.1)).collect();
+            for pair in pts.windows(2) {
+                painter.line_segment([pair[0], pair[1]], Stroke::new(2.4, ACCENT2));
+            }
+            for p in pts {
+                painter.circle_filled(p, 4.5, ACCENT2);
+                painter.circle_stroke(p, 4.5, Stroke::new(1.2, Color32::WHITE));
+            }
         }
 
         // Brush preview

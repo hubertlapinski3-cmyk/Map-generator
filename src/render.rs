@@ -223,7 +223,8 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     let margin = if atlas { 46.0 * scale.max(0.6) } else { 0.0 };
     let top = if atlas { 74.0 * scale.max(0.6) } else { 0.0 };
     let w = (map.width * scale + margin * 2.0).ceil() as u32;
-    let h = (map.height * scale + margin + top).ceil() as u32;
+    let legend_extra = if atlas && layers.legend { 72.0 * scale.max(0.6) } else { 0.0 };
+    let h = (map.height * scale + margin + top + legend_extra).ceil() as u32;
     let mut img = RgbImage::from_pixel(w, h, Rgb([0xF3, 0xED, 0xDC]));
     let pt = |x: f64, y: f64| (margin + x * scale, top + y * scale);
     // Sea panel
@@ -356,22 +357,6 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         while gy < map.height {
             line_w(&mut img, pt(0.0, gy), pt(map.width, gy), [120, 130, 140], 0.5);
             gy += step;
-        }
-    }
-    if layers.legend && atlas {
-        // Kingdom swatches along the bottom margin (names via atlas labels
-        // would need text layout; swatch order = kingdom list order).
-        let y = top + map.height * scale + 14.0 * scale.max(0.6);
-        let mut x = margin;
-        for s in map.active_states() {
-            for dy in 0..12 { for dx in 0..12 {
-                let (px, py) = ((x + dx as f64) as u32, (y + dy as f64) as u32);
-                if px < img.width() && py < img.height() {
-                    img.put_pixel(px, py, Rgb(s.color));
-                }
-            } }
-            x += 20.0;
-            if x > margin + map.width * scale - 20.0 { break; }
         }
     }
     if atlas {

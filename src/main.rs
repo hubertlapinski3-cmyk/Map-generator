@@ -31,6 +31,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
     eprintln!("  fantasy-generator --make-pass5-test <in.map> <out.map>  province+notes+biome+delete-province (Azgaar reload test)");
     eprintln!("  fantasy-generator --export-svg|--export-geojson|--export-json <in.map> <out>  vector/GIS/summary export");
+    eprintln!("  fantasy-generator --make-pass13-test <in.map> <out.map>  new river+route+culture (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
@@ -283,6 +284,39 @@ fn main() -> ExitCode {
                 Ok(format!("kingdom {} -> Empire/Monarchy/Naval/4.5 fullName '{}', culture {} Highland/2.5, town {bid} fort, route {rid} trails, river {wid} frozen, scale 1.25 km/unit; saved {out} (reload-verified)",
                     st.name, st.full_name,
                     re.cultures.iter().find(|c| c.id == cid).map(|c| c.name.clone()).unwrap_or_default()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--make-pass13-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let aa = m.capitals().into_iter().find(|b| b.name == "Aa")
+                    .or_else(|| m.capitals().into_iter().next()).ok_or("no capital")?.clone();
+                let ab = m.active_burgs().find(|b| b.state == aa.state && !b.capital)
+                    .ok_or("no second town")?.clone();
+                let cells = m.chain_through(&[aa.cell, ab.cell], true).ok_or("no land chain")?;
+                let rid = m.create_river(cells, "FG-Pass13 River".into()).ok_or("create_river failed")?;
+                let route_id = m.create_route_between_burgs(aa.id, ab.id, "roads",
+                    "FG-Pass13 Route".into()).ok_or("create_route failed")?;
+                let center = m.nearest_land_cell(aa.x + 60.0, aa.y).ok_or("no land")?;
+                let cid = m.create_culture("FG-Pass13 Culture".into(), [0xC0, 0x39, 0x2B], center)
+                    .ok_or("create_culture failed")?;
+                let (cx, cy) = (m.cells[center].x, m.cells[center].y);
+                let painted = m.paint_culture(cx, cy, 45.0, cid);
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                if re.rivers.iter().find(|r| r.id == rid).map(|r| r.name.as_str()) != Some("FG-Pass13 River")
+                    || re.routes.iter().find(|r| r.id == route_id).map(|r| r.name.as_str()) != Some("FG-Pass13 Route")
+                    || re.cultures.iter().find(|c| c.id == cid).map(|c| c.name.as_str()) != Some("FG-Pass13 Culture") {
+                    return Err("pass13 reload mismatch".into());
+                }
+                Ok(format!("new river {rid} FG-Pass13 River ({}->{}) , route {route_id} FG-Pass13 Route {}->{}, culture {cid} FG-Pass13 Culture centre {center} painted {painted} cells; counts rivers {} routes {} cultures {}; saved {out} (reload-verified)",
+                    aa.name, ab.name, aa.name, ab.name,
+                    re.active_rivers().count(), re.active_routes().count(), re.active_cultures().count()))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

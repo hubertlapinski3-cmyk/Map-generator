@@ -137,6 +137,35 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("0"),bx,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
     draw_text(img,garamond().as_ref().unwrap_or(&f),&format!("{} {}", km as i64, map.distance_unit),bx+bw,by-12.0,(15.0*scale.max(0.6)) as f32,0.0,INK,false);
 
+    if layers.legend {
+        let gf = garamond().unwrap_or_else(|| f.clone());
+        let entries: Vec<(String, [u8; 3])> = if layers.cultures && !layers.kingdoms {
+            map.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
+        } else if layers.biomes {
+            map.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
+        } else {
+            map.active_states().map(|s| (s.full_name.clone(), s.color)).collect()
+        };
+        let px = (21.0 * scale.max(0.6)) as f32;
+        let sw = 13.0 * scale.max(0.6);
+        let (mut lx, mut ly) = (margin, top + map.height * scale + 24.0 * scale.max(0.6));
+        for (name, color) in &entries {
+            let tw = text_width(&gf, name, px, 0.3) as f64;
+            let ew = sw + 6.0 + tw + 22.0;
+            if lx + ew > margin + map.width * scale && lx > margin {
+                lx = margin;
+                ly += 26.0 * scale.max(0.6);
+            }
+            for dy in 0..sw as i32 { for dx in 0..sw as i32 {
+                let (x, y) = ((lx + dx as f64) as i32, (ly - sw / 2.0 + dy as f64) as i32);
+                if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+                    img.put_pixel(x as u32, y as u32, Rgb(*color));
+                }
+            } }
+            draw_text(img, &gf, name, lx + sw + 6.0 + tw / 2.0, ly, px, 0.3, INK, false);
+            lx += ew;
+        }
+    }
     if !layers.labels { return; }
     let land_grid = LandGrid::new(map, margin, top, scale);
     let mut placed: Vec<Placed> = Vec::new();
