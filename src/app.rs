@@ -99,6 +99,51 @@ struct LabelEdit {
 /// outline template the creator paints over. Editor-only — never
 /// saved into the .map, never exported.
 enum ReferenceKind { Image, Template(&'static str) }
+/// Ghost blend (pass 37): Normal = plain alpha; Multiply makes
+/// white paper transparent (ink lines stay, for doodle scans);
+/// Screen makes black transparent (bright lines on dark maps).
+#[derive(Clone, Copy, PartialEq)]
+enum RefBlend { Normal, Multiply, Screen }
+impl RefBlend {
+    fn label(self) -> &'static str {
+        match self { Self::Normal => "Normal", Self::Multiply => "Multiply (paper clear)",
+                     Self::Screen => "Screen (black clear)" }
+    }
+}
+/// A reference replacement awaiting confirmation (pass 37).
+enum PendingReference { Image(PathBuf), Template(&'static str) }
+fn rotate_point(pt: (f64, f64), centre: (f64, f64), deg: f32) -> (f64, f64) {
+    let (sin, cos) = (deg as f64).to_radians().sin_cos();
+    let (dx, dy) = (pt.0 - centre.0, pt.1 - centre.1);
+    (centre.0 + dx * cos - dy * sin, centre.1 + dx * sin + dy * cos)
+}
+/// Blend transform on RGBA pixels (alpha-composited tracing):
+/// Multiply keeps darkness as ink, Screen keeps brightness.
+fn blend_rgba(src: &[u8], blend: RefBlend) -> Vec<u8> {
+    if blend == RefBlend::Normal { return src.to_vec(); }
+    let mut out = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32
+            + 0.114 * px[2] as f32) / 255.0;
+        let a = px[3] as f32 / 255.0;
+        match blend {
+            RefBlend::Multiply => out.extend_from_slice(
+                &[px[0], px[1], px[2], ((1.0 - lum) * a * 255.0) as u8]),
+            RefBlend::Screen => out.extend_from_slice(
+                &[255, 255, 255, (lum * a * 255.0) as u8]),
+            RefBlend::Normal => unreachable!(),
+        }
+    }
+    out
+}
+/// Arrow-key nudge for the ghost (pass 37): 2 map units, Shift
+/// = 20. Returns (dx, dy) in map coords (y down).
+fn reference_nudge(left: bool, right: bool, up: bool, down: bool, shift: bool)
+    -> (f64, f64) {
+    let step = if shift { 20.0 } else { 2.0 };
+    ((right as i32 - left as i32) as f64 * step,
+     (down as i32 - up as i32) as f64 * step)
+}
 struct ReferenceOverlay {
     label: String,
     kind: ReferenceKind,
@@ -110,6 +155,11 @@ struct ReferenceOverlay {
     move_mode: bool,
     aspect: f64, // width / height
     texture: Option<egui::TextureHandle>,
+    rotation_deg: f32,
+    blend: RefBlend,
+    /// Downscaled source RGBA (image kind) so blend changes can
+    /// re-render the texture without re-reading the file.
+    source: Option<(usize, usize, Vec<u8>)>,
 }
 /// Template outline polygons transformed into map coords: bbox
 /// centred on `centre`, bbox width = `width` map units.
@@ -182,6 +232,7 @@ pub struct App {
     creator_climate_prompt: bool,
     reference: Option<ReferenceOverlay>,
     reference_scroll_pending: bool,
+    pending_reference: Option<PendingReference>,
     show_new_blank: bool,
     pending_blank: bool,
     blank_name: String,
@@ -385,6 +436,7 @@ impl App {
             creator_climate_prompt: std::env::var_os("FG_COAST_PROMPT").is_some(),
             reference: None,
             reference_scroll_pending: false,
+            pending_reference: None,
             show_new_blank: std::env::var_os("FG_NEW_BLANK").is_some(),
             pending_blank: false,
             blank_name: "New World".into(),
@@ -521,6 +573,12 @@ impl App {
                     width: reference_fit_width(map.width, map.height, reference_template_aspect(slug), 0.8), opacity: 0.45, visible: true,
                     move_mode: false, aspect: reference_template_aspect(slug),
                     texture: None,
+                    rotation_deg: std::env::var("FG_REFERENCE_ROT").ok()
+                        .and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                    blend: match std::env::var("FG_REFERENCE_BLEND").as_deref() {
+                        Ok("multiply") => RefBlend::Multiply,
+                        Ok("screen") => RefBlend::Screen, _ => RefBlend::Normal },
+                    source: None,
                 });
             }
         }
@@ -1003,15 +1061,54 @@ impl App {
     }
 
 
-    /// Import a reference image to trace over (pass 36). Decoded
-    /// locally, downscaled for the GPU; never saved/exported.
+    /// Pick a reference image (pass 36); replacing an existing
+    /// ghost asks first (pass 37).
     fn import_reference_image(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Reference image", &["png", "jpg", "jpeg", "webp"])
             .pick_file() else { return };
+        self.request_reference_image(ctx, path);
+    }
+    fn request_reference_image(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.reference.is_some() {
+            self.pending_reference = Some(PendingReference::Image(path));
+        } else {
+            self.load_reference_image(ctx, &path);
+        }
+    }
+    fn request_reference_template(&mut self, slug: &'static str) {
+        if self.reference.is_some() {
+            self.pending_reference = Some(PendingReference::Template(slug));
+        } else {
+            self.place_reference_template(slug);
+        }
+    }
+    fn place_reference_template(&mut self, slug: &'static str) {
+        if let Some(map) = &self.map {
+            self.reference = Some(ReferenceOverlay {
+                label: crate::earth::region(slug)
+                    .map(|r| r.name.into()).unwrap_or_else(|| slug.into()),
+                kind: ReferenceKind::Template(slug),
+                centre: (map.width / 2.0, map.height / 2.0),
+                width: reference_fit_width(map.width, map.height,
+                    reference_template_aspect(slug), 0.8), opacity: 0.45,
+                visible: true, move_mode: false,
+                aspect: reference_template_aspect(slug),
+                texture: None, rotation_deg: 0.0,
+                blend: RefBlend::Normal, source: None,
+            });
+            self.reference_scroll_pending = true;
+            self.status = format!(
+                "{slug} ghost placed — scale/move/rotate it, paint over it, or Fill outline at picked level");
+        }
+    }
+    /// Decode a reference image locally (EXIF orientation applied
+    /// so phone photos of doodles stand upright), downscaled for
+    /// the GPU; never saved/exported.
+    fn load_reference_image(&mut self, ctx: &egui::Context, path: &std::path::Path) {
         // Header check + decode limits first (critic: hostile/huge
         // image must not freeze/OOM the UI thread).
-        let dims = image::ImageReader::open(&path)
+        let dims = image::ImageReader::open(path)
             .map_err(image::ImageError::from)
             .and_then(|r| r.with_guessed_format().map_err(image::ImageError::from))
             .and_then(|r| r.into_dimensions());
@@ -1025,7 +1122,7 @@ impl App {
             Ok(_) => {}
             Err(e) => { self.status = format!("reference image error: {e}"); return; }
         }
-        let mut reader = match image::ImageReader::open(&path)
+        let mut reader = match image::ImageReader::open(path)
             .and_then(|r| r.with_guessed_format()) {
             Ok(r) => r,
             Err(e) => { self.status = format!("reference image error: {e}"); return; }
@@ -1035,13 +1132,21 @@ impl App {
         limits.max_image_height = Some(12_000);
         limits.max_alloc = Some(256 * 1024 * 1024);
         reader.limits(limits);
-        let img = match reader.decode() {
+        let mut decoder = match reader.into_decoder() {
+            Ok(d) => d,
+            Err(e) => { self.status = format!("reference image error: {e}"); return; }
+        };
+        use image::ImageDecoder as _;
+        let orientation = decoder.orientation().ok();
+        let mut img = match image::DynamicImage::from_decoder(decoder) {
             Ok(i) => i,
             Err(e) => { self.status = format!("reference image error: {e}"); return; }
         };
+        if let Some(o) = orientation { img.apply_orientation(o); }
         let img = img.thumbnail(1600, 1600).to_rgba8();
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 { self.status = "reference image is empty".into(); return; }
+        let source = (w as usize, h as usize, img.as_raw().clone());
         let color = egui::ColorImage::from_rgba_unmultiplied(
             [w as usize, h as usize], img.as_raw());
         let texture = ctx.load_texture("reference-tracing", color,
@@ -1054,11 +1159,24 @@ impl App {
                 centre: (map.width / 2.0, map.height / 2.0),
                 width: reference_fit_width(map.width, map.height, w as f64 / h as f64, 0.85), opacity: 0.45, visible: true,
                 move_mode: false, aspect: w as f64 / h as f64,
-                texture: Some(texture),
+                texture: Some(texture), rotation_deg: 0.0,
+                blend: RefBlend::Normal, source: Some(source),
             });
+            self.tool = Tool::Coastline;
             self.reference_scroll_pending = true;
             self.status = format!(
-                "Reference '{label}' ghosted — scale/move it, then paint over it (never saved/exported)");
+                "Reference '{label}' ghosted — scale/move/rotate it, then paint over it (never saved/exported)");
+        }
+    }
+    /// Re-render the ghost texture after a blend change.
+    fn refresh_reference_texture(&mut self, ctx: &egui::Context) {
+        if let Some(r) = &mut self.reference {
+            if let Some((w, h, src)) = &r.source {
+                let pixels = blend_rgba(src, r.blend);
+                let color = egui::ColorImage::from_rgba_unmultiplied([*w, *h], &pixels);
+                r.texture = Some(ctx.load_texture("reference-tracing", color,
+                    egui::TextureOptions::LINEAR));
+            }
         }
     }
 
@@ -1067,7 +1185,9 @@ impl App {
     fn fill_reference_outline(&mut self) {
         let Some(r) = &self.reference else { return };
         let ReferenceKind::Template(slug) = r.kind else { return };
-        let polys = reference_template_polys(slug, r.centre, r.width);
+        let polys: Vec<Vec<(f64, f64)>> = reference_template_polys(slug, r.centre, r.width)
+            .iter().map(|poly| poly.iter()
+                .map(|&pt| rotate_point(pt, r.centre, r.rotation_deg)).collect()).collect();
         let level = MapData::HEIGHT_LEVELS[self.creator_level].1;
         let Some(map) = &mut self.map else { return };
         let snap = map.snapshot_full();
@@ -1746,6 +1866,18 @@ impl App {
             let mut open_hook = false;
             HOOKS.call_once(|| open_hook = true);
             if open_hook && self.map.is_some() {
+                if let Ok(img) = std::env::var("FG_REFERENCE_IMAGE") {
+                    self.show_welcome = false;
+                    self.load_reference_image(&ctx, std::path::Path::new(&img));
+                    if let Some(r) = &mut self.reference {
+                        r.rotation_deg = std::env::var("FG_REFERENCE_ROT").ok()
+                            .and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        r.blend = match std::env::var("FG_REFERENCE_BLEND").as_deref() {
+                            Ok("multiply") => RefBlend::Multiply,
+                            Ok("screen") => RefBlend::Screen, _ => RefBlend::Normal };
+                    }
+                    self.refresh_reference_texture(&ctx);
+                }
                 if std::env::var_os("FG_OPEN_NAMES").is_some() {
                     self.show_welcome = false;
                     self.open_names();
@@ -1764,7 +1896,7 @@ impl App {
         }
         let modal_open = self.show_welcome || self.show_new_blank || self.heightmap.is_some()
             || self.confirm_close || self.pending_open.is_some()
-            || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
+            || self.pending_scaffold || self.confirm_delete_kingdom.is_some() || self.pending_reference.is_some()
             || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
             || self.world_draft.is_some()
             || self.label_draft.is_some()
@@ -1775,7 +1907,14 @@ impl App {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
         }) };
         if let Some(p) = dropped.into_iter().next() {
-            if p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false) {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ["jpg", "jpeg", "webp"].contains(&ext.as_str())
+                || (ext == "png" && self.tool == Tool::Coastline) {
+                // Image dropped on the creator: trace it (pass 37).
+                // PNG elsewhere keeps the heightmap-import meaning.
+                self.request_reference_image(&ctx, p);
+            } else if ext == "png" {
                 match HeightmapImage::load(&p) {
                     Ok(hm) => { self.heightmap = Some(std::sync::Arc::new(hm)); self.heightmap_texture = None; }
                     Err(e) => self.status = format!("heightmap error: {e}"),
@@ -1895,6 +2034,9 @@ impl App {
                 self.heightmap = None;
                 self.heightmap_texture = None;
                 self.status = "Heightmap import cancelled".into();
+            } else if self.pending_reference.is_some() {
+                self.pending_reference = None;
+                self.status = "Reference kept".into();
             } else if self.confirm_delete_kingdom.is_some() {
                 self.confirm_delete_kingdom = None;
             } else if self.pending_open.is_some() {
@@ -2030,7 +2172,20 @@ impl App {
                 (pan, zoom, i.key_pressed(egui::Key::Home),
                  !i.modifiers.shift && i.key_pressed(egui::Key::D))
             });
-            if self.view3d_on {
+            let nudge_ghost = !self.view3d_on && self.tool == Tool::Coastline
+                && self.reference.as_ref().map(|r| r.visible).unwrap_or(false)
+                && !typing;
+            if nudge_ghost && nav.0 != Vec2::ZERO {
+                // nav pan is screen-space inverted; ghost moves with
+                // the arrow direction in map coords.
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let (dx, dy) = reference_nudge(
+                    nav.0.x > 0.0, nav.0.x < 0.0, nav.0.y > 0.0, nav.0.y < 0.0, shift);
+                if let Some(r) = &mut self.reference {
+                    r.centre.0 += dx; r.centre.1 += dy;
+                }
+                self.status = "Ghost nudged (arrows; Shift = coarse)".into();
+            } else if self.view3d_on {
                 if nav.0 != Vec2::ZERO {
                     self.view3d.yaw -= nav.0.x as f64 * 0.002;
                     self.view3d.pitch = (self.view3d.pitch - nav.0.y as f64 * 0.002).clamp(0.05, 1.45);
@@ -2299,6 +2454,7 @@ impl App {
             else if self.pending_scaffold { Some("unsaved-scaffold") }
             else if self.pending_open.is_some() { Some("unsaved-open") }
             else if self.confirm_close { Some("unsaved-close") }
+            else if self.pending_reference.is_some() { Some("replace-reference") }
             else if self.confirm_delete_kingdom.is_some() { Some("delete-kingdom") }
             else if self.show_help { Some("help") }
             else { None };
@@ -2329,7 +2485,7 @@ impl App {
                     ("V B C H K T F I M L R U P E G".to_string(), "Tools: Select, Kingdom, Culture, Height, Coast (create land/sea), Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome, Decor icons"),
                     ("Delete (Decor tool)".into(), "Delete selected decorative icon; right-click icon also deletes"),
                     ("D".into(), "Toggle 3D visualisation"),
-                    ("Arrows / Shift+Arrows".into(), "Pan map (orbit in 3D); Shift = faster"),
+                    ("Arrows / Shift+Arrows".into(), "Pan map (orbit in 3D); with Paint Coast + reference ghost, nudge ghost; Shift = coarse"),
                     ("+ / −".into(), "Zoom in / out"),
                     ("Space+drag / middle-drag".into(), "Pan"),
                     ("Wheel".into(), "Zoom to cursor"),
@@ -2374,6 +2530,36 @@ impl App {
                     }
                     if button_focus(ui, "Cancel", f_delete).clicked() {
                         self.confirm_delete_kingdom = None;
+                    }
+                });
+            });
+        }
+        if self.pending_reference.is_some() {
+            let old = self.reference.as_ref().map(|r| r.label.clone())
+                .unwrap_or_default();
+            let new = match &self.pending_reference {
+                Some(PendingReference::Image(p)) => p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image".into()),
+                Some(PendingReference::Template(slug)) => (*slug).into(),
+                None => String::new(),
+            };
+            modal(&ctx, "modal-replace-reference", "Replace reference ghost?", |ui| {
+                ui.label(format!(
+                    "Replace ghost '{old}' with '{new}'? Its position, scale, rotation and blend are lost. The map itself is unchanged."));
+                ui.horizontal(|ui| {
+                    if primary(ui, "Replace ghost").clicked() {
+                        match self.pending_reference.take() {
+                            Some(PendingReference::Image(p)) =>
+                                self.load_reference_image(&ctx, &p),
+                            Some(PendingReference::Template(slug)) =>
+                                self.place_reference_template(slug),
+                            None => {}
+                        }
+                    }
+                    if ui.button("Keep current").clicked() {
+                        self.pending_reference = None;
+                        self.status = "Reference kept".into();
                     }
                 });
             });
@@ -2718,9 +2904,17 @@ impl App {
                         ui.add(btn).clicked()
                     };
                     if choice(ui, "Import a doodle / heightmap",
-                              "Trace your drawing: 15-colour heightmap becomes land") {
+                              "Your drawing becomes terrain: 15-colour heightmap turns into land") {
                         self.show_welcome = false; dismiss_welcome();
                         self.import_heightmap_dialog();
+                    }
+                    ui.add_space(8.0);
+                    if choice(ui, "Trace a photo / outline",
+                              "Ghost an image or Germany/Belgium/Europe outline and paint over it (Paint Coast)") {
+                        self.show_welcome = false; dismiss_welcome();
+                        self.tool = Tool::Coastline;
+                        self.reference_scroll_pending = true;
+                        self.status = "Paint Coast: Import image or pick Germany/Belgium/Europe ghost, then paint over it — or drop an image file on the map".into();
                     }
                     ui.add_space(8.0);
                     if choice(ui, "Start blank ocean",
@@ -3067,7 +3261,7 @@ impl App {
             .max_height((avail - panel3d_h - layers_h).max(100.0));
         if self.reference_scroll_pending {
             // Ghost just placed: bring Fill/height controls into view.
-            inspector_scroll = inspector_scroll.vertical_scroll_offset(430.0);
+            inspector_scroll = inspector_scroll.vertical_scroll_offset(540.0);
             self.reference_scroll_pending = false;
         }
         inspector_scroll.show(ui, |ui| {
@@ -3202,6 +3396,45 @@ impl App {
                         }
                     }
                 });
+                if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten | CreatorMode::LassoFill) {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("HEIGHT LEVEL").color(MUTED).size(12.0).strong());
+                    for pair in MapData::HEIGHT_LEVELS.iter().enumerate()
+                        .collect::<Vec<_>>().chunks(2) {
+                        ui.horizontal(|ui| {
+                            for &(i, (name, h)) in pair {
+                                let active = self.creator_level == i;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(158.0, 20.0), Sense::click());
+                                if active || resp.hovered() {
+                                    ui.painter().rect_filled(rect, 4.0,
+                                        if active { ACTIVE_BG } else { CARD2 });
+                                }
+                                let sw = egui::Rect::from_min_size(
+                                    rect.min + Vec2::new(4.0, 3.0), Vec2::new(24.0, 14.0));
+                                ui.painter().rect_filled(sw, 3.0,
+                                    c32(crate::render::terrain_color(*h)));
+                                if active {
+                                    ui.painter().rect_stroke(sw, 3.0,
+                                        Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                                }
+                                ui.painter().text(rect.min + Vec2::new(34.0, 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    height_level_label(name, *h),
+                                    egui::FontId::proportional(12.0),
+                                    if active { TEXT } else { MUTED });
+                                if resp.clicked() { self.creator_level = i; }
+                            }
+                        });
+                    }
+                    ui.label(egui::RichText::new(
+                        "Target elevation (brush blends at edges; fill/lasso exact). Azgaar metres, depth compressed vs real ocean.")
+                        .color(MUTED).small());
+                }
+                if matches!(self.creator_mode, CreatorMode::Raise | CreatorMode::Lower) {
+                    ui.add(egui::Slider::new(&mut self.creator_amount, 1.0..=30.0)
+                        .text("Amount per stroke"));
+                }
             if self.tool == Tool::Coastline {
                 // Reference tracing (pass 36): ghost image/template
                 // to paint over; editor-only, never saved/exported.
@@ -3231,6 +3464,31 @@ impl App {
                         ui.checkbox(&mut r.move_mode, "Move (drag map)");
                     });
                     ui.add(egui::Slider::new(&mut r.opacity, 0.05..=0.95).text("Opacity"));
+                    ui.add(egui::Slider::new(&mut r.rotation_deg, -180.0..=180.0)
+                        .text("Rotation (deg)"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("-90 deg").clicked() {
+                            r.rotation_deg = (r.rotation_deg - 90.0).rem_euclid(360.0);
+                            if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
+                        }
+                        if ui.button("+90 deg").clicked() {
+                            r.rotation_deg = (r.rotation_deg + 90.0).rem_euclid(360.0);
+                            if r.rotation_deg > 180.0 { r.rotation_deg -= 360.0; }
+                        }
+                        if ui.button("Reset rotation").clicked() { r.rotation_deg = 0.0; }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Blend:").color(MUTED).small());
+                        for b in [RefBlend::Normal, RefBlend::Multiply, RefBlend::Screen] {
+                            if ui.selectable_label(r.blend == b, b.label()).clicked()
+                                && r.blend != b {
+                                r.blend = b; ref_action = Some("blend");
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new(
+                        "Move: drag with Move on, or arrow keys nudge ghost (Shift = coarse). Drop an image file on the map to trace it.")
+                        .color(MUTED).small());
                     let max_w = self.map.as_ref().map(|m| (m.width * 2.0) as f32).unwrap_or(2000.0);
                     let mut w = r.width as f32;
                     if ui.add(egui::Slider::new(&mut w, 40.0..=max_w).text("Width (map units)")).changed() {
@@ -3258,24 +3516,9 @@ impl App {
                 }
                 match ref_action {
                     Some("import") => self.import_reference_image(ui.ctx()),
-                    Some(slug @ ("germany" | "belgium" | "europe")) => {
-                        if let Some(map) = &self.map {
-                            self.reference = Some(ReferenceOverlay {
-                                label: crate::earth::region(slug)
-                                    .map(|r| r.name.into()).unwrap_or_else(|| slug.into()),
-                                kind: ReferenceKind::Template(slug),
-                                centre: (map.width / 2.0, map.height / 2.0),
-                                width: reference_fit_width(map.width, map.height,
-                                    reference_template_aspect(slug), 0.8), opacity: 0.45,
-                                visible: true, move_mode: false,
-                                aspect: reference_template_aspect(slug),
-                                texture: None,
-                            });
-                            self.reference_scroll_pending = true;
-                            self.status = format!(
-                                "{slug} ghost placed — scale/move it, paint over it, or Fill outline at picked level");
-                        }
-                    }
+                    Some(slug @ ("germany" | "belgium" | "europe")) =>
+                        self.request_reference_template(slug),
+                    Some("blend") => self.refresh_reference_texture(ui.ctx()),
                     Some("centre") => {
                         if let (Some(r), Some(map)) = (&mut self.reference, &self.map) {
                             r.centre = (map.width / 2.0, map.height / 2.0);
@@ -3348,45 +3591,6 @@ impl App {
                     });
                 }
             }
-                if matches!(self.creator_mode, CreatorMode::SetLevel | CreatorMode::Flatten | CreatorMode::LassoFill) {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("HEIGHT LEVEL").color(MUTED).size(12.0).strong());
-                    for pair in MapData::HEIGHT_LEVELS.iter().enumerate()
-                        .collect::<Vec<_>>().chunks(2) {
-                        ui.horizontal(|ui| {
-                            for &(i, (name, h)) in pair {
-                                let active = self.creator_level == i;
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(158.0, 20.0), Sense::click());
-                                if active || resp.hovered() {
-                                    ui.painter().rect_filled(rect, 4.0,
-                                        if active { ACTIVE_BG } else { CARD2 });
-                                }
-                                let sw = egui::Rect::from_min_size(
-                                    rect.min + Vec2::new(4.0, 3.0), Vec2::new(24.0, 14.0));
-                                ui.painter().rect_filled(sw, 3.0,
-                                    c32(crate::render::terrain_color(*h)));
-                                if active {
-                                    ui.painter().rect_stroke(sw, 3.0,
-                                        Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
-                                }
-                                ui.painter().text(rect.min + Vec2::new(34.0, 10.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    height_level_label(name, *h),
-                                    egui::FontId::proportional(12.0),
-                                    if active { TEXT } else { MUTED });
-                                if resp.clicked() { self.creator_level = i; }
-                            }
-                        });
-                    }
-                    ui.label(egui::RichText::new(
-                        "Target elevation (brush blends at edges; fill/lasso exact). Azgaar metres, depth compressed vs real ocean.")
-                        .color(MUTED).small());
-                }
-                if matches!(self.creator_mode, CreatorMode::Raise | CreatorMode::Lower) {
-                    ui.add(egui::Slider::new(&mut self.creator_amount, 1.0..=30.0)
-                        .text("Amount per stroke"));
-                }
             }
             if self.tool == Tool::Measure {
                 ui.label("Click points on the map. Esc clears.");
@@ -5963,8 +6167,8 @@ impl App {
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
         let garamond = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("garamond".into()));
-        // Reference tracing ghost (pass 36): under the stroke
-        // preview so painting over it stays visible.
+        // Reference tracing ghost (pass 36; rotation/blend 37):
+        // under the stroke preview so painting over it stays visible.
         if let Some(r) = &self.reference {
             if r.visible {
                 let alpha = (r.opacity.clamp(0.0, 1.0) * 255.0) as u8;
@@ -5972,28 +6176,51 @@ impl App {
                     ReferenceKind::Image => {
                         if let Some(tex) = &r.texture {
                             let h = r.width / r.aspect.max(0.01);
-                            let rect = egui::Rect::from_min_max(
-                                to_screen(r.centre.0 - r.width / 2.0,
-                                          r.centre.1 - h / 2.0),
-                                to_screen(r.centre.0 + r.width / 2.0,
-                                          r.centre.1 + h / 2.0));
-                            painter.image(tex.id(), rect,
-                                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, alpha));
-                            painter.rect_stroke(rect, 0.0,
-                                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255,255,255,alpha)),
-                                egui::StrokeKind::Inside);
+                            let corners = [
+                                (r.centre.0 - r.width / 2.0, r.centre.1 - h / 2.0),
+                                (r.centre.0 + r.width / 2.0, r.centre.1 - h / 2.0),
+                                (r.centre.0 + r.width / 2.0, r.centre.1 + h / 2.0),
+                                (r.centre.0 - r.width / 2.0, r.centre.1 + h / 2.0)];
+                            let uvs = [Pos2::ZERO, Pos2::new(1.0, 0.0),
+                                       Pos2::new(1.0, 1.0), Pos2::new(0.0, 1.0)];
+                            let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                            let mut mesh = egui::Mesh::with_texture(tex.id());
+                            for (c, uv) in corners.iter().zip(uvs) {
+                                let rc = rotate_point(*c, r.centre, r.rotation_deg);
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: to_screen(rc.0, rc.1), uv, color: tint });
+                            }
+                            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                            painter.add(egui::Shape::mesh(mesh));
+                            let mut outline: Vec<Pos2> = corners.iter()
+                                .map(|c| { let rc = rotate_point(*c, r.centre, r.rotation_deg);
+                                           to_screen(rc.0, rc.1) }).collect();
+                            outline.push(outline[0]);
+                            painter.add(egui::Shape::line(outline, Stroke::new(1.2,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, alpha))));
                         }
                     }
                     ReferenceKind::Template(slug) => {
                         if let Some(region) = crate::earth::region(slug) {
                             let polys = reference_template_polys(slug, r.centre, r.width);
-                            let fill = Color32::from_rgba_unmultiplied(255, 210, 90, alpha);
-                            let edge = Color32::from_rgba_unmultiplied(255, 240, 200, alpha.saturating_add(60));
+                            // Blend (pass 37): Multiply = dark ink only,
+                            // Screen = bright fill, Normal = amber ghost.
+                            let (fill, edge) = match r.blend {
+                                RefBlend::Normal => (
+                                    Color32::from_rgba_unmultiplied(255, 210, 90, alpha),
+                                    Color32::from_rgba_unmultiplied(255, 240, 200, alpha.saturating_add(60))),
+                                RefBlend::Multiply => (
+                                    Color32::from_rgba_unmultiplied(40, 30, 10, alpha / 3),
+                                    Color32::from_rgba_unmultiplied(20, 15, 5, alpha.saturating_add(80))),
+                                RefBlend::Screen => (
+                                    Color32::from_rgba_unmultiplied(255, 255, 240, alpha),
+                                    Color32::WHITE),
+                            };
                             for (poly, (_, tri_idx)) in polys.iter()
                                 .zip(crate::earth::region_tris(region).iter()) {
                                 let pts: Vec<Pos2> = poly.iter()
-                                    .map(|&(x, y)| to_screen(x, y)).collect();
+                                    .map(|&pt| { let rc = rotate_point(pt, r.centre, r.rotation_deg);
+                                                 to_screen(rc.0, rc.1) }).collect();
                                 let mut mesh = egui::Mesh::default();
                                 for tri in tri_idx {
                                     if tri.iter().any(|&i| i >= pts.len()) { continue; }
@@ -6014,8 +6241,10 @@ impl App {
                     }
                 }
                 let h = r.width / r.aspect.max(0.01);
+                let label_pt = rotate_point(
+                    (r.centre.0, r.centre.1 - h / 2.0), r.centre, r.rotation_deg);
                 painter.text(
-                    to_screen(r.centre.0, r.centre.1 - h / 2.0) + Vec2::new(0.0, -8.0),
+                    to_screen(label_pt.0, label_pt.1) + Vec2::new(0.0, -8.0),
                     egui::Align2::CENTER_BOTTOM,
                     format!("reference: {} (not saved)", r.label),
                     egui::FontId::proportional(12.0),
@@ -6729,6 +6958,7 @@ mod tests {
             centre: (480.0, 600.0), width: 650.0, opacity: 0.45,
             visible: true, move_mode: false,
             aspect: reference_template_aspect("germany"), texture: None,
+            rotation_deg: 0.0, blend: RefBlend::Normal, source: None,
         });
         app.creator_level = 4; // Plains 196 m
         app.fill_reference_outline();
@@ -6779,6 +7009,37 @@ mod tests {
     /// Esc closes exactly one layer, delete-kingdom initial focus
     /// lands on Cancel (Enter keeps the kingdom), Tab stays in
     /// the modal, ? toggles help open and closed.
+    #[test]
+    fn reference_rotation_blend_nudge_and_replace_confirm() {
+        // Rotation: 90° about centre maps east -> south (y down).
+        let p = rotate_point((600.0, 500.0), (500.0, 500.0), 90.0);
+        assert!((p.0 - 500.0).abs() < 1e-6 && (p.1 - 600.0).abs() < 1e-6, "{p:?}");
+        let p0 = rotate_point((600.0, 500.0), (500.0, 500.0), 0.0);
+        assert_eq!(p0, (600.0, 500.0));
+        // Blend: white paper clears under Multiply, black clears
+        // under Screen, ink/bright survive.
+        let px = [255, 255, 255, 255, 0, 0, 0, 255];
+        let m = blend_rgba(&px, RefBlend::Multiply);
+        assert_eq!(m[3], 0); assert_eq!(m[7], 255);
+        let sc = blend_rgba(&px, RefBlend::Screen);
+        assert_eq!(sc[3], 255); assert_eq!(sc[7], 0);
+        assert_eq!(blend_rgba(&px, RefBlend::Normal), px);
+        // Nudge directions + coarse.
+        assert_eq!(reference_nudge(true, false, false, false, false), (-2.0, 0.0));
+        assert_eq!(reference_nudge(false, false, false, true, true), (0.0, 20.0));
+        // Replace confirm: requesting a template over an existing
+        // ghost parks it instead of silently replacing.
+        let mut app = App::new(None);
+        app.place_reference_template("germany");
+        assert!(app.reference.is_some());
+        app.request_reference_template("belgium");
+        assert!(matches!(app.pending_reference,
+            Some(PendingReference::Template("belgium"))));
+        assert_eq!(app.reference.as_ref().unwrap().label, "Germany");
+        app.pending_reference = None; // Keep current
+        assert_eq!(app.reference.as_ref().unwrap().label, "Germany");
+    }
+
     #[test]
     fn synthetic_keyboard_and_modal_focus() {
         let ctx = egui::Context::default();

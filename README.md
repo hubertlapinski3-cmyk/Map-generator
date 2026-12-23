@@ -30,7 +30,27 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.36, pass 36 — reference tracing in Paint Coast: import a photo/doodle (PNG/JPG/WebP) or ghost Germany/Belgium/Europe outlines, opacity/scale/move, paint over it or snap-fill the outline at the picked height level, remove reference (editor-only, never saved/exported); height levels labelled in Azgaar metres/depth (Plains 196 m, Ocean 75 m deep); pass 35 — outsider remainder: deterministic parser
+## First map in 2 minutes
+
+1. Launch → **Start blank ocean** (defaults are fine) — Paint Coast is
+   already selected at Plains level. Draw: land appears, coastlines
+   rebuild on release. Pick other height levels (metres/depth shown)
+   for hills, mountains, shallow seas; Erase to sea undoes land.
+2. Or **Trace a photo / outline**: drop a doodle photo on the map (or
+   pick the Germany/Belgium/Europe ghost), scale/move/rotate it,
+   Multiply blend makes the paper vanish, then paint over it — or
+   Fill outline at the picked level in one click.
+3. Or **Import a doodle / heightmap**: your drawing becomes terrain.
+4. Then Paint Kingdom → Place Towns → Edit Rivers/Routes →
+   Paint Culture/Biome. Save stays Azgaar-compatible.
+
+![Paint Coast creator](docs/gui-coast.png)
+
+![Reference tracing ghost](docs/gui-reference.png)
+
+![Welcome: doodle, trace, blank ocean, ARE](docs/gui-welcome.png)
+
+Working now (v0.37, pass 37 — reference polish: EXIF auto-orient for phone doodle photos, blend modes (Normal / Multiply paper-clear / Screen black-clear), rotation slider + ±90°, drag-drop an image onto the map to trace it (PNG traces in Paint Coast, heightmap elsewhere), arrow-key ghost nudge (Shift coarse), replace-ghost confirmation, height-level picker moved above reference tracing, welcome "Trace a photo / outline" entry; pass 36 — reference tracing in Paint Coast: import a photo/doodle (PNG/JPG/WebP) or ghost Germany/Belgium/Europe outlines, opacity/scale/move, paint over it or snap-fill the outline at the picked height level, remove reference (editor-only, never saved/exported); height levels labelled in Azgaar metres/depth (Plains 196 m, Ocean 75 m deep); pass 35 — outsider remainder: deterministic parser
 mutation fuzz (2,400 seeded corruptions, never panic) + synthetic Azgaar
 variant corpus (BOM/CRLF/unknown fields preserved/hostile headers),
 shareable map bundle zip (`.map` + decor sidecar + README, GUI menu +
@@ -172,7 +192,7 @@ app.rs; pass 34 — Azgaar States Overview fix: new kingdoms save complete econo
 | Kingdoms / provinces / cultures / biomes | ✅ paint, fill, create, delete, forms/types/expansionism, exact-hex colours |
 | Towns | ✅ add/move/delete, population, capital, group, notes |
 | Rivers / routes | ✅ create by waypoints/points, edit course, delete cascade, groups, discharge width |
-| Heightmap / creator | ✅ blank ocean (size/name/km-per-px), Paint Coast levels deep-ocean→peaks in metres/depth + raise/lower/smooth/flatten/lasso/erase with pack rebuild, reference tracing (image or Germany/Belgium/Europe ghost, opacity/scale/move/fill-outline/remove), sculpt (coastline locked), 15-colour doodle import/scaffold |
+| Heightmap / creator | ✅ blank ocean (size/name/km-per-px), Paint Coast levels deep-ocean→peaks in metres/depth + raise/lower/smooth/flatten/lasso/erase with pack rebuild, reference tracing (image EXIF-oriented or Germany/Belgium/Europe ghost, opacity/scale/move/rotate/blend/arrow-nudge/fill-outline/remove, drag-drop to trace, replace confirm), sculpt (coastline locked), 15-colour doodle import/scaffold |
 | World climate / coordinates | ✅ temps, precipitation, winds, lat/lon frame, optional recompute |
 | Transform | ✅ flip/rotate exact remap; ✅ submap crop + canvas resample (pass 19) |
 | Labels / names | ✅ declutter, per-group style saved to `.map`, culture-flavoured name generator, undoable title rename |
