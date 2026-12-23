@@ -5679,7 +5679,7 @@ mod tests {
         let map = MapData::load(&path).unwrap();
         let mut layers = crate::render::Layers::default();
         layers.legend = true;
-        layers.label_style = self.label_style;
+        layers.label_style = map.label_style;
         let full = map.export_svg_layers(layers);
         assert!(full.contains(">A<") || full.contains("A</text>"), "kingdom legend/label present");
         layers.rivers = false;
