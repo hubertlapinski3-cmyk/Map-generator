@@ -1148,6 +1148,7 @@ impl MapData {
     }
 
     pub fn add_burg(&mut self, x: f64, y: f64, name: String) -> Option<u32> {
+        if self.name_taken("town", &name, 0) { return None; }
         let cell = self.nearest_land_cell(x, y)?;
         let c = &self.cells[cell];
         if (c.x - x).powi(2) + (c.y - y).powi(2) > (self.spacing * 2.5).powi(2) {
@@ -1419,6 +1420,7 @@ impl MapData {
     /// Create a kingdom, optionally seeded by painting a disc at (x,y).
     /// Capital: largest town inside the new territory, if any.
     pub fn create_state(&mut self, name: String, color: [u8; 3], seed: Option<(f64, f64, f64)>) -> u32 {
+        if self.name_taken("kingdom", &name, 0) { return 0; }
         let id = self.states.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         self.states.push(State { id, name: name.clone(), full_name: name, form_name: "Kingdom".into(), color, capital_burg: 0, removed: false, note: String::new() });
         if let Some((x, y, r)) = seed {
@@ -1490,15 +1492,17 @@ impl MapData {
     /// Paint province: only inside the province's own kingdom (Azgaar
     /// provinces never cross state borders). id 0 erases.
     pub fn paint_province(&mut self, x: f64, y: f64, radius: f64, province_id: u32) -> usize {
-        // Target 0 is not an eraser (deleting a province clears it);
-        // refusing avoids silent cross-kingdom erasure.
-        if province_id == 0 || !self.province_is_active(province_id) { return 0; }
-        let owner = self.provinces.iter().find(|p| p.id == province_id).map(|p| p.state).unwrap_or(0);
-        if owner == 0 || !self.state_is_active(owner) { return 0; }
+        // province_id 0 is the eraser: clears province assignment in
+        // the brush (any kingdom; the province record itself survives).
+        if province_id != 0 && !self.province_is_active(province_id) { return 0; }
+        let owner = if province_id == 0 { 0 } else {
+            self.provinces.iter().find(|p| p.id == province_id).map(|p| p.state).unwrap_or(0)
+        };
+        if province_id != 0 && (owner == 0 || !self.state_is_active(owner)) { return 0; }
         let mut changed = 0;
         for cell in &mut self.cells {
             if cell.is_land() && cell.province != province_id
-                && (cell.state == owner)
+                && (province_id == 0 || cell.state == owner)
                 && (cell.x - x).powi(2) + (cell.y - y).powi(2) <= radius * radius {
                 cell.province = province_id;
                 changed += 1;
@@ -1507,7 +1511,7 @@ impl MapData {
         changed
     }
     pub fn create_province(&mut self, name: String, color: [u8; 3], state: u32) -> u32 {
-        if state == 0 || !self.state_is_active(state) { return 0; }
+        if state == 0 || !self.state_is_active(state) || self.name_taken("province", &name, 0) { return 0; }
         let id = self.provinces.iter().map(|p| p.id).max().unwrap_or(0) + 1;
         self.provinces.push(Province { id, name, color, state, removed: false });
         id
@@ -1537,6 +1541,10 @@ impl MapData {
     /// render as ocean and fail integrity), so there is no erase-to-0;
     /// paint another biome instead.
     pub fn paint_biome(&mut self, x: f64, y: f64, radius: f64, biome_id: u32) -> usize {
+        // biome_id 0 is the eraser: land cannot be Marine, so erase
+        // resets to the default land biome (Temperate deciduous if
+        // present, else the first land biome).
+        let biome_id = if biome_id == 0 { self.default_land_biome() } else { biome_id };
         if biome_id == 0 || !self.biomes.iter().any(|b| b.id == biome_id) { return 0; }
         let mut changed = 0;
         for cell in &mut self.cells {
@@ -1572,6 +1580,28 @@ impl MapData {
             if let Some(&h) = self.grid_heights.get(cell.grid) { cell.height = h; }
         }
         (changed, clamped)
+    }
+
+    pub fn default_land_biome(&self) -> u32 {
+        self.biomes.iter().find(|b| b.name.to_lowercase().contains("temperate deciduous"))
+            .or_else(|| self.biomes.iter().find(|b| b.id != 0))
+            .map(|b| b.id).unwrap_or(0)
+    }
+    /// Duplicate-name guard (case/space-insensitive) within one kind:
+    /// "kingdom" | "town" | "province" | "culture" | "river" | "route".
+    pub fn name_taken(&self, kind: &str, name: &str, exclude_id: u32) -> bool {
+        let norm = name.trim().to_lowercase();
+        if norm.is_empty() { return false; }
+        let hit = |id: u32, n: &str| id != exclude_id && n.trim().to_lowercase() == norm;
+        match kind {
+            "kingdom" => self.active_states().any(|s| hit(s.id, &s.name)),
+            "town" => self.active_burgs().any(|b| hit(b.id, &b.name)),
+            "province" => self.active_provinces().any(|p| hit(p.id, &p.name)),
+            "culture" => self.active_cultures().any(|c| hit(c.id, &c.name)),
+            "river" => self.active_rivers().any(|r| hit(r.id, &r.name)),
+            "route" => self.active_routes().any(|r| hit(r.id, &r.name)),
+            _ => false,
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -1613,6 +1643,23 @@ impl MapData {
         out.push_str(&format!("Cultures: {}\n", self.active_cultures().count()));
         out.push_str(&format!("Rivers: {}\n", self.active_rivers().count()));
         out.push_str(&format!("Routes: {}\n", self.active_routes().count()));
+        out.push_str(&format!("Provinces: {}\n", self.active_provinces().count()));
+        for p in self.active_provinces() {
+            let cells = self.cells.iter().filter(|c| c.province == p.id).count();
+            let owner = self.states.iter().find(|s| s.id == p.state).map(|s| s.name.as_str()).unwrap_or("-");
+            out.push_str(&format!("  province {} (in {}) — {} cells\n", p.name, owner, cells));
+        }
+        let biome_cells: Vec<String> = self.biomes.iter().filter(|b| b.id != 0)
+            .map(|b| (b, self.cells.iter().filter(|c| c.is_land() && c.biome == b.id).count()))
+            .filter(|(_, n)| *n > 0)
+            .map(|(b, n)| format!("{} {}", b.name, n)).collect();
+        out.push_str(&format!("Biomes (land cells): {}\n", biome_cells.join(", ")));
+        let kingdom_notes: Vec<&str> = self.active_states().filter(|s| !s.note.trim().is_empty())
+            .map(|s| s.name.as_str()).collect();
+        let town_notes: Vec<&str> = self.active_burgs().filter(|b| !b.note.trim().is_empty())
+            .map(|b| b.name.as_str()).collect();
+        out.push_str(&format!("Notes: kingdoms [{}], towns [{}]\n",
+            kingdom_notes.join(", "), town_notes.join(", ")));
         out
     }
 }
@@ -1717,6 +1764,221 @@ impl HeightmapImage {
             self.band_counts.iter().filter(|&&c| c > 0).count(),
             self.land_fraction() * 100.0)
     }
+}
+
+/// Blank-world scaffold: build a minimal Azgaar-compatible `.map`
+/// from an imported heightmap — terrain only, no kingdoms/towns/
+/// rivers yet (generator stays later; this is the editor's canvas).
+/// Settings/biome/style records are templated from the bundled ARE
+/// sample; every entity/data record is rebuilt blank. Canvas is the
+/// ARE 960x1440 portrait (heightmap stretched to fit).
+impl MapData {
+    pub fn from_heightmap(img: &HeightmapImage, name: &str) -> Result<MapData> {
+        if img.land_fraction() <= 0.0 {
+            return Err(MapError::Format("heightmap has no land bands — nothing to build".into()));
+        }
+        let template = include_str!("../assets/ARE.map");
+        let mut lines: Vec<String> = template.lines().map(|l| l.to_string()).collect();
+        let grid_line = lines.iter().position(|l| l.starts_with("{\"spacing\""))
+            .ok_or_else(|| MapError::Format("template grid record missing".into()))?;
+        let (width, height, spacing) = (960.0f64, 1440.0f64, 11.76f64);
+        let cells_x = (width / spacing).round() as usize;
+        let cells_y = (height / spacing).round() as usize;
+        // Deterministic jitter (xorshift seeded by image content).
+        let mut rng: u64 = img.heights.iter().fold(0x9e3779b97f4a7c15u64, |a, h| {
+            a ^ ((*h as u64).wrapping_mul(0x100000001b3)).rotate_left(7)
+        }) | 1;
+        let mut next = move || {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(cells_x * cells_y);
+        for row in 0..cells_y {
+            for col in 0..cells_x {
+                let x = ((col as f64 + 0.5) * spacing + (next() - 0.5) * spacing * 0.9)
+                    .clamp(1.0, width - 1.0);
+                let y = ((row as f64 + 0.5) * spacing + (next() - 0.5) * spacing * 0.9)
+                    .clamp(1.0, height - 1.0);
+                points.push(((x * 100.0).round() / 100.0, (y * 100.0).round() / 100.0));
+            }
+        }
+        let mut boundary: Vec<(f64, f64)> = Vec::new();
+        let step = spacing * 2.0;
+        let mut bx = 0.0;
+        while bx <= width { boundary.push((bx, -spacing)); boundary.push((bx, height + spacing)); bx += step; }
+        let mut by = 0.0;
+        while by <= height { boundary.push((-spacing, by)); boundary.push((width + spacing, by)); by += step; }
+        let heights: Vec<f64> = points.iter()
+            .map(|&(x, y)| img.sample(x / width, y / height)).collect();
+        let (neigh, border, _) = voronoi_neighbors(&points, &boundary);
+        // Coast type: land coast = 1, inland = 0, water = -distance
+        // to land (BFS over grid neighbours), matching ARE's records.
+        let n = points.len();
+        let mut types = vec![0i64; n];
+        let mut dist = vec![usize::MAX; n];
+        let mut queue: std::collections::VecDeque<usize> = Default::default();
+        for i in 0..n {
+            if heights[i] >= SEA_LEVEL {
+                dist[i] = 0;
+                if neigh[i].iter().any(|&j| heights[j] < SEA_LEVEL) { types[i] = 1; }
+                queue.push_back(i);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for &v in &neigh[u] {
+                if dist[v] == usize::MAX {
+                    dist[v] = dist[u] + 1;
+                    if heights[v] < SEA_LEVEL { types[v] = -(dist[v] as i64); }
+                    queue.push_back(v);
+                }
+            }
+        }
+        // Features: connected land / water components.
+        let mut feature_of = vec![0u32; n];
+        let mut features: Vec<Value> = vec![Value::from(0)];
+        for i in 0..n {
+            if feature_of[i] != 0 { continue; }
+            let land = heights[i] >= SEA_LEVEL;
+            let id = features.len() as u32;
+            let mut stack = vec![i];
+            feature_of[i] = id;
+            let mut cells = 0usize;
+            let mut touches_border = false;
+            while let Some(u) = stack.pop() {
+                cells += 1;
+                if border[u] { touches_border = true; }
+                for &v in &neigh[u] {
+                    if feature_of[v] == 0 && (heights[v] >= SEA_LEVEL) == land {
+                        feature_of[v] = id;
+                        stack.push(v);
+                    }
+                }
+            }
+            let (ftype, subtype) = if land { ("landmass", "continent") }
+                else if touches_border { ("ocean", "ocean") } else { ("lake", "freshwater") };
+            features.push(serde_json::json!({
+                "i": id, "type": ftype, "land": land, "border": touches_border,
+                "cells": cells, "firstCell": 0, "vertices": [], "area": 0,
+                "shoreline": [], "height": if land { 30 } else { 0 },
+                "tags": [], "subtype": subtype,
+                "name": format!("{} {}", if land { "Landmass" } else if ftype == "lake" { "Lake" } else { "Ocean" }, id)
+            }));
+        }
+        // Pack reconstruction (same rules as parse) to size pack arrays
+        // and fill feature pack-cell counts / firstCell.
+        let split2 = spacing * spacing;
+        let mut pack_grid: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let (h, t) = (heights[i], types[i] as f64);
+            if h < SEA_LEVEL && t != -1.0 && t != -2.0 { continue; }
+            if t == -2.0 {
+                let is_lake = features.get(feature_of[i] as usize)
+                    .and_then(|f| f["type"].as_str()) == Some("lake");
+                if i % 4 == 0 || is_lake { continue; }
+            }
+            pack_grid.push(i);
+            if (t == 1.0 || t == -1.0) && !border[i] {
+                for &e in &neigh[i] {
+                    if i > e || types[e] as f64 != t { continue; }
+                    let (x, y) = points[i];
+                    let (ex, ey) = points[e];
+                    if (y - ey).powi(2) + (x - ex).powi(2) < split2 { continue; }
+                    pack_grid.push(i);
+                }
+            }
+        }
+        let pack_n = pack_grid.len();
+        for (pi, &gi) in pack_grid.iter().enumerate() {
+            let fid = feature_of[gi] as usize;
+            if let Some(f) = features.get_mut(fid) {
+                if f["firstCell"].as_u64() == Some(0) && pi > 0 {
+                    // keep 0 only for the feature owning pack cell 0
+                }
+                let cur = f["packCells"].as_u64().unwrap_or(0);
+                if cur == 0 { f["firstCell"] = Value::from(pi); }
+                f["packCells"] = Value::from(cur + 1);
+            }
+        }
+        for f in features.iter_mut().skip(1) {
+            if let Some(o) = f.as_object_mut() {
+                let pc = o.remove("packCells").and_then(|v| v.as_u64()).unwrap_or(0);
+                o.insert("cells".into(), Value::from(pc));
+            }
+        }
+        let csv = |vals: &[String]| vals.join(",");
+        let zeros = |len: usize| vec!["0".to_string(); len].join(",");
+        let seed = format!("{}", rng_seed(img));
+        let world_name = if name.trim().is_empty() { "New World" } else { name.trim() };
+        lines[0] = format!("1.162.0|File can be loaded in azgaar.github.io/Fantasy-Map-Generator|2026-12-23|{seed}|960|1440|{seed}");
+        let mut settings: Value = serde_json::from_str(&lines[1])?;
+        settings["seed"] = Value::String(seed.clone());
+        settings["graph"]["width"] = Value::from(960);
+        settings["graph"]["height"] = Value::from(1440);
+        settings["graph"]["points"] = Value::from(n);
+        settings["lore"]["name"] = Value::String(world_name.to_string());
+        settings["lore"]["description"] = Value::String(
+            "Blank world scaffolded in FantasyGenerator from a heightmap.".into());
+        lines[1] = settings.to_string();
+        let at = |lines: &mut Vec<String>, off: usize, val: String| {
+            if grid_line + off < lines.len() { lines[grid_line + off] = val; }
+        };
+        // Parser (and Azgaar) find the grid record by its {"spacing" prefix.
+        at(&mut lines, 0, format!(
+            "{{\"spacing\":{spacing},\"cellsX\":{cells_x},\"cellsY\":{cells_y},\"boundary\":{},\"points\":{},\"features\":{}}}",
+            serde_json::to_string(&boundary).unwrap(),
+            serde_json::to_string(&points).unwrap(),
+            serde_json::to_string(&features).unwrap()));
+        at(&mut lines, 1, csv(&heights.iter().map(|h| format!("{}", *h as i64)).collect::<Vec<_>>()));
+        at(&mut lines, 2, vec!["4".to_string(); n].join(",")); // precipitation default
+        at(&mut lines, 3, csv(&feature_of.iter().map(|f| f.to_string()).collect::<Vec<_>>()));
+        at(&mut lines, 4, csv(&types.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
+        at(&mut lines, 5, csv(&points.iter().map(|&(_, y)| {
+            format!("{}", (18.0 - y / height * 10.0).round() as i64)
+        }).collect::<Vec<_>>())); // temperature by latitude
+        // Features record (+6) mirrors grid features.
+        let features_json = serde_json::from_str::<Value>(&lines[grid_line])
+            .map(|g| g["features"].to_string()).unwrap_or_else(|_| "[0]".into());
+        at(&mut lines, 6, features_json);
+        // Blank entities: Wildlands culture, Neutrals state, no burgs.
+        let first_of = |off: usize| -> String {
+            serde_json::from_str::<Value>(&lines[grid_line + off])
+                .ok().and_then(|v| v.as_array().and_then(|a| a.first().cloned()))
+                .map(|v| format!("[{v}]")).unwrap_or_else(|| "[0]".into())
+        };
+        let wildlands = first_of(7);
+        let neutrals = first_of(8);
+        let no_religion = first_of(23);
+        at(&mut lines, 7, wildlands);
+        at(&mut lines, 8, neutrals);
+        at(&mut lines, 9, "[0]".into());
+        // Pack arrays: biome land=default(6)/sea=0, everything else 0.
+        let biome: Vec<String> = pack_grid.iter()
+            .map(|&gi| if heights[gi] >= SEA_LEVEL { "6".into() } else { "0".into() }).collect();
+        at(&mut lines, 10, csv(&biome));
+        for off in [11usize, 12, 13, 14, 15, 16, 18, 19, 20, 21, 34] {
+            at(&mut lines, off, zeros(pack_n));
+        }
+        at(&mut lines, 38, vec!["1".to_string(); pack_n].join(","));
+        at(&mut lines, 23, no_religion);
+        at(&mut lines, 24, "[0]".into()); // provinces
+        at(&mut lines, 26, "[]".into());  // rivers
+        at(&mut lines, 29, "[]".into());  // markers
+        at(&mut lines, 30, "{}".into());  // route links
+        at(&mut lines, 31, "[]".into());  // routes
+        at(&mut lines, 32, "[]".into());  // zones
+        at(&mut lines, 33, "[]".into());
+        at(&mut lines, 36, "[]".into());  // markets
+        at(&mut lines, 37, "[]".into());  // deals
+        at(&mut lines, 40, "[]".into());  // rulers
+        at(&mut lines, 43, "[]".into());  // relief icons
+        MapData::parse(&lines.join("\r\n"))
+    }
+}
+
+fn rng_seed(img: &HeightmapImage) -> u64 {
+    img.heights.iter().fold(1469598103934665603u64, |a, h| {
+        (a ^ (*h as u64)).wrapping_mul(1099511628211)
+    }) % 1_000_000_000
 }
 
 #[derive(Clone)]
@@ -2132,7 +2394,14 @@ mod tests {
         // Biome paint: land biome ok, marine refused.
         let desert = map.biomes.iter().find(|b| b.name.contains("desert")).unwrap().id;
         assert!(map.paint_biome(aa.x, aa.y, 30.0, desert) > 0);
-        assert_eq!(map.paint_biome(aa.x, aa.y, 30.0, 0), 0);
+        // Biome erase (0) resets to default land biome, never Marine.
+        assert!(map.paint_biome(aa.x, aa.y, 30.0, 0) > 0);
+        assert!(map.cells.iter().filter(|c| c.is_land()).all(|c| c.biome != 0));
+        assert!(map.paint_biome(aa.x, aa.y, 30.0, desert) > 0);
+        // Province erase (0) clears assignment, record survives.
+        assert!(map.paint_province(aa.x, aa.y, 15.0, 0) > 0);
+        assert!(map.cells.iter().any(|c| c.province == pid));
+        assert!(map.paint_province(aa.x, aa.y, 40.0, pid) > 0);
         // Notes on kingdom + town.
         map.states.iter_mut().find(|s| s.id == state).unwrap().note = "Old kingdom.".into();
         map.burgs.iter_mut().find(|b| b.id == aa.id).unwrap().note = "River port.".into();
@@ -2252,6 +2521,47 @@ mod tests {
         let re = MapData::load(&out).unwrap();
         assert_eq!(re.burgs.iter().find(|b| b.id == tid).unwrap().note, "Has a note.");
         assert!(re.integrity_error().is_none());
+    }
+
+
+    #[test]
+    fn duplicate_name_guard_and_scaffold() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        assert_eq!(map.create_state("a".into(), [1,2,3], None), 0); // dup kingdom
+        let aa_state = map.active_states().next().unwrap().id;
+        assert_eq!(map.create_province("New".into(), [1,2,3], aa_state) > 0, true);
+        assert_eq!(map.create_province(" new ".into(), [1,2,3], aa_state), 0);
+        let aa = map.capitals()[0].clone();
+        assert!(map.add_burg(aa.x, aa.y, aa.name.clone()).is_none());
+        assert!(map.name_taken("town", &aa.name.to_lowercase(), 0));
+        assert!(!map.name_taken("town", &aa.name, aa.id));
+        // Scaffold: synthetic heightmap -> blank world -> save -> reparse.
+        let mut img = image::GrayImage::new(80, 120);
+        for y in 0..120 { for x in 0..80 {
+            let v = if (20..60).contains(&x) && (30..90).contains(&y) { 170 } else { 10 };
+            img.put_pixel(x, y, image::Luma([v]));
+        } }
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let hm = HeightmapImage::from_png_bytes(&bytes, "doodle.png".into()).unwrap();
+        let mut world = MapData::from_heightmap(&hm, "Scaffoldia").unwrap();
+        assert_eq!(world.name, "Scaffoldia");
+        assert_eq!(world.active_states().count(), 0);
+        assert_eq!(world.active_burgs().count(), 0);
+        assert!(world.land_cells() > 100);
+        assert!(world.cells.iter().filter(|c| c.is_land()).all(|c| c.biome != 0));
+        // Editor works on the blank canvas: create + paint a kingdom.
+        let land = world.cells.iter().find(|c| c.is_land()).unwrap().clone();
+        let kid = world.create_state("First".into(), [200, 80, 80], Some((land.x, land.y, 60.0)));
+        assert!(kid > 0 && world.state_components(kid) >= 1);
+        let out = std::env::temp_dir().join("fantasy-generator-scaffold.map");
+        world.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.name, "Scaffoldia");
+        assert_eq!(re.active_states().count(), 1);
+        assert_eq!(re.cells.len(), world.cells.len());
+        assert_eq!(re.land_cells(), world.land_cells());
     }
 
     #[test]

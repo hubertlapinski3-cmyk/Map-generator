@@ -96,6 +96,8 @@ pub struct App {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     stroke_snapshot_taken: bool,
+    pending_stroke_snapshot: Option<Snapshot>,
+    pending_scaffold: bool,
     dirty: bool,
     last_paint_pos: Option<(f64, f64)>,
     search: String,
@@ -179,6 +181,8 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             stroke_snapshot_taken: false,
+            pending_stroke_snapshot: None,
+            pending_scaffold: false,
             dirty: false,
             last_paint_pos: None,
             search: String::new(),
@@ -377,6 +381,26 @@ impl App {
                 }
                 Err(e) => self.status = format!("heightmap error: {e}"),
             }
+        }
+    }
+
+    fn create_scaffold(&mut self) {
+        let Some(hm) = self.heightmap.clone() else { return };
+        let name = hm.source_name.trim_end_matches(".png").trim_end_matches(".PNG");
+        let name = if name.is_empty() { "New World" } else { name };
+        match MapData::from_heightmap(&hm, name) {
+            Ok(map) => {
+                self.status = format!("New blank world '{}' — {} land cells. Create a kingdom and paint.", map.name, map.land_cells());
+                self.map = Some(map);
+                self.path = None;
+                self.heightmap = None;
+                self.heightmap_texture = None;
+                self.show_welcome = false;
+                self.after_load();
+                self.dirty = true; // unsaved scaffold
+                self.tool = Tool::Kingdom;
+            }
+            Err(e) => self.status = format!("scaffold error: {e}"),
         }
     }
 
@@ -669,6 +693,22 @@ impl eframe::App for App {
         if keys.6 && !typing { self.search_focus = true; }
         if keys.7 && !typing { self.fit_pending = true; }
         if keys.8 {
+            // Esc cancels the topmost dialog first, then transient state.
+            if self.heightmap.is_some() {
+                self.heightmap = None;
+                self.heightmap_texture = None;
+                self.status = "Heightmap import cancelled".into();
+            } else if self.confirm_delete_kingdom.is_some() {
+                self.confirm_delete_kingdom = None;
+            } else if self.confirm_close {
+                self.confirm_close = false;
+            } else if self.pending_open.is_some() {
+                self.pending_open = None;
+            } else if self.pending_scaffold {
+                self.pending_scaffold = false;
+            } else if self.show_welcome {
+                self.show_welcome = false;
+            }
             self.show_help = false;
             self.measure.clear();
             self.search.clear();
@@ -739,6 +779,7 @@ impl eframe::App for App {
                         if ui.button("Save as…  (Ctrl+Shift+S)").clicked() { self.save_as(); ui.close(); }
                         if ui.button("Export atlas PNG  (Ctrl+E)").clicked() { self.export_png(); ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
+                        if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("Welcome / sample card").clicked() { self.show_welcome = true; ui.close(); }
                         if !self.recent.is_empty() {
                             ui.separator();
@@ -974,16 +1015,36 @@ impl eframe::App for App {
                 });
             });
         }
+        if self.pending_scaffold {
+            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+                ui.label("Save current map before creating a new one from the heightmap?");
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        self.save();
+                        if !self.dirty { self.pending_scaffold = false; self.create_scaffold(); }
+                    }
+                    if ui.button("Discard").clicked() {
+                        self.dirty = false;
+                        self.pending_scaffold = false;
+                        self.create_scaffold();
+                    }
+                    if ui.button("Cancel").clicked() { self.pending_scaffold = false; }
+                });
+            });
+        }
         if self.show_welcome && self.map.is_some() {
             let (name, kingdoms, towns, rivers) = self.map.as_ref()
                 .map(|m| (m.name.clone(), m.active_states().count(), m.active_burgs().count(), m.active_rivers().count()))
                 .unwrap_or_default();
             let is_sample = self.path.is_none();
+            let screen_w = ctx.content_rect().width();
+            let welcome_w = (screen_w - 176.0).clamp(240.0, 330.0);
+            let welcome_x = if screen_w < 900.0 { 16.0 } else { 128.0 };
             egui::Window::new("Welcome to FantasyGenerator")
                 .collapsible(false).resizable(false)
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(128.0, -62.0))
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(welcome_x, -62.0))
                 .show(&ctx, |ui| {
-                    ui.set_width(330.0);
+                    ui.set_width(welcome_w);
                     gradient_strip(ui, ui.available_width());
                     ui.label(egui::RichText::new(format!("{name} is loaded")).strong().size(18.0));
                     ui.label(egui::RichText::new(if is_sample {
@@ -1003,7 +1064,7 @@ impl eframe::App for App {
                                 });
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if pill(ui, "Start painting", true).clicked() {
                             self.tool = Tool::Kingdom;
                             self.show_welcome = false; dismiss_welcome();
@@ -1025,6 +1086,7 @@ impl eframe::App for App {
             let mut apply = false;
             let mut cancel = false;
             let mut export15 = false;
+            let mut scaffold = false;
             if self.heightmap_texture.is_none() {
                 if let Some(hm) = &self.heightmap {
                     let (w, h, rgba) = hm.preview_rgba();
@@ -1066,11 +1128,16 @@ impl eframe::App for App {
                 ui.add(egui::Slider::new(&mut self.heightmap_strength, 0.05..=1.0).text("Strength"));
                 ui.horizontal(|ui| {
                     if pill(ui, "Apply to map", true).clicked() { apply = true; }
+                    if pill(ui, "Create new map", false).clicked() { scaffold = true; }
                     if pill(ui, "Export 15-colour PNG", false).clicked() { export15 = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
             if cancel { self.heightmap = None; self.heightmap_texture = None; }
+            if scaffold {
+                if self.dirty { self.pending_scaffold = true; }
+                else { self.create_scaffold(); }
+            }
             if export15 {
                 if let Some(hm) = &self.heightmap {
                     if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"])
@@ -1301,21 +1368,28 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.new_kingdom_name).hint_text("New kingdom name").desired_width(150.0));
                     if ui.button("+ Create").clicked() {
-                        push_snapshot(&mut self.undo, &mut self.redo, map);
                         let name = if self.new_kingdom_name.trim().is_empty() {
                             "New Kingdom".to_string()
                         } else {
                             self.new_kingdom_name.trim().to_string()
                         };
-                        let palette = [[0xC2,0xA5,0xCF],[0x8F,0xC8,0x9B],[0xE0,0xB0,0x7A],[0x7A,0xB5,0xD6],[0xD6,0x7A,0x9B]];
-                        let color = palette[(map.states.len()) % palette.len()];
-                        // Empty kingdom: seeding a disc would steal land
-                        // (and maybe a capital) as a side effect.
-                        self.paint_state = map.create_state(name, color, None);
-                        self.tool = Tool::Kingdom;
-                        self.dirty = true;
-                        self.status = "Kingdom created empty — paint its territory".into();
-                        self.hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+                        if map.name_taken("kingdom", &name, 0) {
+                            self.status = format!("Kingdom '{name}' already exists — pick another name");
+                        } else {
+                            let snap = map.snapshot();
+                            let palette = [[0xC2,0xA5,0xCF],[0x8F,0xC8,0x9B],[0xE0,0xB0,0x7A],[0x7A,0xB5,0xD6],[0xD6,0x7A,0x9B]];
+                            let color = palette[(map.states.len()) % palette.len()];
+                            // Empty kingdom: seeding a disc would steal land
+                            // (and maybe a capital) as a side effect.
+                            self.paint_state = map.create_state(name, color, None);
+                            if self.paint_state != 0 {
+                                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                self.tool = Tool::Kingdom;
+                                self.dirty = true;
+                                self.status = "Kingdom created empty — paint its territory".into();
+                                self.hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+                            }
+                        }
                     }
                 });
                 ui.label("Selected kingdom name:");
@@ -1398,6 +1472,11 @@ impl App {
                     for c in &map.cells { if c.province != 0 { *m.entry(c.province).or_default() += 1; } }
                     m
                 };
+                if ui.selectable_label(self.paint_province == 0, "⌫ Erase province").clicked() {
+                    self.paint_province = 0;
+                    self.tool = Tool::Province;
+                    self.layers.provinces = true; self.preset = Preset::Custom;
+                }
                 for pr in &provinces {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -1419,23 +1498,26 @@ impl App {
                         if self.paint_state == 0 {
                             self.status = "Select a kingdom first — provinces belong to one".into();
                         } else {
-                        push_snapshot(&mut self.undo, &mut self.redo, map);
                         let name = if self.new_province_name.trim().is_empty() {
                             "New Province".to_string()
                         } else { self.new_province_name.trim().to_string() };
+                        if map.name_taken("province", &name, 0) {
+                            self.status = format!("Province '{name}' already exists — pick another name");
+                        } else {
+                        let snap = map.snapshot();
                         let palette = [[0xE0,0xB0,0x7A],[0x8F,0xC8,0x9B],[0x7A,0xB5,0xD6],[0xC2,0xA5,0xCF]];
                         let color = palette[map.provinces.len() % palette.len()];
                         let created = map.create_province(name, color, self.paint_state);
-                        if created == 0 {
-                            self.status = "Select a kingdom first — provinces belong to one".into();
-                            return;
-                        }
+                        if created != 0 {
+                            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                         self.paint_province = created;
                         self.province_hex_text = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
                         self.tool = Tool::Province;
                         self.layers.provinces = true; self.preset = Preset::Custom;
                         self.dirty = true;
                         self.status = "Province created — paint it inside its kingdom".into();
+                        }
+                        }
                         }
                     }
                 });
@@ -1479,6 +1561,16 @@ impl App {
                 ui.label(egui::RichText::new("Biome tool (E) paints land only; Marine is refused on land.").color(MUTED).small());
                 let biomes: Vec<_> = map.biomes.iter().filter(|b| b.id != 0).cloned().collect();
                 ui.horizontal_wrapped(|ui| {
+                    let erase_active = self.paint_biome == 0;
+                    let erase_btn = egui::Button::new(egui::RichText::new("⌫ Erase (reset)").size(11.0)
+                            .color(if erase_active { Color32::BLACK } else { TEXT }))
+                        .corner_radius(CornerRadius::same(14))
+                        .fill(if erase_active { ACCENT } else { CARD2 });
+                    if ui.add(erase_btn).clicked() {
+                        self.paint_biome = 0;
+                        self.tool = Tool::Biome;
+                        self.layers.biomes = true; self.preset = Preset::Custom;
+                    }
                     for b in &biomes {
                         let active = self.paint_biome == b.id;
                         let btn = egui::Button::new(egui::RichText::new(&b.name).size(11.0)
@@ -1773,6 +1865,7 @@ impl App {
         }
         if response.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
             self.stroke_snapshot_taken = false;
+            self.pending_stroke_snapshot = None; // no-op stroke: no undo entry
             self.last_paint_pos = None;
         }
 
@@ -1814,9 +1907,8 @@ impl App {
             match self.tool {
                 Tool::Kingdom | Tool::Culture | Tool::Height | Tool::Province | Tool::Biome => {
                     if (response.dragged() || response.clicked()) && !space_pan {
-                        if !self.stroke_snapshot_taken {
-                            push_snapshot_raw(&mut self.undo, &mut self.redo, map.snapshot());
-                            self.stroke_snapshot_taken = true;
+                        if !self.stroke_snapshot_taken && self.pending_stroke_snapshot.is_none() {
+                            self.pending_stroke_snapshot = Some(map.snapshot());
                         }
                         let from = self.last_paint_pos.unwrap_or((mx, my));
                         let dist = ((mx - from.0).powi(2) + (my - from.1).powi(2)).sqrt();
@@ -1835,12 +1927,16 @@ impl App {
                         }
                         self.last_paint_pos = Some((mx, my));
                         if changed == 0 {
-                            self.status = if self.tool == Tool::Province && self.paint_province == 0 {
-                                "No province selected — create/select one in the inspector".into()
-                            } else if self.tool == Tool::Province {
+                            self.status = if self.tool == Tool::Province && self.paint_province != 0 {
                                 "Province paints only inside its own kingdom".into()
                             } else { "No land cells under brush (sea?)".into() };
                         } else {
+                            if !self.stroke_snapshot_taken {
+                                if let Some(snap) = self.pending_stroke_snapshot.take() {
+                                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                }
+                                self.stroke_snapshot_taken = true;
+                            }
                             self.dirty = true;
                             self.status = format!("Edited {changed} cells — Undo available");
                         }
@@ -1901,13 +1997,16 @@ impl App {
                                 } else {
                                     self.new_town_name.trim().to_string()
                                 };
-                                self.selected_burg = map.add_burg(mx, my, name);
+                                let dup = map.name_taken("town", &name, 0);
+                                self.selected_burg = map.add_burg(mx, my, name.clone());
                                 if self.selected_burg.is_some() {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                                 }
                                 self.dirty |= self.selected_burg.is_some();
                                 self.status = if self.selected_burg.is_some() {
                                     "Town added".into()
+                                } else if dup {
+                                    format!("Town '{name}' already exists — pick another name")
                                 } else {
                                     "Too far from land — town not added".into()
                                 };
@@ -1925,12 +2024,16 @@ impl App {
                                 _ => false,
                             }
                         }) {
-                            if !self.stroke_snapshot_taken {
-                                self.undo.push(map.snapshot());
-                                self.redo.clear();
-                                self.stroke_snapshot_taken = true;
+                            if !self.stroke_snapshot_taken && self.pending_stroke_snapshot.is_none() {
+                                self.pending_stroke_snapshot = Some(map.snapshot());
                             }
                             if map.move_burg(id, mx, my) {
+                                if !self.stroke_snapshot_taken {
+                                    if let Some(snap) = self.pending_stroke_snapshot.take() {
+                                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                                    }
+                                    self.stroke_snapshot_taken = true;
+                                }
                                 self.dirty = true;
                             }
                         }
@@ -2346,7 +2449,13 @@ impl App {
             } else if commit {
                 let edit = self.label_edit.take().unwrap();
                 let name = edit.text.trim().to_string();
-                if !name.is_empty() {
+                let dup = match edit.target {
+                    LabelTarget::Burg(id) => map.name_taken("town", &name, id),
+                    LabelTarget::State(id) => map.name_taken("kingdom", &name, id),
+                };
+                if dup {
+                    self.status = format!("'{name}' already exists — rename cancelled");
+                } else if !name.is_empty() {
                     let snap = map.snapshot();
                     let changed = match edit.target {
                         LabelTarget::Burg(id) => map.burgs.iter_mut().find(|b| b.id == id && !b.removed)

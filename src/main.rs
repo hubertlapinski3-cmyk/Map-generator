@@ -26,6 +26,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
     eprintln!("  fantasy-generator --heightmap <in.png> <out.png>  quantize doodle to 15-colour Azgaar heightmap");
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
+    eprintln!("  fantasy-generator --make-pass5-test <in.map> <out.map>  province+notes+biome+delete-province (Azgaar reload test)");
+    eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name]  blank world scaffold from heightmap");
 }
 
 /// FG_WINDOW=900x650 overrides the startup size (screenshot testing).
@@ -145,6 +147,56 @@ fn main() -> ExitCode {
                 Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
+        }
+
+        Some("--make-pass5-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let capital = m.capitals().into_iter().next().cloned()
+                    .ok_or("no capital to anchor the test")?;
+                let (state, cx, cy) = (capital.state, capital.x, capital.y);
+                // Create + paint a province inside the capital's kingdom.
+                let pid = m.create_province("FG-Pass5 Province".into(), [0x7a, 0xb5, 0xd6], state);
+                if pid == 0 { return Err("province creation refused (duplicate?)".into()); }
+                let prov_cells = m.paint_province(cx, cy, 55.0, pid);
+                // Kingdom + town notes.
+                if let Some(s) = m.states.iter_mut().find(|s| s.id == state) {
+                    s.note = "FG-PASS5 kingdom note: created in FantasyGenerator.".into();
+                }
+                if let Some(b) = m.burgs.iter_mut().find(|b| b.id == capital.id) {
+                    b.note = "FG-PASS5 town note: capital of the test kingdom.".into();
+                }
+                // Paint biome cells (Hot desert if present) offset from capital.
+                let desert = m.biomes.iter().find(|b| b.name.to_lowercase().contains("hot desert"))
+                    .map(|b| b.id).unwrap_or_else(|| m.default_land_biome());
+                let biome_cells = m.paint_biome(cx + 70.0, cy + 40.0, 45.0, desert);
+                // Create, paint, then delete a second province.
+                let doomed = m.create_province("FG-Pass5 Doomed".into(), [0xd6, 0x7a, 0x9b], state);
+                let doomed_cells = if doomed > 0 { m.paint_province(cx - 70.0, cy - 40.0, 40.0, doomed) } else { 0 };
+                let deleted = doomed > 0 && m.delete_province(doomed);
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("province FG-Pass5 Province painted {prov_cells} cells in kingdom {}, notes on kingdom+{}, biome painted {biome_cells} cells, doomed province {doomed_cells} cells deleted={deleted}, saved {out}",
+                    m.states.iter().find(|s| s.id == state).map(|s| s.name.clone()).unwrap_or_default(), capital.name))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--new-from-heightmap") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            let name = args.get(3).map(|s| s.as_str()).unwrap_or("New World");
+            let run = || -> Result<String, String> {
+                let hm = map::HeightmapImage::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let world = map::MapData::from_heightmap(&hm, name).map_err(|e| e.to_string())?;
+                world.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                Ok(format!("{}; scaffolded '{}': {} pack cells, {} land, saved {out}",
+                    hm.summary(), world.name, world.cells.len(), world.land_cells()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }
         Some("--heightmap") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else { print_usage(); return ExitCode::FAILURE; };
