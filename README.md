@@ -1,6 +1,11 @@
 # FantasyGenerator
 
-Hubert's own fantasy map app — pure Rust + egui, ARE-first.
+**The fantasy map editor with honest scale.**
+
+Hubert's own fantasy map app — pure Rust + egui, ARE-first. An editor
+first (create from blank ocean or a doodle, paint kingdoms/towns/rivers),
+not a one-click generator: its promise is Azgaar-compatible worlds whose
+size, climate and distances you can actually trust.
 
 A clean-room alternative to Azgaar's Fantasy Map Generator, built around
 how ARE was actually made: doodle → heightmap → climate → rivers →
@@ -25,7 +30,13 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.34, pass 34 — Azgaar States Overview fix: new kingdoms save complete economy/meaning/coa records (salesTax crash), lasso fill + erase-to-sea creator modes, after-paint next-steps + whole-map climate/biome recompute prompt; pass 33 — creator: blank-ocean maps + Paint Coast height-level brush (deep ocean→peaks, raise/lower/smooth/flatten, coastline rebuild preserving entities), guided first run (doodle / blank ocean / ARE), label density tiers, dark tool rail; Germany built from scratch as the creator test (`--make-germany-test`, docs/germany-from-scratch.png); pass 32: icons + country compare):
+Working now (v0.35, pass 35 — outsider remainder: deterministic parser
+mutation fuzz (2,400 seeded corruptions, never panic) + synthetic Azgaar
+variant corpus (BOM/CRLF/unknown fields preserved/hostile headers),
+shareable map bundle zip (`.map` + decor sidecar + README, GUI menu +
+`--export-bundle`) so sharing never silently drops decorative icons,
+"editor with honest scale" positioning, export-job module split from
+app.rs; pass 34 — Azgaar States Overview fix: new kingdoms save complete economy/meaning/coa records (salesTax crash), lasso fill + erase-to-sea creator modes, after-paint next-steps + whole-map climate/biome recompute prompt; pass 33 — creator: blank-ocean maps + Paint Coast height-level brush (deep ocean→peaks, raise/lower/smooth/flatten, coastline rebuild preserving entities), guided first run (doodle / blank ocean / ARE), label density tiers, dark tool rail; Germany built from scratch as the creator test (`--make-germany-test`, docs/germany-from-scratch.png); pass 32: icons + country compare):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)

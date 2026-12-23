@@ -420,9 +420,12 @@ pub(crate) fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8])
 }
 
 fn parse_hex_color(s: &str) -> [u8; 3] {
-    let h = s.trim_start_matches('#');
+    // Byte-wise: slicing &str at fixed offsets panics on
+    // multibyte input like "aééx" (6 bytes, split char).
+    let h = s.trim_start_matches('#').as_bytes();
     if h.len() == 6 {
-        let v = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(128);
+        let v = |i: usize| std::str::from_utf8(&h[i..i + 2]).ok()
+            .and_then(|t| u8::from_str_radix(t, 16).ok()).unwrap_or(128);
         [v(0), v(2), v(4)]
     } else {
         [160, 160, 160]
@@ -506,7 +509,7 @@ fn voronoi_neighbors(
             (a.1 - cy)
                 .atan2(a.0 - cx)
                 .partial_cmp(&(b.1 - cy).atan2(b.0 - cx))
-                .unwrap()
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         poly.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
     }
@@ -560,6 +563,8 @@ impl MapData {
     }
 
     pub fn parse(text: &str) -> Result<MapData> {
+        // Windows editors / Azgaar exports may carry a BOM.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
         if lines.len() < 10 {
             return Err(MapError::Format("file too short".into()));
@@ -568,8 +573,11 @@ impl MapData {
         let header: Vec<&str> = lines[0].split('|').collect();
         let version = header.first().copied().unwrap_or("").to_string();
         let seed = header.get(3).copied().unwrap_or("").to_string();
-        let width: f64 = header.get(4).and_then(|s| s.parse().ok()).unwrap_or(960.0);
-        let height: f64 = header.get(5).and_then(|s| s.parse().ok()).unwrap_or(1440.0);
+        let dim = |i: usize, fb: f64| header.get(i)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100_000.0).unwrap_or(fb);
+        let width = dim(4, 960.0);
+        let height = dim(5, 1440.0);
 
         // Settings JSON is record 1; the world name lives in lore.name.
         let settings: Value = serde_json::from_str(&lines[1])?;
@@ -593,13 +601,17 @@ impl MapData {
         };
 
         let grid: Value = serde_json::from_str(at(0)?)?;
-        let spacing = grid["spacing"].as_f64().unwrap_or(10.0);
+        let spacing = grid["spacing"].as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 10_000.0).unwrap_or(10.0);
         let points: Vec<(f64, f64)> = grid["points"]
             .as_array()
             .ok_or_else(|| MapError::Format("grid points missing".into()))?
             .iter()
             .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
             .collect();
+        if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Err(MapError::Format("grid points not finite".into()));
+        }
         let boundary: Vec<(f64, f64)> = grid["boundary"]
             .as_array()
             .map(|a| {
@@ -8131,4 +8143,131 @@ mod tests {
             "every kingdom fullName carries the prefix: {:?}",
             named.active_states().map(|s| &s.full_name).collect::<Vec<_>>());
     }
+    /// Corpus of synthetic Azgaar variants (pass 35, outsider P2):
+    /// no foreign fixture files exist, so variants are built by
+    /// mutating the synthetic map along axes real files vary on —
+    /// line endings, BOM, unknown fields/lines, unicode, missing
+    /// optional tail records, hostile header numbers.
+    #[test]
+    fn corpus_synthetic_azgaar_variants() {
+        let base = synthetic();
+        // LF, CRLF (synthetic is CRLF), BOM, trailing blank lines.
+        for variant in [
+            base.replace("\r\n", "\n"),
+            format!("\u{feff}{base}"),
+            format!("{base}\r\n\r\n\r\n"),
+        ] {
+            let m = MapData::parse(&variant).expect("variant parses");
+            assert_eq!(m.name, "Testland");
+            assert_eq!(m.active_states().count(), 1);
+        }
+        // Unknown JSON fields (newer Azgaar) survive a save, and
+        // unknown SVG-region lines before the grid are preserved.
+        let mut lines: Vec<String> = base.lines().map(|l| l.to_string()).collect();
+        lines[1] = r#"{"lore":{"name":"Téstland ☃"},"futureField":{"x":1}}"#.into();
+        lines.insert(4, "<!-- future azgaar layer -->".into());
+        let m = MapData::parse(&lines.join("\n")).expect("unknown fields parse");
+        assert_eq!(m.name, "Téstland ☃");
+        let out = std::env::temp_dir().join("fantasy-generator-corpus.map");
+        m.save(&out).unwrap();
+        let saved = std::fs::read_to_string(&out).unwrap();
+        assert!(saved.contains("futureField"), "unknown settings field kept");
+        assert!(saved.contains("future azgaar layer"), "unknown line kept");
+        assert_eq!(MapData::load(&out).unwrap().name, "Téstland ☃");
+        // Hostile header dims fall back instead of poisoning geometry.
+        for hdr in ["1.0|t|d|1|inf|NaN|1", "1.0|t|d|1|-5|0|1",
+                    "1.0|t|d|1|1e999|999999999|1", "||||||"] {
+            let mut l: Vec<String> = base.lines().map(|x| x.to_string()).collect();
+            l[0] = hdr.into();
+            let m = MapData::parse(&l.join("\n")).expect("hostile header parses");
+            assert!(m.width.is_finite() && m.width > 0.0, "{hdr}");
+            assert!(m.height.is_finite() && m.height > 0.0, "{hdr}");
+        }
+        // Multibyte colour garbage must not panic the hex parser.
+        assert_eq!(parse_hex_color("#aééx"), [128, 128, 128]);
+        assert_eq!(parse_hex_color("#ff8000"), [255, 128, 0]);
+        // Truncated tails: error or parse, never panic.
+        let all: Vec<&str> = base.lines().collect();
+        for cut in 0..all.len() {
+            let _ = MapData::parse(&all[..cut].join("\n"));
+        }
+    }
+
+    /// Deterministic mutation fuzz (pass 35): thousands of seeded
+    /// corruptions of the synthetic map plus a slice of ARE. The
+    /// contract is only "never panic, never hang" — Ok or Err are
+    /// both fine, and anything that parses must survive the
+    /// read-only queries the GUI runs on load.
+    #[test]
+    fn parser_fuzz_mutations_never_panic() {
+        fn rng(state: &mut u64) -> u64 {
+            // xorshift64*, fixed seed: failures reproduce exactly.
+            let mut x = *state;
+            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+            *state = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        let base = synthetic();
+        let are = include_str!("../assets/ARE.map");
+        let mut state = 0x5EED_2026_1223u64;
+        let mut parsed_ok = 0usize;
+        let mut saved_ok = 0usize;
+        for round in 0..2400 {
+            // Mostly synthetic (fast); every 40th round mutates ARE.
+            let src = if round % 80 == 79 { are } else { &base };
+            let mut lines: Vec<String> =
+                src.lines().map(|l| l.to_string()).collect();
+            for _ in 0..1 + (rng(&mut state) % 4) {
+                if lines.is_empty() { break; }
+                let i = (rng(&mut state) as usize) % lines.len();
+                match rng(&mut state) % 6 {
+                    0 => { lines.remove(i); }
+                    1 => { let dup = lines[i].clone(); lines.insert(i, dup); }
+                    2 => {
+                        // Byte-level corruption at a char boundary.
+                        let mut chars: Vec<char> = lines[i].chars().collect();
+                        if !chars.is_empty() {
+                            let j = (rng(&mut state) as usize) % chars.len();
+                            chars[j] = ['{', '}', '[', ']', ',', '|', '"',
+                                        '9', '-', '.', 'e', 'é', '\u{0}']
+                                [(rng(&mut state) as usize) % 13];
+                            lines[i] = chars.into_iter().collect();
+                        }
+                    }
+                    3 => lines[i] = ["", "[]", "{}", "null", "1e999",
+                                     "NaN,inf,-inf", "[[[[", "\"unterminated"]
+                        [(rng(&mut state) as usize) % 8].into(),
+                    4 => {
+                        let j = (rng(&mut state) as usize) % lines.len();
+                        lines.swap(i, j);
+                    }
+                    _ => lines.truncate(i),
+                }
+            }
+            if let Ok(m) = MapData::parse(&lines.join("\n")) {
+                parsed_ok += 1;
+                // GUI-on-load queries must not panic on mutant data.
+                let _ = m.summary();
+                let _ = m.integrity_error();
+                let _ = m.version_warning();
+                let _ = m.land_cells();
+                let _ = m.duplicate_names();
+                if saved_ok < 12 && round % 80 != 79 {
+                    let out = std::env::temp_dir()
+                        .join("fantasy-generator-fuzz.map");
+                    if m.save(&out).is_ok() {
+                        saved_ok += 1;
+                        let _ = MapData::load(&out);
+                    }
+                }
+            }
+        }
+        // Pure garbage inputs.
+        for junk in ["", "\n\n\n", "not a map", "{", "||||", "\u{0}\u{1}\u{2}"] {
+            assert!(MapData::parse(junk).is_err(), "junk {junk:?} must err");
+        }
+        assert!(parsed_ok > 100, "fuzz should reach parseable mutants, got {parsed_ok}");
+        assert!(saved_ok > 0, "fuzz save path must actually be exercised");
+    }
+
 }

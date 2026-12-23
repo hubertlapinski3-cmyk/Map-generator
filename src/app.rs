@@ -5,6 +5,10 @@
 use crate::map::{CreatorMode, HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, PALETTES};
+use crate::export_job::{same_file, save_as_sidecar_guard,
+    save_image_atomic, write_atomic, ExportJob, ExportProgress};
+#[cfg(test)]
+use crate::export_job::export_temp_path;
 use crate::view3d::{build_scene_with_grid, render_scene_png, sample_grid, ColourMode, Grid3d, Mode3d, Scene, View3d};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
@@ -236,96 +240,6 @@ pub struct App {
     fit_compare_pending: bool,
     modal_prev_key: Option<&'static str>,
     modal_focus_pending: bool,
-}
-
-/// Background export (pass 22): render/write off the UI thread
-/// from a cloned snapshot, phase progress, cooperative cancel,
-/// temp-file + rename so a cancelled export never truncates a
-/// good file. rfd dialogs stay on the UI thread (macOS).
-struct ExportJob {
-    label: String,
-    rx: std::sync::mpsc::Receiver<Result<String, String>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Phase progress, permille 0..=1000.
-    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    phase: std::sync::Arc<std::sync::Mutex<String>>,
-}
-impl ExportJob {
-    fn set_phase(&self, frac: f32, phase: &str) {
-        self.progress.store((frac.clamp(0.0, 1.0) * 1000.0) as u32,
-            std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut p) = self.phase.lock() { *p = phase.to_string(); }
-    }
-}
-/// Worker-side progress handle passed to export closures.
-#[derive(Clone)]
-struct ExportProgress {
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    phase: std::sync::Arc<std::sync::Mutex<String>>,
-    ctx: egui::Context,
-}
-impl ExportProgress {
-    /// Report phase fraction; false = cancelled, stop now.
-    fn report(&self, frac: f32, phase: &str) -> bool {
-        self.progress.store((frac.clamp(0.0, 1.0) * 1000.0) as u32,
-            std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut p) = self.phase.lock() { *p = phase.to_string(); }
-        self.ctx.request_repaint();
-        !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    fn cancelled(&self) -> bool {
-        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-/// Unique temp beside the target (pid+counter+nanos): two
-/// exports/saves in one process never share a temp file.
-fn export_temp_path(path: &std::path::Path) -> PathBuf {
-    crate::map::unique_temp_path(path, "")
-}
-/// Durable atomic write: unique temp, fsync, rename, dir fsync.
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    crate::map::write_atomic_bytes(path, bytes).map_err(|e| e.to_string())
-}
-/// Save an image via unique temp (keeps .png suffix for format
-/// detection), fsync, rename.
-fn save_image_atomic(img: &image::RgbImage, path: &std::path::Path) -> Result<(), String> {
-    let tmp = crate::map::unique_temp_path(path, ".png");
-    let r = img.save(&tmp).map_err(|e| e.to_string())
-        .and_then(|()| crate::map::rename_fsync(&tmp, path).map_err(|e| e.to_string()));
-    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
-    r
-}
-/// Same file? Canonical when both exist, else lexical absolute-ish.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
-}
-/// Save-As guard (pass 31): saving onto a *different* map must
-/// not silently destroy that map's decor sidecar (the dialog
-/// only confirms overwriting the .map itself). Refuse when the
-/// target sidecar exists with different content; identical
-/// content is fine. Autosaves of the target are preserved by
-/// save_to (only our own autosave is cleared).
-fn save_as_sidecar_guard(map: &MapData, current: Option<&std::path::Path>,
-                         target: &std::path::Path) -> Result<(), String> {
-    if current.map(|c| same_file(c, target)).unwrap_or(false) { return Ok(()); }
-    if target.file_name().map(|n| n.to_string_lossy().ends_with(".autosave.map"))
-        .unwrap_or(false) {
-        return Err("that is an autosave file — save under a normal .map name".into());
-    }
-    let side = crate::icons::sidecar_path(target);
-    if let Ok(existing) = std::fs::read_to_string(&side) {
-        let planned = crate::icons::decor_to_json(&map.name, &map.decor);
-        if existing != planned {
-            return Err(format!(
-                "{} already has a decor sidecar ({}) with different icons — move it aside or pick another name; nothing was overwritten",
-                target.display(), side.display()));
-        }
-    }
-    Ok(())
 }
 
 struct NamesDraft {
@@ -959,6 +873,34 @@ impl App {
             write_atomic(&p, body.as_bytes())?;
             prog.report(1.0, "done");
             Ok(format!("Exported {label} {}", p.display()))
+        });
+    }
+
+    /// Shareable bundle (pass 35): .map + decor sidecar + README
+    /// in one zip, so sharing never silently drops the icons.
+    fn export_bundle(&mut self, ctx: &egui::Context) {
+        self.commit_pending_rename();
+        let Some(map) = &self.map else { return };
+        let stem = safe_file_stem(&map.name);
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Map bundle (zip)", &["zip"])
+            .set_file_name(format!("{stem}-bundle.zip"))
+            .save_file()
+        else { return };
+        let map = map.clone();
+        self.start_export(ctx, "map bundle".into(), move |prog| {
+            if !prog.report(0.1, "saving map into bundle") {
+                return Err("cancelled".into());
+            }
+            let (zip, icons, _stem) = crate::bundle::map_bundle(&map, &stem)?;
+            if !prog.report(0.85, "writing zip") { return Err("cancelled".into()); }
+            write_atomic(&p, &zip)?;
+            prog.report(1.0, "done");
+            Ok(if icons > 0 {
+                format!("Exported bundle {} (.map + {icons} decor icon(s) in sidecar + README — share the zip, not the bare .map)", p.display())
+            } else {
+                format!("Exported bundle {} (.map + README; no decor icons)", p.display())
+            })
         });
     }
 
@@ -1944,6 +1886,7 @@ impl App {
                         if ui.button("Export atlas SVG…").clicked() { self.export_text(&ctx, "svg"); ui.close(); }
                         if ui.button("Export GeoJSON…").clicked() { self.export_text(&ctx, "geojson"); ui.close(); }
                         if ui.button("Export JSON summary…").clicked() { self.export_text(&ctx, "json"); ui.close(); }
+                        if ui.button("Export map bundle (.zip: .map + decor)…").clicked() { self.export_bundle(&ctx); ui.close(); }
                         if ui.button("New blank ocean map…").clicked() { self.show_new_blank = true; ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
@@ -2573,6 +2516,8 @@ impl App {
             modal(&ctx, "modal-welcome", "", |ui| {
                     ui.set_width((screen.width() - 64.0).clamp(300.0, 430.0));
                     ui.label(egui::RichText::new("FantasyGenerator").strong().size(18.0));
+                    ui.label(egui::RichText::new("The fantasy map editor with honest scale.")
+                        .color(ACCENT2).size(13.0));
                     ui.label(egui::RichText::new(
                         "Create a world from scratch, or edit an Azgaar map. Everything you save stays Azgaar-compatible.")
                         .color(MUTED).size(13.0));
@@ -3157,7 +3102,7 @@ impl App {
 
             if self.tool == Tool::Decor {
                 ui.label(egui::RichText::new(
-                    "Click map to place · drag icon to move · right-click / Delete removes. FG-only: saved in a .fg-decor.json sidecar beside the .map, drawn in PNG/SVG exports, never in the Azgaar file.")
+                    "Click map to place · drag icon to move · right-click / Delete removes. FG-only: saved in a .fg-decor.json sidecar beside the .map, drawn in PNG/SVG exports, never in the Azgaar file. Sharing the bare .map drops them — use Menu → Export map bundle (.zip) to share map + icons together.")
                     .color(MUTED).small());
                 // Searchable categorized picker (pass 29: 143 icons).
                 ui.label(egui::RichText::new(format!(

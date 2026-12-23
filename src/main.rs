@@ -7,6 +7,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod bundle;
+mod export_job;
 mod icons;
 mod delaunay_js;
 mod earth;
@@ -37,6 +39,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --apply-heightmap <in.map> <in.png> <out.map> [strength]  apply heights, coastline locked");
     eprintln!("  fantasy-generator --make-pass5-test <in.map> <out.map>  province+notes+biome+delete-province (Azgaar reload test)");
     eprintln!("  fantasy-generator --export-svg|--export-geojson|--export-json <in.map> <out>  vector/GIS/summary export");
+    eprintln!("  fantasy-generator --export-bundle <in.map> <out.zip>  shareable zip: .map + decor sidecar + README");
     eprintln!("  fantasy-generator --make-pass13-test <in.map> <out.map>  new river+route+culture (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass14-test <in.map> <out.map>  climate/coords edit + recompute (Azgaar reload test)");
@@ -235,7 +238,7 @@ fn main() -> ExitCode {
             "--check" | "--render" | "--bench" | "--spikes" | "--help"
             | "--make-biome-test" | "--make-test-edit" | "--heightmap"
             | "--apply-heightmap" | "--make-pass5-test" | "--export-svg"
-            | "--export-geojson" | "--export-json" | "--make-pass13-test"
+            | "--export-geojson" | "--export-json" | "--export-bundle" | "--make-pass13-test"
             | "--make-pass12-test" | "--make-pass14-test" | "--make-pass16-test"
             | "--make-pass15-test" | "--generate-names" | "--transform"
             | "--render3d" | "--palette-sheet" | "--icons" | "--compare" | "--make-pass17-test"
@@ -476,6 +479,26 @@ fn main() -> ExitCode {
                 };
                 std::fs::write(out, &body).map_err(|e| e.to_string())?;
                 Ok(format!("wrote {out} ({} bytes)", body.len()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--export-bundle") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let stem = std::path::Path::new(inp).file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty()).unwrap_or_else(|| "map".into());
+                let (zip, icons, stem) = bundle::map_bundle(&m, &stem)?;
+                std::fs::write(out, &zip).map_err(|e| e.to_string())?;
+                Ok(if icons > 0 {
+                    format!("wrote {out} ({} bytes, {stem}.map + {icons} decor icon(s) sidecar + README)", zip.len())
+                } else {
+                    format!("wrote {out} ({} bytes, {stem}.map + README; no decor icons)", zip.len())
+                })
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

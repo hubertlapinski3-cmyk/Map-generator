@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=FantasyGenerator
-Comment=Fantasy map editor with Azgaar .map compatibility
+Comment=The fantasy map editor with honest scale (Azgaar .map compatible)
 Exec=fantasy-generator %f
 Icon=fantasy-generator
 Terminal=false
