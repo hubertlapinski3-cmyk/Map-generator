@@ -4,17 +4,17 @@ Editor first, generator later. Mac/Windows desktop, pure Rust + egui.
 Azgaar `.map` load **and** save compatibility is a hard requirement.
 Skip forever: religions, markers, military, emblems, events/wars.
 
-## Phase 1 — Editor MVP (today)
+## Phase 1 — Editor MVP (first draft; critic pass applied, shell still provisional vs DESIGN §5)
 
 - [x] Load Azgaar `.map` (ARE A–J + original), exact pack-cell geometry
-- [x] Beautiful render: Islamabad terrain, kingdoms, borders, rivers,
+- [~] Render (crisp Voronoi cells; labels-in-PNG and atlas furniture still weak): Islamabad terrain, kingdoms, borders, rivers,
       routes, towns, labels, scale, compass; pan/zoom; layer toggles
 - [x] Paint kingdoms brush with undo/redo
 - [x] Rename kingdoms/towns, add/move/delete towns
 - [x] Kingdom colour by exact hex input
 - [x] Height paint brush
 - [x] Cultures view
-- [x] Save `.map` round-trip preserving unknown lines
+- [~] Save `.map` round-trip preserving unknown lines, aggregates recomputed, self-checked; Azgaar reload not yet verified
 - [x] Export PNG; ARE built-in sample; CI mac/windows/linux
 
 ## Phase 2 — Editor depth

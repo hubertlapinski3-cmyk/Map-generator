@@ -295,6 +295,9 @@ impl MapData {
         let grid_h = csv_f64(at(1)?);
         let grid_f = csv_f64(at(3)?);
         let grid_t = csv_f64(at(4)?);
+        if grid_f.len() != points.len() || grid_t.len() != points.len() {
+            return Err(MapError::Format("grid feature/type array length mismatch".into()));
+        }
         if grid_h.len() != points.len() {
             return Err(MapError::Format(format!(
                 "grid height array {} != points {}",
@@ -515,6 +518,15 @@ impl MapData {
     /// states/burgs JSON (names, burg state) inside the original lines.
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut lines = self.lines.clone();
+        // Pack burg array: cell -> burg id (0 = none).
+        let burg_line = self.state_line - 8;
+        let mut burg_arr = vec![0u32; self.cells.len()];
+        for b in self.active_burgs() {
+            if b.cell < burg_arr.len() {
+                burg_arr[b.cell] = b.id;
+            }
+        }
+        lines[burg_line] = burg_arr.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
         lines[self.state_line] = self
             .cells
             .iter()
@@ -540,6 +552,23 @@ impl MapData {
                         s.color[0], s.color[1], s.color[2]
                     ));
                     entry["capital"] = Value::from(s.capital_burg);
+                    let stats = self.state_stats();
+                    let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
+                    entry["cells"] = Value::from(cells);
+                    entry["burgs"] = Value::from(towns);
+                    let mut neighbors: Vec<u32> = Vec::new();
+                    for cell in self.cells.iter().filter(|c| c.is_land() && c.state == s.id) {
+                        for &n in &cell.neighbors {
+                            let other = self.cells[n].state;
+                            if other != 0 && other != s.id && !neighbors.contains(&other) {
+                                neighbors.push(other);
+                            }
+                        }
+                    }
+                    neighbors.sort_unstable();
+                    entry["neighbors"] = Value::Array(
+                        neighbors.into_iter().map(Value::from).collect(),
+                    );
                 }
             }
         }
@@ -558,7 +587,9 @@ impl MapData {
                     "i": b.id, "name": b.name, "cell": b.cell, "x": b.x, "y": b.y,
                     "state": b.state, "culture": b.culture,
                     "capital": if b.capital {1} else {0},
-                    "population": b.population, "group": if b.capital {"capital"} else {"town"}
+"population": b.population, "group": if b.capital {"capital"} else {"town"},
+                    "feature": self.cells.get(b.cell).map(|c| c.feature).unwrap_or(0),
+                    "type": "Generic", "citadel": 0, "walls": 0, "shanty": 0, "temple": 0
                 });
             } else {
                 slot["name"] = Value::String(b.name.clone());
@@ -574,7 +605,20 @@ impl MapData {
         }
         lines[self.burgs_line] = serde_json::to_string(&Value::Array(raw_burgs))?;
 
-        std::fs::write(path, lines.join("\r\n") + "\r\n")?;
+        let text = lines.join("\r\n") + "\r\n";
+        // Self-check: never write a file we cannot reload.
+        let check = MapData::parse(&text)?;
+        if check.cells.len() != self.cells.len()
+            || check.active_burgs().count() != self.active_burgs().count()
+        {
+            return Err(MapError::Format(
+                "save aborted: round-trip check failed".into(),
+            ));
+        }
+        // Atomic write via temp file + rename.
+        let tmp = path.with_extension("map.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -593,6 +637,10 @@ impl MapData {
 
     pub fn add_burg(&mut self, x: f64, y: f64, name: String) -> Option<u32> {
         let cell = self.nearest_land_cell(x, y)?;
+        let c = &self.cells[cell];
+        if (c.x - x).powi(2) + (c.y - y).powi(2) > (self.spacing * 2.5).powi(2) {
+            return None; // clicked sea: do not snap across the map
+        }
         let id = self.burgs.iter().map(|b| b.id).max().unwrap_or(0) + 1;
         let (state, culture) = (self.cells[cell].state, self.cells[cell].culture);
         self.burgs.push(Burg {
@@ -612,6 +660,10 @@ impl MapData {
 
     pub fn move_burg(&mut self, id: u32, x: f64, y: f64) -> bool {
         let Some(cell) = self.nearest_land_cell(x, y) else { return false };
+        let c0 = &self.cells[cell];
+        if (c0.x - x).powi(2) + (c0.y - y).powi(2) > (self.spacing * 2.5).powi(2) {
+            return false;
+        }
         let (cx, cy, state, culture) = {
             let c = &self.cells[cell];
             (c.x, c.y, c.state, c.culture)
@@ -631,6 +683,9 @@ impl MapData {
     }
 
     pub fn delete_burg(&mut self, id: u32) -> bool {
+        if self.burgs.iter().any(|b| b.id == id && b.capital && !b.removed) {
+            return false; // capitals must be reassigned first
+        }
         if let Some(b) = self.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
             b.removed = true;
             b.capital = false;
@@ -658,7 +713,14 @@ impl MapData {
         let mut changed = 0;
         for cell in &mut self.cells {
             if (cell.x - x).powi(2) + (cell.y - y).powi(2) <= radius * radius {
-                cell.height = (cell.height + delta).clamp(0.0, 100.0);
+                // Never cross sea level: that would change pack-cell
+                // reconstruction and corrupt every index in the file.
+                let (lo, hi) = if cell.height >= SEA_LEVEL {
+                    (SEA_LEVEL, 100.0)
+                } else {
+                    (0.0, SEA_LEVEL - 0.1)
+                };
+                cell.height = (cell.height + delta).clamp(lo, hi);
                 if let Some(gh) = self.grid_heights.get_mut(cell.grid) {
                     *gh = cell.height;
                 }
@@ -955,6 +1017,20 @@ mod tests {
         let orig = std::fs::read_to_string(&path).unwrap();
         let saved = std::fs::read_to_string(&out).unwrap();
         assert_eq!(orig.lines().count(), saved.lines().count());
+    }
+
+    #[test]
+    fn height_paint_never_crosses_sea_level() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        let fa = map.capitals().into_iter().find(|b| b.name == "Fa").unwrap();
+        let (x, y) = (fa.x, fa.y);
+        map.paint_height(x, y, 60.0, -500.0);
+        assert!(map.cells.iter().filter(|c| c.is_land()).count() == 2762);
+        let out = std::env::temp_dir().join("fantasy-generator-height.map");
+        map.save(&out).unwrap();
+        let reloaded = MapData::load(&out).unwrap();
+        assert_eq!(reloaded.cells.len(), 4513);
     }
 
     /// Real ARE files, only when MAP_GENERATOR_TEST_MAP is set (not committed).

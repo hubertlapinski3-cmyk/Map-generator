@@ -33,6 +33,8 @@ pub struct App {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     stroke_snapshot_taken: bool,
+    dirty: bool,
+    last_paint_pos: Option<(f64, f64)>,
 }
 
 impl App {
@@ -54,6 +56,8 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             stroke_snapshot_taken: false,
+            dirty: false,
+            last_paint_pos: None,
         };
         match initial {
             Some(path) => {
@@ -182,7 +186,7 @@ impl eframe::App for App {
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("FantasyGenerator");
+                ui.heading(if self.dirty { "FantasyGenerator •" } else { "FantasyGenerator" });
                 ui.label(egui::RichText::new("editor").color(MUTED));
                 ui.separator();
                 if ui.button("Sample: ARE").clicked() {
@@ -208,7 +212,7 @@ impl eframe::App for App {
                             PathBuf::from(self.path_text.trim()).with_extension("edited.map")
                         };
                         self.status = match map.save(&out) {
-                            Ok(()) => format!("saved {} — Azgaar can open this file", out.display()),
+                            Ok(()) => { self.dirty = false; format!("saved {} (round-trip verified; Azgaar reload still to confirm)", out.display()) }
                             Err(e) => format!("save error: {e}"),
                         };
                     }
@@ -279,12 +283,12 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     ui.label("Selected kingdom name:");
-                    let mut renamed = false;
                     if let Some(s) = map.states.iter_mut().find(|s| s.id == self.paint_state) {
-                        renamed = ui.text_edit_singleline(&mut s.name).changed();
-                        s.full_name = s.name.clone();
+                        let resp = ui.text_edit_singleline(&mut s.name);
+                        if resp.changed() {
+                            s.full_name = s.name.clone();
+                        }
                     }
-                    let _ = renamed;
                     ui.label("Colour (hex, exact):");
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.hex_text).desired_width(90.0));
@@ -347,7 +351,12 @@ impl eframe::App for App {
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll != 0.0 {
+                        let old = self.zoom;
                         self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.05, 5.0);
+                        if let Some(pos) = response.hover_pos() {
+                            let rel = pos - rect.min - self.offset;
+                            self.offset -= rel * (self.zoom / old - 1.0);
+                        }
                     }
                 }
                 let panning = self.tool == Tool::Select
@@ -357,6 +366,7 @@ impl eframe::App for App {
                 }
                 if response.drag_stopped() {
                     self.stroke_snapshot_taken = false;
+                    self.last_paint_pos = None;
                 }
 
                 let Some(map) = &mut self.map else {
@@ -387,12 +397,26 @@ impl eframe::App for App {
                                     self.redo.clear();
                                     self.stroke_snapshot_taken = true;
                                 }
-                                let changed = if self.tool == Tool::PaintKingdom {
-                                    map.paint(mx, my, self.brush as f64, self.paint_state)
-                                } else {
-                                    map.paint_height(mx, my, self.brush as f64, self.height_delta as f64)
-                                };
+                                // Interpolate stamps along the drag segment.
+                                let from = self.last_paint_pos.unwrap_or((mx, my));
+                                let dist = ((mx - from.0).powi(2) + (my - from.1).powi(2)).sqrt();
+                                let steps = ((dist / (self.brush as f64 * 0.4)).ceil() as usize).clamp(1, 64);
+                                let mut changed = 0;
+                                for i in 1..=steps {
+                                    let t = i as f64 / steps as f64;
+                                    let (px, py) = (from.0 + (mx - from.0) * t, from.1 + (my - from.1) * t);
+                                    changed += if self.tool == Tool::PaintKingdom {
+                                        map.paint(px, py, self.brush as f64, self.paint_state)
+                                    } else {
+                                        map.paint_height(px, py, self.brush as f64, self.height_delta as f64 / steps as f64)
+                                    };
+                                }
+                                self.last_paint_pos = Some((mx, my));
+                                if changed == 0 {
+                                    self.status = "no land cells under brush (sea?)".into();
+                                }
                                 if changed > 0 {
+                                    self.dirty = true;
                                     self.status = format!("edited {changed} cells — Undo available");
                                 }
                             }
@@ -469,7 +493,7 @@ impl eframe::App for App {
                             color = culture_palette[(cell.culture as usize) % 8];
                         } else if self.layers.kingdoms && cell.is_land() && cell.state != 0 {
                             if let Some(s) = map.states.iter().find(|s| s.id == cell.state) {
-                                color = blend(color, s.color, 0.42);
+                                color = blend(color, s.color, 0.28);
                             }
                         }
                         if cell.polygon.len() >= 3 {

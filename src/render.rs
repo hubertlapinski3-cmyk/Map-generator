@@ -131,7 +131,7 @@ pub fn render_png(map: &MapData, layers: Layers, scale: f64, out: &Path) -> Resu
             }
             let mut color = if layers.terrain { terrain_color(cell.height) } else { WATER[2] };
             if layers.kingdoms && cell.is_land() && cell.state != 0 {
-                color = blend(color, state_color(cell.state), 0.45);
+                color = blend(color, state_color(cell.state), 0.28);
             }
             if cell.polygon.len() >= 3 {
                 let poly: Vec<(f64, f64)> =
