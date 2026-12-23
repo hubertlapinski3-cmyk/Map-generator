@@ -124,14 +124,20 @@ fn main() -> ExitCode {
                 let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
                 let capital = m.capitals().into_iter().next().cloned()
                     .ok_or("no capital to anchor the test")?;
-                let desert = m.biomes.iter().find(|b| b.name.to_lowercase().contains("hot desert"))
+                let desert = m.biomes.iter().find(|b| b.id != 0 && b.name.to_lowercase().contains("hot desert"))
                     .cloned().ok_or("no Hot desert biome in map")?;
                 let before = m.cells.iter().filter(|c| c.is_land() && c.biome == desert.id).count();
                 let painted = m.paint_biome(capital.x, capital.y, 90.0, desert.id);
                 if painted == 0 { return Err("biome paint ineffective".into()); }
                 let after = m.cells.iter().filter(|c| c.is_land() && c.biome == desert.id).count();
                 m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
-                Ok(format!("biome '{}' (id {}) painted {painted} cells in r=90 disc on capital {} ({:.0},{:.0}); land cells with biome: {before} -> {after}; saved {out}",
+                // Reload-verify: counts must survive save/reparse.
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re_after = re.cells.iter().filter(|c| c.is_land() && c.biome == desert.id).count();
+                if re_after != after {
+                    return Err(format!("biome reload mismatch: {after} in memory, {re_after} after reload"));
+                }
+                Ok(format!("biome '{}' (id {}) painted {painted} cells in r=90 disc on capital {} ({:.0},{:.0}); land cells with biome: {before} -> {after} (reload-verified); saved {out}",
                     desert.name, desert.id, capital.name, capital.x, capital.y))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }

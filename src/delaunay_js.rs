@@ -4,9 +4,10 @@
 //! ordinals; if our numbering differs, Azgaar draws outline spikes
 //! where a vertex index lands on a far-away triangle. The Rust
 //! `delaunator` crate flips cocircular quads differently, so this is
-//! a direct port of the JS algorithm (ISC, Mapbox). orient2d is the
-//! plain f64 determinant (JS uses robust-predicates; only exact
-//! degeneracies differ, golden-tested against ARE).
+//! a direct port of the JS algorithm (ISC, Mapbox). orient2d/incircle are plain f64 (JS uses robust-predicates;
+//! exact cocircular degeneracies can flip differently and
+//! renumber triangles — golden-tested exact against ARE, scaffold
+//! jitter makes exact degeneracies rare). Non-finite input -> empty.
 
 pub struct Triangulation {
     pub triangles: Vec<usize>,
@@ -194,7 +195,9 @@ pub fn triangulate(points: &[(f64, f64)]) -> Triangulation {
     let n = points.len();
     let mut coords = Vec::with_capacity(n * 2);
     for &(x, y) in points { coords.push(x); coords.push(y); }
-    if n < 3 { return Triangulation { triangles: vec![], halfedges: vec![] }; }
+    if n < 3 || points.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Triangulation { triangles: vec![], halfedges: vec![] };
+    }
     let max_triangles = (2 * n).saturating_sub(5);
     let hash_size = (n as f64).sqrt().ceil() as usize;
     let mut b = Builder {

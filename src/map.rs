@@ -2032,6 +2032,9 @@ fn outline_spike_metric(
         .filter(|(_, &f)| f == fid).map(|(&p, _)| p).collect();
     let mut max_seg = 0.0f64;
     let mut max_exc = 0.0f64;
+    if chain.iter().any(|&v| v >= tri.centers.len()) || feat.is_empty() {
+        return (f64::INFINITY, f64::INFINITY); // stale/corrupt saved chain
+    }
     for i in 0..chain.len() {
         let a = tri.centers[chain[i]];
         let b = tri.centers[chain[(i + 1) % chain.len()]];
@@ -2059,15 +2062,24 @@ fn clean_outline(
         feat.iter().map(|p| (a.0 - p.0).powi(2) + (a.1 - p.1).powi(2))
             .fold(f64::MAX, f64::min).sqrt()
     };
-    let limit = spacing * 2.55; // ~30px at ARE spacing; normal <= ~16
+    let limit = spacing * 2.55; // ~30px; legit border vertices <= ~24
     let mut out: Vec<usize> = chain.to_vec();
     out.dedup();
     if out.len() > 1 && out.first() == out.last() { out.pop(); }
+    let excs: std::collections::HashMap<usize, f64> =
+        out.iter().map(|&v| (v, exc(v))).collect();
     while out.len() > 3 {
-        let (worst_i, worst) = out.iter().enumerate()
-            .map(|(i, &v)| (i, exc(v))).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-            .unwrap();
-        if worst <= limit { break; }
+        // Worst excursion whose removal chord stays sane (<=5 spacing);
+        // a longer chord could cut across land/another lobe.
+        let cand = out.iter().enumerate()
+            .filter(|(i, &v)| {
+                if excs[&v] <= limit { return false; }
+                let a = tri.centers[out[(i + out.len() - 1) % out.len()]];
+                let b = tri.centers[out[(i + 1) % out.len()]];
+                ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() <= spacing * 5.0
+            })
+            .max_by(|a, b| excs[a.1].partial_cmp(&excs[b.1]).unwrap());
+        let Some((worst_i, _)) = cand else { break };
         out.remove(worst_i);
     }
     out
@@ -3081,14 +3093,13 @@ mod tests {
                 // number triangles identically to Azgaar, or saved
                 // vertex ordinals draw spikes in Azgaar.
                 let n = chain.len();
-                let exact = (0..n).any(|shift| (0..n).all(|i| chain[(i + shift) % n] == expected[i]))
-                    || (0..n).any(|shift| (0..n).all(|i| chain[(shift + n - i) % n] == expected[i]));
+                let exact = (0..n).any(|shift| (0..n).all(|i| chain[(i + shift) % n] == expected[i]));
                 assert!(exact, "feature {fid} outline must match ARE saved vertices exactly (cyclic)");
             }
         }
         // Spike metric: cleaned scaffold outlines must have no
         // vertex excursion past ~2.55 spacing (Azgaar ocean spikes),
-        // and ARE's golden chain cleaned the same way stays >=85%.
+        // (golden ARE chain exactness asserted above).
         {
             let check_spikes = |world: &MapData, label: &str| {
                 let gi = world.lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
@@ -3106,7 +3117,7 @@ mod tests {
                     let chain: Vec<usize> = f["vertices"].as_array().unwrap().iter()
                         .map(|v| v.as_u64().unwrap() as usize).collect();
                     let (seg, exc) = outline_spike_metric(&chain, &tri, &pack_pts, &pack_feature, fid);
-                    assert!(exc <= world.spacing * 2.6,
+                    assert!(exc <= world.spacing * 2.6 && seg <= world.spacing * 3.5,
                         "{label} feature {fid} spike excursion {exc:.1}px seg {seg:.1}px");
                     checked += 1;
                 }
