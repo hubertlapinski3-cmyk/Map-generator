@@ -305,6 +305,10 @@ pub struct MapData {
     /// fullName ("Kingdom of X"), "short" always name.
     pub kingdom_label_mode: String,
     kingdom_label_mode_orig: String,
+    /// Topography palette index (render::PALETTES), parsed from /
+    /// saved to the Azgaar heightmap custom scheme when changed.
+    pub palette: usize,
+    palette_orig: usize,
     /// Original font-size % of burg subgroups (city/village/…), so
     /// a town-scale edit preserves their ratios instead of
     /// flattening them to hard-coded baselines.
@@ -558,6 +562,7 @@ impl MapData {
             .and_then(|g| g["mode"].as_str())
             .filter(|m| matches!(*m, "auto" | "short" | "full"))
             .unwrap_or("auto").to_string();
+        let palette = parse_palette(lines.get(grid_line + 42).map(|s| s.as_str()));
         let relief_stored_count = lines.get(grid_line + 43)
             .and_then(|l| serde_json::from_str::<Value>(l).ok())
             .and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0);
@@ -699,6 +704,8 @@ impl MapData {
             relief_stored_count,
             kingdom_label_mode: kingdom_label_mode.clone(),
             kingdom_label_mode_orig: kingdom_label_mode,
+            palette,
+            palette_orig: palette,
             label_subgroup_pct,
             label_style_dirty: false,
             world: world.clone(),
@@ -1118,6 +1125,23 @@ impl MapData {
                     write_group(groups, group, pct, ls.town, orig.town, false);
                 }
             }
+            lines[idx] = style.to_string();
+        }
+        // Topography palette -> Azgaar heightmap custom scheme
+        // (land stops high->low, ocean shallow->deep), only when
+        // changed so untouched maps keep their exact style bytes.
+        if self.palette != self.palette_orig {
+            let idx = self.grid_line + 42;
+            if lines.len() <= idx { lines.resize(idx + 1, String::new()); }
+            let mut style: Value = serde_json::from_str(&lines[idx])
+                .unwrap_or_else(|_| Value::Object(Default::default()));
+            if !style.is_object() { style = Value::Object(Default::default()); }
+            let pal = crate::render::palette(self.palette);
+            style["heightmap"]["groups"]["landHeights"]["options"]["scheme"] =
+                Value::String(crate::render::palette_scheme_land(pal));
+            style["heightmap"]["groups"]["oceanHeights"]["options"]["scheme"] =
+                Value::String(crate::render::palette_scheme_water(pal));
+            style["heightmap"]["groups"]["oceanHeights"]["options"]["render"] = true.into();
             lines[idx] = style.to_string();
         }
         // Relief: style options always follow the FG multipliers
@@ -2777,6 +2801,12 @@ impl MapData {
         true
     }
 
+    pub fn set_palette(&mut self, idx: usize) -> bool {
+        if idx >= crate::render::PALETTES.len() || idx == self.palette { return false; }
+        self.palette = idx;
+        true
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             cells_state: self.cells.iter().map(|c| c.state).collect(),
@@ -2800,6 +2830,7 @@ impl MapData {
             label_style_dirty: self.label_style_dirty,
             relief: (self.relief_density, self.relief_size, self.relief_regenerate),
             kingdom_label_mode: self.kingdom_label_mode.clone(),
+            palette: self.palette,
             world: self.world.clone(),
             world_dirty: self.world_dirty,
             climate_applied_precip: self.climate_applied_precip,
@@ -2847,6 +2878,7 @@ impl MapData {
         self.label_style_dirty = snap.label_style_dirty;
         (self.relief_density, self.relief_size, self.relief_regenerate) = snap.relief;
         self.kingdom_label_mode = snap.kingdom_label_mode.clone();
+        self.palette = snap.palette;
         self.world = snap.world.clone();
         self.world_dirty = snap.world_dirty;
         self.climate_applied_precip = snap.climate_applied_precip;
@@ -3869,6 +3901,7 @@ impl MapData {
             "Capitals: {}\n",
             self.capitals().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(" ")
         ));
+        out.push_str(&format!("Palette: {}\n", crate::render::palette(self.palette).name));
         out.push_str(&format!("Cultures: {}\n", self.active_cultures().count()));
         out.push_str(&format!("Rivers: {}\n", self.active_rivers().count()));
         out.push_str(&format!("Routes: {}\n", self.active_routes().count()));
@@ -4786,6 +4819,7 @@ pub struct Snapshot {
     label_style_dirty: bool,
     relief: (f64, f64, bool),
     kingdom_label_mode: String,
+    palette: usize,
     world: WorldSettings,
     world_dirty: bool,
     climate_applied_precip: f64,
@@ -4805,6 +4839,17 @@ fn json_array(line: &str) -> Result<Vec<Value>> {
 /// Missing/unparseable record -> editor defaults (never bricks load).
 /// Style record relief.options -> FG multipliers
 /// (Azgaar density 0.4 / size 0.7 are the FG 1.0 defaults).
+fn parse_palette(style_line: Option<&str>) -> usize {
+    let Some(line) = style_line else { return 0 };
+    let Ok(style) = serde_json::from_str::<Value>(line) else { return 0 };
+    let scheme = style["heightmap"]["groups"]["landHeights"]["options"]["scheme"]
+        .as_str().unwrap_or("").to_lowercase();
+    if scheme.is_empty() { return 0; }
+    crate::render::PALETTES.iter().position(|pal| {
+        crate::render::palette_scheme_land(pal) == scheme
+    }).unwrap_or(0)
+}
+
 fn parse_relief_options(style_line: Option<&str>) -> (f64, f64) {
     let Some(line) = style_line else { return (1.0, 1.0) };
     let Ok(style) = serde_json::from_str::<Value>(line) else { return (1.0, 1.0) };

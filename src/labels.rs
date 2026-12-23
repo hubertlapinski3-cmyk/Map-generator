@@ -325,3 +325,29 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         }
     }
 }
+
+/// Title + readout caption for 3D snapshot PNGs (dark background).
+pub fn draw_caption(img: &mut RgbImage, title: &str, readout: &str) {
+    if let Some(f) = font() {
+        draw_text_halo(img, &f, title, img.width() as f64 / 2.0, 30.0, 30.0, 2.0,
+            [240, 236, 224], Some([16, 20, 26]));
+    }
+    if let Some(f) = garamond() {
+        // Wrap readout to width at ~17px.
+        let max_w = img.width() as f64 - 60.0;
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in readout.split_whitespace() {
+            let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if text_width(&f, &trial, 17.0, 0.0) as f64 > max_w && !cur.is_empty() {
+                lines.push(cur); cur = word.to_string();
+            } else { cur = trial; }
+        }
+        if !cur.is_empty() { lines.push(cur); }
+        let base = img.height() as f64 - 18.0 - (lines.len() as f64 - 1.0) * 21.0;
+        for (i, line) in lines.iter().enumerate() {
+            draw_text_halo(img, &f, line, img.width() as f64 / 2.0,
+                base + i as f64 * 21.0, 17.0, 0.0, [225, 222, 210], Some([16, 20, 26]));
+        }
+    }
+}

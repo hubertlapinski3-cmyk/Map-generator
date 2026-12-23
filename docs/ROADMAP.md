@@ -48,7 +48,8 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] World climate/coords editor + exact flip/rotate transform (pass 14)
 - [x] Relief icons + label style editor + culture-flavoured name generator (pass 15)
 - [x] Relief record write-back (preserve/regenerate), density/size, PNG river/route + SVG town labels, curated name stems, kingdom label mode (pass 16)
-- [x] Azgaar reload verification for edit classes through pass 13 (pass 14/15 pending)
+- [x] 3D visualisation (atlas/true-scale/globe/cross-section) + topography palettes (pass 17)
+- [x] Azgaar reload verification for edit classes through pass 15 (pass 16/17 pending)
 
 ## Next candidates (in value order)
 

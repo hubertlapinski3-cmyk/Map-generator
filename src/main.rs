@@ -8,6 +8,7 @@ mod delaunay_js;
 mod labels;
 mod map;
 mod render;
+mod view3d;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +39,9 @@ fn print_usage() {
     eprintln!("  fantasy-generator --make-pass15-test <in.map> <out.map>  generated names + label style (Azgaar reload test)");
     eprintln!("  fantasy-generator --generate-names <in.map> [seed]  preview culture-flavoured placeholder renames");
     eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
+    eprintln!("  fantasy-generator --render3d <file.map> <out.png> <atlas|true|globe|section> [palette-index]  3D snapshot PNG");
+    eprintln!("  fantasy-generator --palette-sheet <file.map> <out.png>  ARE in every topography palette");
+    eprintln!("  fantasy-generator --make-pass17-test <in.map> <out.map>  Wellington palette scheme (Azgaar reload test)");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
@@ -528,6 +532,107 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::SUCCESS
         }
+        Some("--render3d") => {
+            let (Some(path), Some(out), Some(mode_s)) = (args.get(1), args.get(2), args.get(3)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            let Some(mode) = view3d::Mode3d::from_str(mode_s) else {
+                eprintln!("error: mode must be atlas|true|globe|section");
+                return ExitCode::FAILURE;
+            };
+            match map::MapData::load(&PathBuf::from(path)) {
+                Ok(m) => {
+                    let mut layers = render::Layers::default();
+                    layers.label_style = m.label_style;
+                    layers.palette = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(m.palette);
+                    layers.relief_density = m.relief_density;
+                    layers.relief_size = m.relief_size;
+                    let view = view3d::View3d { mode, ..Default::default() };
+                    let img = view3d::render_scene_png(&m, layers, &view, 1200, 900);
+                    match img.save(out) {
+                        Ok(()) => { println!("wrote {out} ({})", mode.label()); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                    }
+                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--palette-sheet") => {
+            let (Some(path), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            match map::MapData::load(&PathBuf::from(path)) {
+                Ok(m) => {
+                    let (tw, th) = (420u32, 640u32);
+                    let mut sheet = image::RgbImage::from_pixel(
+                        tw * 3, th * 2, image::Rgb([16, 20, 26]));
+                    for (i, pal) in render::PALETTES.iter().enumerate() {
+                        let mut layers = render::Layers::default();
+                        layers.label_style = m.label_style;
+                        layers.palette = i;
+                        layers.relief = false;
+                        let img = render::render_image(&m, layers, 0.42, true);
+                        let (ox, oy) = ((i as u32 % 3) * tw, (i as u32 / 3) * th);
+                        for y in 0..img.height().min(th - 40) {
+                            for x in 0..img.width().min(tw) {
+                                sheet.put_pixel(ox + x, oy + 40 + y, *img.get_pixel(x, y));
+                            }
+                        }
+                        let _ = pal;
+                    }
+                    // Palette names row captions via 3D caption helper on strips:
+                    for (i, pal) in render::PALETTES.iter().enumerate() {
+                        let (ox, oy) = ((i as u32 % 3) * tw, (i as u32 / 3) * th);
+                        let mut strip = image::RgbImage::from_pixel(tw, 80, image::Rgb([16, 20, 26]));
+                        labels::draw_caption(&mut strip, pal.name, "");
+                        for y in 0..40u32 {
+                            for x in 0..tw {
+                                sheet.put_pixel(ox + x, oy + y, *strip.get_pixel(x, y));
+                            }
+                        }
+                        // Swatch strip: land high->low then water shallow->deep.
+                        let stops: Vec<[u8; 3]> = pal.land_high_low.iter().chain(pal.water_shallow_deep.iter()).copied().collect();
+                        let sw = tw / stops.len() as u32;
+                        for (j, c) in stops.iter().enumerate() {
+                            for y in 0..14u32 {
+                                for x in 0..sw {
+                                    let px = ox + j as u32 * sw + x;
+                                    if px < sheet.width() {
+                                        sheet.put_pixel(px, oy + th - 14 + y, image::Rgb(*c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match sheet.save(out) {
+                        Ok(()) => { println!("wrote {out} ({} palettes)", render::PALETTES.len()); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                    }
+                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--make-pass17-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let idx = render::PALETTES.iter().position(|p| p.name == "Wellington").unwrap();
+                if !m.set_palette(idx) { return Err("palette already Wellington".into()); }
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                if re.palette != idx { return Err("palette did not round-trip".into()); }
+                Ok(format!("palette Wellington scheme saved; counts {} kingdoms {} towns; saved {out} (reload-verified)",
+                    re.active_states().count(), re.active_burgs().count()))
+            };
+            match run() {
+                Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+
         _ => {
             let initial = args.first().map(PathBuf::from);
             let options = eframe::NativeOptions {

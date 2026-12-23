@@ -97,6 +97,22 @@ Working now (v0.15, pass 15):
   for kingdoms/towns/cultures/rivers, placeholder-only bulk rename
   with preview, seed, uniqueness and undo
   (CLI: `--generate-names in.map [seed]` preview)
+- Topography palettes: Islamabad, Havanna-2, Bagdad, Error,
+  Valletta, Wellington (exact hex, swatch picker in inspector);
+  applies to GUI terrain, atlas PNG, SVG and 3D, and saves as the
+  Azgaar heightmap custom scheme (land high→low, ocean
+  shallow→deep) when changed — untouched maps keep their style
+  bytes. Contact sheet: `docs/palettes.png`
+- 3D visualisation (top-bar **3D** toggle, software painter, no
+  GPU dependency): **Atlas 3D** exaggerated relief with slider,
+  **True scale** (honest km/metres — ARE is 1066×1598 km, highest
+  ground 2500 m, relief almost flat), **On Earth** (patch at its
+  lat/lon frame on a 6371 km sphere, curvature true, planet to
+  scale), **Cross-section** (west→east profile + schematic crust
+  to 60 km below sea level). Orbit drag, scroll zoom, right-drag
+  pan, light azimuth/elevation, terrain/kingdom/biome colours,
+  rivers/routes/towns/labels toggles, compass, snapshot PNG.
+  CLI: `--render3d in.map out.png atlas|true|globe|section`
 
 ## Usage
 
@@ -107,6 +123,8 @@ cargo run -- --render path/to/map.map out.png
 cargo run -- --bench path/to/map.map
 cargo run -- --transform in.map out.map flip-h   # flip-v|rot90|rot180|rot270
 cargo run -- --export-svg in.map out.svg         # also --export-geojson / --export-json
+cargo run -- --render3d in.map out.png atlas     # true|globe|section
+cargo run -- --palette-sheet in.map out.png      # ARE in every palette
 cargo test
 # test against a real map without committing it:
 MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test

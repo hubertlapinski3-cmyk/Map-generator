@@ -23,6 +23,71 @@ pub const LAND: [[u8; 3]; 6] = [
     [0xA0, 0x32, 0x1E],
 ];
 
+
+/// Topography palette: land stops high->low, water shallow->deep,
+/// exact hex from Hubert's palette cards (pass 17) + Islamabad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub name: &'static str,
+    pub land_high_low: &'static [[u8; 3]],
+    pub water_shallow_deep: &'static [[u8; 3]],
+}
+macro_rules! hexes { ($($h:literal),+) => { &[$(hex($h)),+] } }
+pub const fn hex(v: u32) -> [u8; 3] {
+    [((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8]
+}
+pub const PALETTES: &[Palette] = &[
+    Palette { name: "Islamabad",
+        land_high_low: hexes!(0xA0321E, 0xAA4B00, 0xC3733C, 0xC89B69, 0xE6CD9B, 0xAAC378),
+        water_shallow_deep: hexes!(0xF5FAFA, 0xDCF0FF, 0xB9E1FF) },
+    Palette { name: "Havanna-2",
+        land_high_low: hexes!(0xFFFFFF, 0xD2BEBE, 0x7D695A, 0xA59173, 0xCDB991, 0xE1D791, 0x96C869, 0x46AF64),
+        water_shallow_deep: hexes!(0xD7EBEB, 0x96CDD2, 0x5AAFB9, 0x41A5B4, 0x3C96AA) },
+    Palette { name: "Bagdad",
+        land_high_low: hexes!(0xF0D7D2, 0xB46441, 0xD2A569, 0xE6C87D, 0xE1E691, 0xA0CD7D, 0x7DAF5A),
+        water_shallow_deep: hexes!(0xAACDEB, 0x8CB4D7, 0x6EA0C8, 0x6496BE, 0x5082AA, 0x4678A5) },
+    Palette { name: "Error",
+        land_high_low: hexes!(0xB45A1E, 0xCD7D4B, 0xEBB45A, 0xFAE696, 0xBECD87, 0x78AA46),
+        water_shallow_deep: hexes!(0x8CA0DC, 0x7896D2, 0x556ED2, 0x142D91) },
+    Palette { name: "Valletta",
+        land_high_low: hexes!(0xF0F0F0, 0xAFAFAF, 0xD7BEA0, 0xB4915A, 0x879123, 0x64821E, 0x325F19),
+        water_shallow_deep: hexes!(0x6EA5EB) },
+    Palette { name: "Wellington",
+        land_high_low: hexes!(0x914B1E, 0xB46937, 0xE6A546, 0xEBC846, 0xF5E696, 0xA0B95F, 0x5FAF2D, 0x00552D),
+        water_shallow_deep: hexes!(0xC8E6EB, 0x82D2F5, 0x0A91EB) },
+];
+pub fn palette(idx: usize) -> &'static Palette {
+    &PALETTES[idx.min(PALETTES.len() - 1)]
+}
+fn ramp(stops_low_high: &[[u8; 3]], t: f64) -> [u8; 3] {
+    if stops_low_high.len() == 1 { return stops_low_high[0]; }
+    let t = t.clamp(0.0, 0.999) * (stops_low_high.len() - 1) as f64;
+    let i = t.floor() as usize;
+    blend(stops_low_high[i], stops_low_high[(i + 1).min(stops_low_high.len() - 1)], t - i as f64)
+}
+/// Palette terrain colour, interpolated. Land t over height 20..75,
+/// water depth t over height 20..0 (shallow->deep).
+pub fn terrain_color_palette(pal: &Palette, height: f64) -> [u8; 3] {
+    if height < SEA_LEVEL {
+        let t = ((SEA_LEVEL - height) / SEA_LEVEL).clamp(0.0, 1.0);
+        ramp(pal.water_shallow_deep, t)
+    } else {
+        let t = ((height - SEA_LEVEL) / 55.0).clamp(0.0, 1.0);
+        let rev: Vec<[u8; 3]> = pal.land_high_low.iter().rev().copied().collect();
+        ramp(&rev, t)
+    }
+}
+pub fn palette_scheme_land(pal: &Palette) -> String {
+    pal.land_high_low.iter()
+        .map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        .collect::<Vec<_>>().join(",")
+}
+pub fn palette_scheme_water(pal: &Palette) -> String {
+    pal.water_shallow_deep.iter()
+        .map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        .collect::<Vec<_>>().join(",")
+}
+
 /// Islamabad colour for a cell height (Azgaar scale: sea level 20, max ~100).
 pub fn terrain_color(height: f64) -> [u8; 3] {
     if height < SEA_LEVEL {
@@ -59,7 +124,7 @@ pub fn cell_color(map: &MapData, idx: usize, layers: Layers) -> [u8; 3] {
         if o.is_land() { sum += o.height; n += 1.0; }
     }
     let h = sum / n;
-    let mut color = if layers.terrain { terrain_color_smooth(h) } else { WATER[2] };
+    let mut color = if layers.terrain { terrain_color_palette(palette(layers.palette), h) } else { palette(layers.palette).water_shallow_deep[0] };
     if layers.hillshade && layers.terrain {
         // Gradient vs NW light; gentle so palette stays recognisable.
         let (mut gx, mut gy, mut gn) = (0.0, 0.0, 0.0);
@@ -174,6 +239,7 @@ pub struct Layers {
     pub legend: bool,
     pub relief: bool,
     /// Relief scatter multipliers (1.0 = pass-15 default).
+    pub palette: usize,
     pub relief_density: f64,
     pub relief_size: f64,
     pub kingdom_alpha: f64,
@@ -182,7 +248,7 @@ pub struct Layers {
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, palette: 0, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
     }
 }
 
@@ -565,7 +631,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     let (sx, sy) = pt(0.0, 0.0);
     for y in sy as u32..(sy + map.height * scale) as u32 {
         for x in sx as u32..(sx + map.width * scale) as u32 {
-            if x < w && y < h { img.put_pixel(x, y, Rgb(WATER[0])); }
+            if x < w && y < h { img.put_pixel(x, y, Rgb(palette(layers.palette).water_shallow_deep.last().copied().unwrap_or(WATER[0]))); }
         }
     }
     // Shallow-water halo: soft discs around coastal land, under land fill.
@@ -573,13 +639,13 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc_blend(&mut img, x, y, map.spacing*1.45*scale, WATER[1], 0.28);
+                disc_blend(&mut img, x, y, map.spacing*1.45*scale, palette(layers.palette).water_shallow_deep.get(1).copied().unwrap_or(palette(layers.palette).water_shallow_deep[0]), 0.28);
             }
         }
         for cell in &map.cells {
             if cell.is_land() && cell.neighbors.iter().any(|&n| !map.cells[n].is_land()) {
                 let (x,y) = pt(cell.x, cell.y);
-                disc_blend(&mut img, x, y, map.spacing*1.1*scale, WATER[2], 0.35);
+                disc_blend(&mut img, x, y, map.spacing*1.1*scale, palette(layers.palette).water_shallow_deep[0], 0.35);
             }
         }
     }
@@ -591,7 +657,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             let lake = map.feature_types.get(cell.feature as usize)
                 .map(|t| t == "lake").unwrap_or(false);
             let coastal = cell.neighbors.iter().any(|&n| map.cells[n].is_land());
-            let color = if lake || coastal { sea_color(cell.height, lake) } else { WATER[0] };
+            let color = if lake || coastal { terrain_color_palette(palette(layers.palette), cell.height) } else { palette(layers.palette).water_shallow_deep.last().copied().unwrap_or(WATER[0]) };
             let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
             fill_polygon(&mut img, &poly, color);
         }
