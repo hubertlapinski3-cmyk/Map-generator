@@ -23,18 +23,65 @@ jobs:
       - name: Headless check on bundled ARE sample
         run: cargo run --release --locked -- --check assets/ARE.map
         shell: bash
-      - name: Package binary
+
+      # macOS: unsigned .app bundle, zipped (ditto preserves the bundle).
+      # First launch needs right-click -> Open until signing/notarisation.
+      - name: Package macOS .app bundle
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          mkdir -p dist
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/fantasy-generator.exe dist/
-          else
-            cp target/release/fantasy-generator dist/
-          fi
-          cp -r assets dist/assets
-          cp README.md LICENSE dist/
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          APP="dist/FantasyGenerator.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/fantasy-generator "$APP/Contents/MacOS/"
+          cp -r assets "$APP/Contents/Resources/assets"
+          cp README.md LICENSE "$APP/Contents/Resources/"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>FantasyGenerator</string>
+            <key>CFBundleDisplayName</key><string>FantasyGenerator</string>
+            <key>CFBundleIdentifier</key><string>io.github.hubertlapinski3-cmyk.fantasygenerator</string>
+            <key>CFBundleExecutable</key><string>fantasy-generator</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          ditto -c -k --keepParent "$APP" dist/FantasyGenerator-macOS.zip
+          rm -rf "$APP"
+
+      # Windows: plain zip of the unsigned .exe + reference assets.
+      # SmartScreen warns on first launch until code signing.
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/FantasyGenerator | Out-Null
+          Copy-Item target/release/fantasy-generator.exe dist/FantasyGenerator/
+          Copy-Item -Recurse assets dist/FantasyGenerator/assets
+          Copy-Item README.md, LICENSE dist/FantasyGenerator/
+          Compress-Archive -Path dist/FantasyGenerator -DestinationPath dist/FantasyGenerator-Windows.zip
+          Remove-Item -Recurse dist/FantasyGenerator
+
+      - name: Package Linux tarball
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/FantasyGenerator
+          cp target/release/fantasy-generator dist/FantasyGenerator/
+          cp -r assets dist/FantasyGenerator/assets
+          cp README.md LICENSE dist/FantasyGenerator/
+          tar -czf dist/FantasyGenerator-Linux.tar.gz -C dist FantasyGenerator
+          rm -rf dist/FantasyGenerator
+
       - uses: actions/upload-artifact@v4
         with:
           name: FantasyGenerator-${{ runner.os }}
           path: dist
+          if-no-files-found: error

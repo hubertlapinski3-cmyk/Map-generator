@@ -23,7 +23,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.19, pass 19):
+Working now (v0.20, pass 20 — docs/packaging):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -73,9 +73,11 @@ Working now (v0.19, pass 19):
   Edited files reload-verified in Azgaar v1.163.2: paint/rename/
   delete, provinces+notes, biome paint, blank scaffold, state
   forms/groups, river/route/culture creation, climate/coords +
-  flip transform, generated names + label style (passes 12–15).
-  Pass-16–19 files are save/reload-verified locally; Azgaar
-  reload verification for those passes is pending
+  flip transform, generated names + label style (passes 12–15),
+  relief record + full kingdom labels (pass 16) and the
+  Wellington palette rendering blue-ocean exact (passes 17–18).
+  The pass-19 submap file is save/reload-verified locally;
+  its Azgaar reload verification is pending
 - World editor: climate (equator/pole temperatures, precipitation,
   winds) + coordinates (lat/lon frame, map size/shifts), optional
   temperature/precipitation recompute and opt-in biome re-derivation
@@ -139,7 +141,7 @@ Working now (v0.19, pass 19):
 
 | Area | Status |
 |---|---|
-| Azgaar `.map` load/save | ✅ round-trip self-check, unknown lines preserved, reload-verified in Azgaar v1.163.2 through pass 15 |
+| Azgaar `.map` load/save | ✅ round-trip self-check, unknown lines preserved, reload-verified in Azgaar v1.163.2 through pass 18 (pass-19 submap pending) |
 | Kingdoms / provinces / cultures / biomes | ✅ paint, fill, create, delete, forms/types/expansionism, exact-hex colours |
 | Towns | ✅ add/move/delete, population, capital, group, notes |
 | Rivers / routes | ✅ create by waypoints/points, edit course, delete cascade, groups, discharge width |
@@ -152,6 +154,57 @@ Working now (v0.19, pass 19):
 | Export | ✅ atlas PNG (legend), SVG (layer-aware), GeoJSON, JSON |
 | Generator (world creation) | ❌ later — scaffold + name generator only |
 | Religions / markers / military / emblems / wars / zones | 🚫 out of scope by design |
+
+## Install / run
+
+The binary is self-contained: the ARE sample and both fonts are
+embedded, so nothing else needs installing to run it. CI
+(`.github/workflows/ci.yml`) builds macOS, Windows and Linux on
+every push to `main` and uploads one artifact per OS
+(`FantasyGenerator-macOS`, `FantasyGenerator-Windows`,
+`FantasyGenerator-Linux`) — download it from the workflow run's
+Artifacts section on GitHub, then:
+
+- **macOS** — unzip `FantasyGenerator-macOS.zip`, drag
+  `FantasyGenerator.app` to Applications (or run it in place).
+  The bundle is unsigned/not notarised, so first launch needs
+  right-click → **Open** → **Open**; after that it opens normally.
+  It ships with the generic app icon for now.
+- **Windows** — unzip `FantasyGenerator-Windows.zip` anywhere and
+  run `fantasy-generator.exe`. The binary is unsigned, so
+  SmartScreen may warn on first launch: **More info** → **Run
+  anyway**. No installer, no registry entries; delete the folder
+  to uninstall.
+- **Linux** — untar `FantasyGenerator-Linux.tar.gz` and run
+  `./fantasy-generator`. Needs system X11/Wayland libraries
+  (present on any desktop install).
+
+Each package also carries `assets/` (ARE sample + fonts/licences),
+README and LICENSE for reference; the app itself does not read
+them at runtime. On launch ARE loads automatically; open your own
+world with the file dialog or by dragging a `.map` onto the window.
+
+Honest status: CI has not run yet (the repo is not selected in the
+Muse GitHub App, so nothing has been pushed), which means the
+macOS/Windows packages above are configured but **unverified** —
+Linux/Xvfb is the tested platform. Signed/notarised installers
+come after the first green CI run. See
+[docs/PACKAGING.md](docs/PACKAGING.md).
+
+### From source
+
+Needs a stable Rust toolchain ([rustup](https://rustup.rs)):
+
+```sh
+git clone https://github.com/hubertlapinski3-cmyk/Map-generator.git
+cd Map-generator
+cargo run --release            # ARE loads on launch
+cargo run --release -- path/to/map.map
+```
+
+On Linux, building also needs the GUI dev libraries:
+`sudo apt-get install libxkbcommon-dev libwayland-dev libx11-dev`
+(Debian/Ubuntu names).
 
 ## Usage
 
@@ -173,10 +226,12 @@ MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
 
 ## Roadmap
 
-Editor passes 1–19 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
-for the honest Azgaar-tool audit). Next: generator phase (rivers
-from drainage → cultures/settlements/states by 1300s rules →
-routes), then signed Mac/Windows installers once CI runs.
+Editor passes 1–20 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
+for the honest Azgaar-tool audit); pass 20 is docs/packaging
+(macOS `.app` bundle + Windows zip in CI, install instructions
+above). Next: generator phase (rivers from drainage →
+cultures/settlements/states by 1300s rules → routes), then signed
+Mac/Windows installers once CI runs.
 
 Deliberately out of scope: religions, markers, military, emblems,
 events/wars.

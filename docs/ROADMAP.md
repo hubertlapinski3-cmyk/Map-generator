@@ -5,7 +5,7 @@ Azgaar `.map` load **and** save compatibility is a hard requirement,
 verified by reloading edited files in Azgaar v1.163.2 (paint/rename/
 delete, provinces+notes, biome, blank scaffold, pass-12 forms/groups,
 pass-13 river/route/culture creation, pass-14 climate/transform,
-pass-15 names/labels; pass-16–19 Azgaar reload pending).
+pass-15 names/labels, pass-16 relief/labels, pass-17/18 Wellington palette; pass-19 submap Azgaar reload pending).
 Skip forever: religions, markers, military, emblems, events/wars, zones (event/hazard layer).
 
 ## Azgaar tool audit (pass 12, vs Azgaar source controllers/)
@@ -36,7 +36,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 | Religions / markers / military / emblems / wars / chronicle / zones | 🚫 | Hubert: skip (zones are event/hazard-adjacent) |
 | Generator (climate→rivers→cultures→states) | ❌ | Later, per spec. Heightmap scaffold is the seed |
 
-## Done so far (passes 1–19)
+## Done so far (passes 1–20)
 
 - [x] Exact pack geometry (JS Delaunator port, ARE outlines byte-exact)
 - [x] Editor shell: docked panels, grouped verb tools, segmented views,
@@ -52,7 +52,8 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] 3D visualisation (atlas/true-scale/globe/cross-section) + topography palettes (pass 17)
 - [x] Exact palette rendering in Azgaar (no Ancient sepia/blur/opacity), globe backface culling + depth overlays, cached/smoother 3D mesh, dedicated palette/3D panel (pass 18)
 - [x] Submap crop + canvas resample safe subset (pass 19)
-- [x] Azgaar reload verification for edit classes through pass 15 (pass 16–19 pending)
+- [x] Azgaar reload verification for edit classes through pass 18 (pass-19 submap pending)
+- [x] Docs/packaging: README install/run (Mac/Windows/Linux), CI macOS .app bundle zip + Windows zip + Linux tarball, v0.20.0 (pass 20; CI itself still never run)
 
 ## Next candidates (in value order)
 
