@@ -34,6 +34,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --make-pass13-test <in.map> <out.map>  new river+route+culture (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass14-test <in.map> <out.map>  climate/coords edit + recompute (Azgaar reload test)");
+    eprintln!("  fantasy-generator --make-pass16-test <in.map> <out.map>  regenerated relief + full kingdom labels + names (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass15-test <in.map> <out.map>  generated names + label style (Azgaar reload test)");
     eprintln!("  fantasy-generator --generate-names <in.map> [seed]  preview culture-flavoured placeholder renames");
     eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
@@ -369,6 +370,39 @@ fn main() -> ExitCode {
                 }
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
+        }
+        Some("--make-pass16-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let proposals = m.propose_names(15,
+                    &["kingdom", "town", "culture", "river"], true);
+                let applied = m.apply_name_proposals(&proposals);
+                if applied != proposals.len() {
+                    return Err(format!("name apply {applied}/{}", proposals.len()));
+                }
+                if !m.set_relief(1.5, 1.2, true) { return Err("relief unchanged".into()); }
+                if !m.set_kingdom_label_mode("full") { return Err("label mode unchanged".into()); }
+                let derived = render::relief_icons(&m).len();
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                if re.relief_stored_count != derived
+                    || re.kingdom_label_mode != "full"
+                    || (re.relief_density - 1.5).abs() > 0.01
+                    || re.active_states().any(|s| s.full_name != format!("Kingdom of {}", s.name)) {
+                    return Err("pass16 reload mismatch".into());
+                }
+                let kingdoms: Vec<String> = re.active_states()
+                    .map(|s| s.full_name.clone()).collect();
+                Ok(format!("renamed {applied} placeholders (seed 15); kingdoms [{}]; relief regenerated {derived} icons (density x1.5, size x1.2, was {} stored); kingdom labels full; counts {} kingdoms {} towns {} rivers {} routes; saved {out} (reload-verified)",
+                    kingdoms.join(", "), m.relief_stored_count,
+                    re.active_states().count(), re.active_burgs().count(),
+                    re.active_rivers().count(), re.active_routes().count()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }
         Some("--make-pass15-test") => {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {

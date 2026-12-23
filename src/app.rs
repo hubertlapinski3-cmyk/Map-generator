@@ -4,7 +4,7 @@
 
 use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
-use crate::render::{cell_color, relief_glyph, relief_icons, shared_edge, LabelStyle, Layers, ReliefIcon, GUI_HALO};
+use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, GUI_HALO};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -93,6 +93,7 @@ pub struct App {
     selected_route: Option<u32>,
     terrain_cache: Option<(u64, egui::Mesh)>,
     relief_cache: Option<(u64, Vec<ReliefIcon>)>,
+    relief_undo_taken: bool,
     /// Cached coarse land/state grid for label scoring (keyed by
     /// cell state+height hash); was rebuilt every frame.
     label_grid_cache: Option<(u64, std::rc::Rc<Vec<bool>>, std::rc::Rc<Vec<u32>>)>,
@@ -154,6 +155,7 @@ pub struct App {
     world_draft: Option<WorldDraft>,
     /// Label-style modal draft (applied to map + layers on Apply).
     label_draft: Option<LabelStyle>,
+    label_mode_draft: String,
     /// Name-generator modal draft + preview.
     names_draft: Option<NamesDraft>,
 }
@@ -233,6 +235,7 @@ impl App {
             selected_route: None,
             terrain_cache: None,
             relief_cache: None,
+            relief_undo_taken: false,
             label_grid_cache: None,
             frame_ms: 0.0,
             selected_burg: None,
@@ -281,6 +284,7 @@ impl App {
             placing_culture: false,
             world_draft: None, // FG_OPEN_WORLD=1 opens it (screenshots)
             label_draft: None,
+            label_mode_draft: "auto".into(),
             names_draft: None,
         };
         match initial {
@@ -349,6 +353,8 @@ impl App {
         self.names_draft = None;
         if let Some(map) = &self.map {
             self.layers.label_style = map.label_style;
+            self.layers.relief_density = map.relief_density;
+            self.layers.relief_size = map.relief_size;
         }
         if let Some(map) = &self.map {
             if let Some(c) = map.cultures.iter().find(|c| c.id == self.paint_culture) {
@@ -640,6 +646,7 @@ impl App {
     fn open_labels(&mut self) {
         if let Some(map) = &self.map {
             self.label_draft = Some(map.label_style);
+            self.label_mode_draft = map.kingdom_label_mode.clone();
         }
     }
 
@@ -647,9 +654,13 @@ impl App {
         let Some(draft) = self.label_draft.take() else { return };
         if let Some(map) = &mut self.map {
             let snap = map.snapshot();
-            if map.set_label_style(draft) {
+            let mode = self.label_mode_draft.clone();
+            let mode_changed = map.set_kingdom_label_mode(&mode);
+            if map.set_label_style(draft) || mode_changed {
                 push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                 self.layers.label_style = map.label_style;
+            self.layers.relief_density = map.relief_density;
+            self.layers.relief_size = map.relief_size;
                 self.dirty = true;
                 self.status = "Label style applied — saved into the .map style record".into();
             } else {
@@ -759,6 +770,8 @@ impl App {
             let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
             self.layers.label_style = map.label_style;
+            self.layers.relief_density = map.relief_density;
+            self.layers.relief_size = map.relief_size;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None;
             self.label_grid_cache = None;
@@ -776,6 +789,8 @@ impl App {
             let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
             self.layers.label_style = map.label_style;
+            self.layers.relief_density = map.relief_density;
+            self.layers.relief_size = map.relief_size;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None;
             self.label_grid_cache = None;
@@ -789,9 +804,11 @@ impl App {
         self.preset = preset;
         let alpha = self.layers.kingdom_alpha;
         let label_style = self.layers.label_style;
+        let (rd, rs) = (self.layers.relief_density, self.layers.relief_size);
         let l = &mut self.layers;
         *l = Layers { labels: true, towns: true, kingdom_alpha: alpha,
-                      label_style, ..Layers::default() };
+                      label_style, relief_density: rd, relief_size: rs,
+                      ..Layers::default() };
         match preset {
             Preset::Political => {}
             Preset::Physical => {
@@ -1687,6 +1704,19 @@ impl eframe::App for App {
                             }
                         });
                     }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Kingdom labels");
+                        for (mode, label) in [("auto", "Auto"), ("short", "Short name"),
+                                              ("full", "Full name")] {
+                            if ui.selectable_label(self.label_mode_draft == mode, label).clicked() {
+                                self.label_mode_draft = mode.to_string();
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new(
+                        "In Azgaar: Auto shortens small kingdoms; Full always shows \"Kingdom of …\"; Short always the short name.")
+                        .color(MUTED).small());
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if primary(ui, "Apply label style").clicked() { apply = true; }
@@ -1694,7 +1724,7 @@ impl eframe::App for App {
                         if ui.button("Cancel").clicked() { cancel = true; }
                     });
                 });
-            if reset { self.label_draft = Some(LabelStyle::default()); }
+            if reset { self.label_draft = Some(LabelStyle::default()); self.label_mode_draft = "auto".into(); }
             if cancel { self.label_draft = None; }
             if apply { self.apply_labels(); }
         }
@@ -3041,6 +3071,56 @@ impl App {
                 changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
                 changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
             });
+            if self.layers.relief {
+                // Density/size edit the map (saved to Azgaar style
+                // options); regenerate rewrites the stored relief
+                // record on save instead of preserving Azgaar's.
+                let mut density = self.layers.relief_density as f32;
+                let mut size = self.layers.relief_size as f32;
+                let mut regen = self.map.as_ref().map(|m| m.relief_regenerate).unwrap_or(false);
+                let mut edited = false;
+                edited |= ui.add(egui::Slider::new(&mut density, 0.05..=4.0)
+                    .text("Relief density")).changed();
+                edited |= ui.add(egui::Slider::new(&mut size, 0.4..=2.0)
+                    .text("Relief size")).changed();
+                edited |= ui.checkbox(&mut regen,
+                    "Regenerate relief in Azgaar file on save").changed();
+                if edited {
+                    if !self.relief_undo_taken {
+                        self.push_undo();
+                        self.relief_undo_taken = true;
+                    }
+                    self.layers.relief_density = density as f64;
+                    self.layers.relief_size = size as f64;
+                    if let Some(map) = &mut self.map {
+                        if map.set_relief(density as f64, size as f64, regen) {
+                            self.dirty = true;
+                        }
+                    }
+                    self.relief_cache = None;
+                }
+                if ui.input(|i| i.pointer.any_released()) {
+                    self.relief_undo_taken = false;
+                }
+                if let Some(map) = &self.map {
+                    let derived = self.relief_cache.as_ref().map(|(_, v)| v.len());
+                    let msg = if regen {
+                        match derived {
+                            Some(d) => format!(
+                                "{} derived icons will replace {} stored Azgaar icons on save",
+                                d, map.relief_stored_count),
+                            None => format!(
+                                "Derived icons will replace {} stored Azgaar icons on save",
+                                map.relief_stored_count),
+                        }
+                    } else {
+                        format!(
+                            "Preview only here: {} stored Azgaar icons preserved on save; density/size options saved for Azgaar regeneration",
+                            map.relief_stored_count)
+                    };
+                    ui.label(egui::RichText::new(msg).color(MUTED).small());
+                }
+            }
             // Wash priority is exclusive; say so instead of surprising.
             let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
                 else if self.layers.cultures { Some("Cultures wash overrides provinces/kingdoms") }
@@ -3551,7 +3631,8 @@ impl App {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
                 let mut h = DefaultHasher::new();
-                (map.width.to_bits(), map.height.to_bits(), map.cells.len()).hash(&mut h);
+                (map.width.to_bits(), map.height.to_bits(), map.cells.len(),
+                     self.layers.relief_density.to_bits(), self.layers.relief_size.to_bits()).hash(&mut h);
                 for (i, c) in map.cells.iter().enumerate() {
                     (c.biome, c.burg, c.river_owner, c.height.to_bits(),
                      map.cell_temp(i).to_bits()).hash(&mut h);
@@ -3562,7 +3643,7 @@ impl App {
                 h.finish()
             };
             if self.relief_cache.as_ref().map(|(k, _)| *k) != Some(key) {
-                self.relief_cache = Some((key, relief_icons(map)));
+                self.relief_cache = Some((key, crate::render::relief_icons_with(map, self.layers.relief_density, self.layers.relief_size)));
             }
             if let Some((_, icons)) = &self.relief_cache {
                 for icon in icons {

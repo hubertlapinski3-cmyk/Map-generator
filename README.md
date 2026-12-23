@@ -85,8 +85,10 @@ Working now (v0.15, pass 15):
 - Relief icons layer (GUI/atlas/SVG): mountains/hills by height,
   trees/grass/swamp/dunes/cacti by biome icon pool + density,
   Azgaar type names, deterministic; derived live, sparser than
-  Azgaar's scatter so labels stay readable. Azgaar's stored relief
-  record is preserved untouched (may be stale after terrain edits)
+  Azgaar's scatter so labels stay readable. Density/size sliders;
+  Azgaar's stored relief record is preserved by default, or
+  regenerated from the derived icons on save (checkbox) in
+  Azgaar's own record format
 - Label style editor: size/ink/halo per group (kingdoms, capitals,
   towns, rivers, routes), parsed from and saved into the .map
   style record; untouched maps keep the record byte-identical

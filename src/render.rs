@@ -173,13 +173,16 @@ pub struct Layers {
     pub grid: bool,
     pub legend: bool,
     pub relief: bool,
+    /// Relief scatter multipliers (1.0 = pass-15 default).
+    pub relief_density: f64,
+    pub relief_size: f64,
     pub kingdom_alpha: f64,
     pub label_style: LabelStyle,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, relief_density: 1.0, relief_size: 1.0, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
     }
 }
 
@@ -343,6 +346,16 @@ fn hash01(idx: usize, salt: u64) -> f64 {
 /// cell, jittered) so labels stay readable; no icons on water,
 /// rivers or burg cells. Sorted by bottom edge like Azgaar.
 pub fn relief_icons(map: &MapData) -> Vec<ReliefIcon> {
+    relief_icons_with(map, map.relief_density, map.relief_size)
+}
+
+/// Relief with explicit density/size multipliers. Density < 1
+/// thins the scatter; > 1 adds jittered extra icons per selected
+/// cell (Azgaar's Poisson scatter puts several per cell — ARE
+/// stores 8,610 icons over 2,762 land cells).
+pub fn relief_icons_with(map: &MapData, density: f64, size_mul: f64) -> Vec<ReliefIcon> {
+    let density = if density.is_finite() { density.clamp(0.0, 6.0) } else { 1.0 };
+    let size_mul = if size_mul.is_finite() { size_mul.clamp(0.3, 2.5) } else { 1.0 };
     let mut out = Vec::new();
     for (idx, cell) in map.cells.iter().enumerate() {
         if !cell.is_land() || cell.river_owner != 0 || cell.burg != 0 {
@@ -386,15 +399,26 @@ pub fn relief_icons(map: &MapData) -> Vec<ReliefIcon> {
             } * (0.85 + hash01(idx, 0x512E) * 0.4);
             (kind, size, keep)
         };
-        if roll > keep { continue; }
-        // Small jitter + size cap so coastal icons stay on land.
-        let jx = (hash01(idx, 0x1177) - 0.5) * map.spacing * 0.36;
-        let jy = (hash01(idx, 0x2277) - 0.5) * map.spacing * 0.36;
-        let size = (size * (map.spacing / 11.76).clamp(0.45, 2.2)).min(map.spacing * 1.7);
-        out.push(ReliefIcon {
-            x: cell.x + jx, y: cell.y + jy, size, kind,
-            variant: 1 + (cell_hash(idx, 0x9A11) % 3) as u32,
-        });
+        // Expected icons in this cell; fractional part is a roll.
+        let expected = keep * density;
+        let mut copies = expected.floor() as usize;
+        if roll < expected.fract() { copies += 1; }
+        let base_size = (size * (map.spacing / 11.76).clamp(0.45, 2.2)
+            * size_mul).min(map.spacing * 2.3);
+        for copy in 0..copies {
+            let salt = (copy as u64).wrapping_mul(0xC0FFEE);
+            // First copy keeps the pass-15 jitter; extras scatter
+            // wider inside the cell like Azgaar's Poisson points.
+            let spread = if copy == 0 { 0.36 } else { 0.8 };
+            let jx = (hash01(idx, 0x1177 ^ salt) - 0.5) * map.spacing * spread;
+            let jy = (hash01(idx, 0x2277 ^ salt) - 0.5) * map.spacing * spread;
+            let size = base_size * if copy == 0 { 1.0 }
+                else { 0.8 + hash01(idx, 0x512E ^ salt) * 0.45 };
+            out.push(ReliefIcon {
+                x: cell.x + jx, y: cell.y + jy, size, kind,
+                variant: 1 + (cell_hash(idx, 0x9A11 ^ salt) % 3) as u32,
+            });
+        }
     }
     out.sort_by(|a, b| (a.y + a.size / 2.0).partial_cmp(&(b.y + b.size / 2.0)).unwrap());
     out
@@ -485,8 +509,8 @@ pub fn relief_glyph(kind: ReliefKind, variant: u32)
     }
 }
 
-fn draw_relief(img: &mut RgbImage, map: &MapData, scale: f64, margin: f64, top: f64) {
-    for icon in relief_icons(map) {
+fn draw_relief(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
+    for icon in relief_icons_with(map, layers.relief_density, layers.relief_size) {
         let (cx, cy) = (margin + icon.x * scale, top + icon.y * scale);
         let s = icon.size * scale;
         if cx < -s || cy < -s || cx > img.width() as f64 + s || cy > img.height() as f64 + s {
@@ -621,7 +645,7 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         }
     }
     if layers.relief {
-        draw_relief(&mut img, map, scale, margin, top);
+        draw_relief(&mut img, map, layers, scale, margin, top);
     }
     if layers.routes {
         for route in map.active_routes() {

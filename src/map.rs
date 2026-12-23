@@ -288,6 +288,23 @@ pub struct MapData {
     /// style record (labels.groups.*.attrs).
     pub label_style: crate::render::LabelStyle,
     label_style_orig: crate::render::LabelStyle,
+    /// Relief scatter multipliers, parsed from / saved to the
+    /// style record relief.options (Azgaar density 0.4 / size 0.7
+    /// = FG 1.0 / 1.0).
+    pub relief_density: f64,
+    pub relief_size: f64,
+    relief_orig: (f64, f64),
+    /// On save, rewrite the Azgaar relief record (grid+43) from
+    /// FG's derived icons instead of preserving the stored one.
+    pub relief_regenerate: bool,
+    /// Icons in the stored relief record as loaded.
+    pub relief_stored_count: usize,
+    /// Azgaar state-label mode (settings labels.groups[state].mode):
+    /// "auto" shortens small kingdoms to name only in Azgaar
+    /// (fit-state-label MIN_FULL_NAME_SIZE), "full" always shows
+    /// fullName ("Kingdom of X"), "short" always name.
+    pub kingdom_label_mode: String,
+    kingdom_label_mode_orig: String,
     /// Original font-size % of burg subgroups (city/village/…), so
     /// a town-scale edit preserves their ratios instead of
     /// flattening them to hard-coded baselines.
@@ -533,6 +550,17 @@ impl MapData {
         let distance_scale = settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
         let distance_unit = settings.pointer("/units/distance/unit").and_then(|v| v.as_str()).unwrap_or("km").to_string();
         let label_style = parse_label_style(lines.get(grid_line + 42).map(|s| s.as_str()));
+        let (relief_density, relief_size) = parse_relief_options(
+            lines.get(grid_line + 42).map(|s| s.as_str()));
+        let kingdom_label_mode = settings.pointer("/labels/groups")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find(|g| g["type"] == "state" || g["name"] == "state"))
+            .and_then(|g| g["mode"].as_str())
+            .filter(|m| matches!(*m, "auto" | "short" | "full"))
+            .unwrap_or("auto").to_string();
+        let relief_stored_count = lines.get(grid_line + 43)
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0);
         let label_subgroup_pct = parse_label_subgroup_pct(lines.get(grid_line + 42).map(|s| s.as_str()));
         let raw_states = json_array(at(8)?)?;
         let raw_burgs = json_array(at(9)?)?;
@@ -664,6 +692,13 @@ impl MapData {
             distance_unit,
             label_style,
             label_style_orig: label_style,
+            relief_density,
+            relief_size,
+            relief_orig: (relief_density, relief_size),
+            relief_regenerate: false,
+            relief_stored_count,
+            kingdom_label_mode: kingdom_label_mode.clone(),
+            kingdom_label_mode_orig: kingdom_label_mode,
             label_subgroup_pct,
             label_style_dirty: false,
             world: world.clone(),
@@ -980,6 +1015,26 @@ impl MapData {
                     settings["climate"]["winds"] = Value::Array(winds);
                     dirty = true;
                 }
+                if self.kingdom_label_mode != self.kingdom_label_mode_orig {
+                    if !settings["labels"].is_object() { settings["labels"] = serde_json::json!({}); }
+                    if !settings["labels"]["groups"].is_array() {
+                        settings["labels"]["groups"] = serde_json::json!([]);
+                    }
+                    if let Some(groups) = settings.pointer_mut("/labels/groups")
+                        .and_then(|v| v.as_array_mut()) {
+                        if !groups.iter().any(|g| g["type"] == "state" || g["name"] == "state") {
+                            groups.push(serde_json::json!({"name":"state","type":"state","isDefault":true}));
+                        }
+                        if let Some(g) = groups.iter_mut().find(|g| g["type"] == "state" || g["name"] == "state") {
+                            if self.kingdom_label_mode == "auto" {
+                                if let Some(o) = g.as_object_mut() { o.remove("mode"); }
+                            } else {
+                                g["mode"] = Value::String(self.kingdom_label_mode.clone());
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
                 if dirty { lines[1] = settings.to_string(); }
             }
         }
@@ -1064,6 +1119,36 @@ impl MapData {
                 }
             }
             lines[idx] = style.to_string();
+        }
+        // Relief: style options always follow the FG multipliers
+        // when edited; the stored icon record (grid+43) is only
+        // rewritten when regenerate is on, so a plain save keeps
+        // Azgaar's own scatter byte-identical.
+        let relief_edited = (self.relief_density, self.relief_size) != self.relief_orig;
+        if relief_edited || self.relief_regenerate {
+            let idx = self.grid_line + 42;
+            if lines.len() <= idx + 1 { lines.resize(idx + 2, String::new()); }
+            let mut style: Value = serde_json::from_str(&lines[idx])
+                .unwrap_or_else(|_| Value::Object(Default::default()));
+            if !style.is_object() { style = Value::Object(Default::default()); }
+            if !style["relief"].is_object() { style["relief"] = serde_json::json!({}); }
+            if !style["relief"]["options"].is_object() {
+                style["relief"]["options"] = serde_json::json!({});
+            }
+            // Only fields the user actually changed; never invent
+            // Azgaar's artwork set or rewrite untouched precision.
+            if self.relief_density != self.relief_orig.0 {
+                style["relief"]["options"]["density"] =
+                    Value::from(round2(0.4 * self.relief_density));
+            }
+            if self.relief_size != self.relief_orig.1 {
+                style["relief"]["options"]["size"] =
+                    Value::from(round2(0.7 * self.relief_size));
+            }
+            if relief_edited { lines[idx] = style.to_string(); }
+            if self.relief_regenerate {
+                lines[idx + 1] = self.relief_record_json();
+            }
         }
         // Pack burg array: cell -> burg id (0 = none).
         let burg_line = self.state_line - 8;
@@ -2632,6 +2717,66 @@ impl MapData {
         true
     }
 
+    /// Relief density/size multipliers + regenerate-on-save.
+    /// Returns false when unchanged/invalid.
+    pub fn set_relief(&mut self, density: f64, size: f64, regenerate: bool) -> bool {
+        if !density.is_finite() || !size.is_finite() { return false; }
+        let density = density.clamp(0.05, 6.0);
+        let size = size.clamp(0.3, 2.5);
+        if (density, size, regenerate)
+            == (self.relief_density, self.relief_size, self.relief_regenerate) {
+            return false;
+        }
+        self.relief_density = density;
+        self.relief_size = size;
+        self.relief_regenerate = regenerate;
+        true
+    }
+
+    /// Azgaar relief record (grid+43): [{type, variant?, x, y, s}]
+    /// from FG's derived icons, in Azgaar's own conventions
+    /// (model/physical/relief-generator.ts).
+    pub fn relief_record_json(&self) -> String {
+        use crate::render::ReliefKind as K;
+        let icons = crate::render::relief_icons(self);
+        let arr: Vec<Value> = icons.iter().map(|icon| {
+            // Azgaar draws s * style size option (0.7 * FG size
+            // multiplier, written on save); store s so the drawn
+            // size matches FG's icon size. x/y are the box's
+            // top-left corner, not the centre (relief-generator
+            // placePool: x = cx - s/2).
+            let s = (icon.size / (0.7 * self.relief_size.max(0.05))).clamp(4.0, 48.0);
+            let mut obj = serde_json::json!({
+                "type": icon.kind.azgaar_type(),
+                "x": round2(icon.x - s / 2.0), "y": round2(icon.y - s / 2.0),
+                "s": round2(s),
+            });
+            // Variant absent = 1; only types with alternates in
+            // Azgaar's TYPES carry 2+ (mount 6, hill 4, deciduous/
+            // swamp/deadTree 2, cactus/vulcan 3).
+            let max_variant = match icon.kind {
+                K::Mount | K::MountSnow => 6,
+                K::Hill => 4,
+                K::Vulcan | K::Cactus => 3,
+                K::Deciduous | K::Swamp | K::DeadTree => 2,
+                _ => 1,
+            };
+            if icon.variant > 1 && icon.variant <= max_variant {
+                obj["variant"] = Value::from(icon.variant);
+            }
+            obj
+        }).collect();
+        Value::Array(arr).to_string()
+    }
+
+    pub fn set_kingdom_label_mode(&mut self, mode: &str) -> bool {
+        if !matches!(mode, "auto" | "short" | "full") || mode == self.kingdom_label_mode {
+            return false;
+        }
+        self.kingdom_label_mode = mode.to_string();
+        true
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             cells_state: self.cells.iter().map(|c| c.state).collect(),
@@ -2653,6 +2798,8 @@ impl MapData {
             distance_unit: self.distance_unit.clone(),
             label_style: self.label_style,
             label_style_dirty: self.label_style_dirty,
+            relief: (self.relief_density, self.relief_size, self.relief_regenerate),
+            kingdom_label_mode: self.kingdom_label_mode.clone(),
             world: self.world.clone(),
             world_dirty: self.world_dirty,
             climate_applied_precip: self.climate_applied_precip,
@@ -2698,6 +2845,8 @@ impl MapData {
         self.distance_unit = snap.distance_unit.clone();
         self.label_style = snap.label_style;
         self.label_style_dirty = snap.label_style_dirty;
+        (self.relief_density, self.relief_size, self.relief_regenerate) = snap.relief;
+        self.kingdom_label_mode = snap.kingdom_label_mode.clone();
         self.world = snap.world.clone();
         self.world_dirty = snap.world_dirty;
         self.climate_applied_precip = snap.climate_applied_precip;
@@ -3354,6 +3503,8 @@ impl MapData {
         let mut layers = crate::render::Layers::default();
         layers.legend = true;
         layers.label_style = self.label_style;
+        layers.relief_density = self.relief_density;
+        layers.relief_size = self.relief_size;
         self.export_svg_layers(layers)
     }
 
@@ -3419,7 +3570,7 @@ impl MapData {
             }
         }
         if layers.relief && layers.terrain {
-            for icon in crate::render::relief_icons(self) {
+            for icon in crate::render::relief_icons_with(self, layers.relief_density, layers.relief_size) {
                 let ink = icon.kind.ink();
                 let (segs, discs) = crate::render::relief_glyph(icon.kind, icon.variant);
                 o.push_str(&format!(
@@ -3502,17 +3653,37 @@ impl MapData {
                 }
             }
         }
+        if layers.labels && layers.routes {
+            let mut routes: Vec<_> = self.active_routes()
+                .filter(|r| !r.name.is_empty() && !r.name.to_lowercase().contains("unnamed") && r.points.len() >= 2).collect();
+            routes.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
+            for route in routes.into_iter().take(30) {
+                let mid = route.points[route.points.len() / 2];
+                o.push_str(&format!(
+                    "<text data-route-label=\"{}\" x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
+                    Self::esc(&route.name), mid.0, mid.1 - 4.0, 10.0 * ls.route.scale,
+                    ls.route.color[0], ls.route.color[1], ls.route.color[2],
+                    halo_attrs(ls.route), Self::esc(&route.name)));
+            }
+        }
         for b in self.active_burgs().filter(|_| layers.towns) {
             let r = if b.capital { 3.4 } else { 1.7 };
             o.push_str(&format!(
                 "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r}\" fill=\"#faf7ee\" stroke=\"#2b261e\" stroke-width=\"1.2\"/>\n",
                 b.x, b.y));
-            if b.capital && layers.labels {
+            if layers.labels {
+                // All towns labelled (vector scales): capitals
+                // centred above the dot, towns right of it.
+                let (g, anchor, dx, dy, base) = if b.capital {
+                    (ls.capital, "middle", 0.0, -7.0, 12.0)
+                } else {
+                    (ls.town, "start", 4.0, 3.0, 9.0)
+                };
                 o.push_str(&format!(
-                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
-                    b.x, b.y - 7.0, 12.0 * ls.capital.scale,
-                    ls.capital.color[0], ls.capital.color[1], ls.capital.color[2],
-                    halo_attrs(ls.capital), Self::esc(&b.name)));
+                    "<text data-town-label=\"{}\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-family=\"Georgia,serif\" font-size=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
+                    Self::esc(&b.name), b.x + dx, b.y + dy, base * g.scale,
+                    g.color[0], g.color[1], g.color[2],
+                    halo_attrs(g), Self::esc(&b.name)));
             }
         }
         o.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#2b261e\" stroke-width=\"1.5\"/>\n"));
@@ -3706,7 +3877,11 @@ impl MapData {
             let icons = crate::render::relief_icons(self);
             let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
             for i in &icons { *kinds.entry(i.kind.azgaar_type()).or_default() += 1; }
-            out.push_str(&format!("Relief icons (derived): {} {kinds:?}\n", icons.len()));
+            out.push_str(&format!(
+                "Relief icons: {} derived (density x{:.2}, size x{:.2}), {} stored{}, regenerate on save: {}\n",
+                icons.len(), self.relief_density, self.relief_size,
+                self.relief_stored_count, format!(" derived kinds {kinds:?}"),
+                self.relief_regenerate));
             let ls = self.label_style;
             out.push_str(&format!(
                 "Label style: kingdom x{:.2} #{:02x}{:02x}{:02x} halo {} · capital x{:.2} · town x{:.2} · river x{:.2} · route x{:.2}\n",
@@ -4389,7 +4564,10 @@ impl MapData {
                     &format!("width=\"{}\" height=\"{}\"", width as i64, height as i64));
             }
         }
-        let world = MapData::parse(&lines.join("\r\n"))?;
+        let mut world = MapData::parse(&lines.join("\r\n"))?;
+        // Scaffold stored relief is empty: regenerate from the
+        // derived scatter on save so Azgaar shows relief too.
+        world.relief_regenerate = true;
         if world.land_cells() < 10 {
             return Err(MapError::Format("heightmap produced under 10 land cells".into()));
         }
@@ -4494,6 +4672,44 @@ fn flavour_set(flavour: &str) -> (&'static [&'static str], &'static [&'static st
     }
 }
 
+/// Curated stems per flavour: hand-picked roots that sound like
+/// places, so joins with endings read well (Alden+ford, Skar+vik)
+/// instead of random syllable soup (Memland, Velaland).
+fn flavour_stems(flavour: &str) -> &'static [&'static str] {
+    match flavour {
+        "Fjord" => &["skar", "brann", "grim", "hav", "kald", "nord", "ragn", "stein",
+            "tor", "vald", "brand", "frost", "gunn", "hald", "is", "jor",
+            "kell", "lind", "mar", "oss", "rann", "sig", "tarn", "ulf"],
+        "Highland" => &["brae", "cairn", "dun", "glen", "kerr", "loch", "mor", "rath",
+            "tarn", "brack", "corrie", "drum", "fell", "gar", "inver", "kel",
+            "laggan", "mun", "ness", "ord", "ross", "strath", "tor", "usk"],
+        "Riverine" => &["vel", "mir", "tarn", "zelen", "brod", "duna", "kamen", "lipa",
+            "morava", "nov", "ostrov", "rad", "slav", "treb", "ust", "voda",
+            "yar", "zora", "bel", "chern", "drag", "gora", "hrast", "ilmen"],
+        "Southern" => &["val", "sol", "mar", "terra", "alta", "bella", "campo", "dora",
+            "fior", "lago", "monte", "oliva", "pietra", "riva", "serra", "torre",
+            "villa", "aurelia", "calda", "fontana", "lucca", "mira", "ondina", "palma"],
+        "Desert" => &["qasr", "sahr", "amir", "badia", "dinar", "farah", "habib", "jabal",
+            "karim", "layla", "masr", "nur", "omar", "ramla", "safra", "tamar",
+            "wahat", "yasin", "zahra", "anbar", "bir", "dahab", "fajr", "ghadir"],
+        "Coastal" => &["hav", "mar", "strand", "vik", "holm", "nes", "sand", "tide",
+            "brine", "cape", "dune", "ebb", "firth", "gull", "harbour", "isle",
+            "keel", "lagoon", "mist", "north", "oyster", "port", "reef", "salt"],
+        "Steppe" => &["ak", "batu", "chagan", "erden", "gobi", "khan", "mongke", "naran",
+            "ordos", "saran", "temur", "ulaan", "yurt", "altan", "bor", "chuluun",
+            "davaa", "gerel", "khulan", "mergen", "nomgon", "oyun", "sukh", "tenger"],
+        "Forest" => &["ash", "birch", "briar", "elder", "fern", "grove", "hazel", "holly",
+            "linden", "moss", "oak", "rowan", "thorn", "willow", "alder", "beech",
+            "cedar", "elm", "fennel", "hart", "ivy", "juniper", "kestrel", "laurel"],
+        "Northern" => &["alden", "bren", "calden", "dunmore", "east", "fenn", "garrick", "hart",
+            "ingle", "kings", "lang", "mill", "north", "oak", "penn", "ravens",
+            "stan", "thorn", "ull", "west", "yar", "ashford", "belmont", "corbridge"],
+        _ => &["alden", "bel", "calden", "dun", "elm", "fenn", "gar", "hart",
+            "ingle", "kel", "lang", "mill", "nor", "oak", "penn", "ravens",
+            "stan", "thorn", "ull", "west", "yar", "ash", "belmont", "cor"],
+    }
+}
+
 fn generate_name(seed: u64, kind: &str, id: u32, attempt: u64, flavour: &str) -> String {
     let mut state = seed ^ ((id as u64) << 32) ^ attempt.wrapping_mul(0x9E37_79B9)
         ^ (kind.len() as u64 * 0x2545_F491);
@@ -4504,7 +4720,7 @@ fn generate_name(seed: u64, kind: &str, id: u32, attempt: u64, flavour: &str) ->
     let pick = |next: &mut dyn FnMut() -> u64, set: &'static [&'static str]| {
         set[(next() % set.len() as u64) as usize]
     };
-    let (onsets, vowels, codas, k_end, t_end, r_end, c_end) = flavour_set(flavour);
+    let (_, _, _, k_end, t_end, r_end, c_end) = flavour_set(flavour);
     let ending = match kind {
         "kingdom" => pick(&mut next, k_end),
         "town" => pick(&mut next, t_end),
@@ -4512,20 +4728,23 @@ fn generate_name(seed: u64, kind: &str, id: u32, attempt: u64, flavour: &str) ->
         "culture" => pick(&mut next, c_end),
         _ => "",
     };
-    // Stem: mostly one syllable (endings carry the flavour);
-    // two only with a short ending, so names stay 5-11 letters.
-    let syllables = if ending.len() >= 5 || next() % 4 != 0 { 1 } else { 2 };
-    let mut stem = String::new();
-    for i in 0..syllables {
-        stem.push_str(pick(&mut next, onsets));
-        stem.push_str(pick(&mut next, vowels));
-        if i + 1 < syllables || next() % 2 == 0 {
-            stem.push_str(pick(&mut next, codas));
-        }
-    }
-    // Avoid stuttering joins (stem already ends with the ending).
-    let mut name = if stem.ends_with(ending) || ending.is_empty() {
-        stem
+    let stem = pick(&mut next, flavour_stems(flavour));
+    // Join rules: drop a stem-final vowel before a vowel ending
+    // (terra+ana -> terrana, not terraana), avoid doubling the
+    // ending when the stem already carries it (qasr+qasr), and
+    // sometimes let a long stem stand alone as a kingdom name.
+    let vowel = |c: char| "aeiou".contains(c);
+    let mut name = if ending.is_empty()
+        || stem.ends_with(ending)
+        || (kind == "kingdom" && stem.len() >= 6 && next() % 3 == 0) {
+        stem.to_string()
+    } else if stem.chars().last().map(vowel).unwrap_or(false)
+        && ending.chars().next().map(vowel).unwrap_or(false) {
+        format!("{}{}", &stem[..stem.len() - 1], ending)
+    } else if stem.chars().last() == ending.chars().next() {
+        // Shared boundary letter reads as one (tarn+nes -> tarnes
+        // would stutter; keep both only for ss/ll style doubles).
+        format!("{stem}{ending}")
     } else {
         format!("{stem}{ending}")
     };
@@ -4565,6 +4784,8 @@ pub struct Snapshot {
     distance_unit: String,
     label_style: crate::render::LabelStyle,
     label_style_dirty: bool,
+    relief: (f64, f64, bool),
+    kingdom_label_mode: String,
     world: WorldSettings,
     world_dirty: bool,
     climate_applied_precip: f64,
@@ -4582,6 +4803,19 @@ fn json_array(line: &str) -> Result<Vec<Value>> {
 /// Label style from the Azgaar style record: font-size % relative
 /// to each group's baseline, fill colour, text-shadow halo.
 /// Missing/unparseable record -> editor defaults (never bricks load).
+/// Style record relief.options -> FG multipliers
+/// (Azgaar density 0.4 / size 0.7 are the FG 1.0 defaults).
+fn parse_relief_options(style_line: Option<&str>) -> (f64, f64) {
+    let Some(line) = style_line else { return (1.0, 1.0) };
+    let Ok(style) = serde_json::from_str::<Value>(line) else { return (1.0, 1.0) };
+    let opt = &style["relief"]["options"];
+    let density = opt["density"].as_f64().filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v / 0.4).clamp(0.05, 6.0)).unwrap_or(1.0);
+    let size = opt["size"].as_f64().filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v / 0.7).clamp(0.3, 2.5)).unwrap_or(1.0);
+    (density, size)
+}
+
 fn parse_label_style(line: Option<&str>) -> crate::render::LabelStyle {
     let mut out = crate::render::LabelStyle::default();
     let Some(style) = line.and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
@@ -5832,5 +6066,87 @@ mod tests {
         syn.save(&out2).unwrap();
         let re3 = MapData::load(&out2).unwrap();
         assert!((re3.label_style.kingdom.scale - 1.4).abs() < 0.02);
+    }
+
+    #[test]
+    fn pass16_relief_record_labels_names() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        assert_eq!(map.relief_stored_count, 8610);
+        assert_eq!((map.relief_density, map.relief_size), (1.0, 1.0));
+        assert_eq!(map.kingdom_label_mode, "auto");
+        // Preserve: plain save keeps stored relief byte-identical.
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let relief_line = |t: &str| t.lines().nth(175).unwrap_or("").to_string();
+        let out = std::env::temp_dir().join("fantasy-generator-pass16.map");
+        map.save(&out).unwrap();
+        assert_eq!(relief_line(&std::fs::read_to_string(&out).unwrap()),
+                   relief_line(&orig), "stored relief preserved");
+        // Density/size scale the scatter.
+        let base = crate::render::relief_icons(&map).len();
+        let sparse = crate::render::relief_icons_with(&map, 0.25, 1.0).len();
+        let dense = crate::render::relief_icons_with(&map, 3.0, 1.0).len();
+        assert!(sparse < base && dense > base * 2, "{sparse} {base} {dense}");
+        let big = crate::render::relief_icons_with(&map, 1.0, 1.6);
+        assert!(big.iter().map(|i| i.size).sum::<f64>()
+            > crate::render::relief_icons(&map).iter().map(|i| i.size).sum::<f64>() * 1.3);
+        // Regenerate: record rewritten in Azgaar conventions.
+        assert!(map.set_relief(1.5, 1.2, true));
+        assert!(!map.set_relief(1.5, 1.2, true), "no-op refused");
+        assert!(map.set_kingdom_label_mode("full"));
+        assert!(!map.set_kingdom_label_mode("bogus"));
+        map.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let gl = text.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let rec: Value = serde_json::from_str(text.lines().nth(gl + 43).unwrap()).unwrap();
+        let arr = rec.as_array().unwrap();
+        assert_eq!(arr.len(), crate::render::relief_icons(&map).len());
+        assert!(arr.len() > base, "density 1.5 grows record");
+        for icon in arr {
+            let (x, y, sz) = (icon["x"].as_f64().unwrap(), icon["y"].as_f64().unwrap(),
+                              icon["s"].as_f64().unwrap());
+            assert!(sz >= 4.0 && sz <= 48.0);
+            // Centre (x+s/2) sits on/near land.
+            assert!(map.cells.iter().any(|c| c.is_land()
+                && (c.x - (x + sz / 2.0)).abs() < 9.0
+                && (c.y - (y + sz / 2.0)).abs() < 9.0), "icon centre on land {icon}");
+            if let Some(v) = icon["variant"].as_u64() {
+                assert!((2..=6).contains(&v));
+                assert!(matches!(icon["type"].as_str().unwrap(),
+                    "mount" | "mountSnow" | "hill" | "vulcan" | "cactus"
+                    | "deciduous" | "swamp" | "deadTree"));
+            }
+        }
+        let style: Value = serde_json::from_str(text.lines().nth(gl + 42).unwrap()).unwrap();
+        assert_eq!(style["relief"]["options"]["density"], 0.6);
+        assert_eq!(style["relief"]["options"]["size"], 0.84);
+        assert_eq!(style["relief"]["options"]["set"], "illustrated");
+        let settings: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        let state_group = settings["labels"]["groups"].as_array().unwrap()
+            .iter().find(|g| g["name"] == "state").unwrap();
+        assert_eq!(state_group["mode"], "full");
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.relief_stored_count, arr.len());
+        assert!((re.relief_density - 1.5).abs() < 0.01);
+        assert!((re.relief_size - 1.2).abs() < 0.01);
+        assert_eq!(re.kingdom_label_mode, "full");
+        assert!(!re.relief_regenerate, "reload defaults to preserve");
+        // SVG: every town + route labelled.
+        let svg = map.export_svg();
+        assert_eq!(svg.matches("data-town-label=").count(), 98);
+        assert!(svg.matches("data-route-label=").count() >= 10);
+        // Names: curated stems, no soup joins, fullName prefix.
+        let props = map.propose_names(15, &["kingdom", "town"], true);
+        for p in &props {
+            assert!(!p.new.contains("landland") && !p.new.contains("aa")
+                || p.new == "Aurelia", "awkward join {}", p.new);
+            assert!(p.new.len() >= 4 && p.new.len() <= 14, "{}", p.new);
+        }
+        let mut named = MapData::load(&path).unwrap();
+        assert_eq!(named.apply_name_proposals(&props), props.len());
+        assert!(named.active_states().all(|s|
+            s.full_name == format!("Kingdom of {}", s.name)),
+            "every kingdom fullName carries the prefix: {:?}",
+            named.active_states().map(|s| &s.full_name).collect::<Vec<_>>());
     }
 }

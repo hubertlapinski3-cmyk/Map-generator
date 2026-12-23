@@ -276,4 +276,52 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         draw_text_halo(img,&gf,&b.name,lx,ly,px,0.3,gstyle.color,gstyle.halo.then_some(gstyle.halo_color));
         placed.push(Placed{x:lx,y:ly,w:w+4.0,h:h+2.0});
     }
+
+    // River + route labels: longest first, midpoint anchor,
+    // collision-filtered against everything already placed.
+    // Rivers in blue italic-look (Garamond, river style colour),
+    // routes in route style colour. Only at readable scales.
+    if scale >= 0.6 {
+        if layers.rivers {
+            let g = layers.label_style.river;
+            let px = (19.0 * scale.max(0.6) * g.scale) as f32;
+            let mut rivers: Vec<_> = map.active_rivers()
+                .filter(|r| !r.name.is_empty() && r.cells.len() >= 3).collect();
+            rivers.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
+            let mut drawn = 0;
+            for river in rivers {
+                if drawn >= 36 { break; }
+                let mid = river.cells[river.cells.len() / 2];
+                let Some(c) = map.cells.get(mid) else { continue };
+                let (sx, sy) = pt(c.x, c.y - 5.0);
+                let w = text_width(&gf, &river.name, px, 0.3) as f64;
+                let h = px as f64 * 0.72;
+                if overlap_area(&placed, sx, sy, w + 4.0, h + 2.0) > 0.0 { continue; }
+                draw_text_halo(img, &gf, &river.name, sx, sy, px, 0.3,
+                    g.color, g.halo.then_some(g.halo_color));
+                placed.push(Placed { x: sx, y: sy, w: w + 4.0, h: h + 2.0 });
+                drawn += 1;
+            }
+        }
+        if layers.routes {
+            let g = layers.label_style.route;
+            let px = (18.0 * scale.max(0.6) * g.scale) as f32;
+            let mut routes: Vec<_> = map.active_routes()
+                .filter(|r| !r.name.is_empty() && !r.name.to_lowercase().contains("unnamed") && r.points.len() >= 2).collect();
+            routes.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
+            let mut drawn = 0;
+            for route in routes {
+                if drawn >= 24 { break; }
+                let mid = route.points[route.points.len() / 2];
+                let (sx, sy) = pt(mid.0, mid.1 - 5.0);
+                let w = text_width(&gf, &route.name, px, 0.3) as f64;
+                let h = px as f64 * 0.72;
+                if overlap_area(&placed, sx, sy, w + 4.0, h + 2.0) > 0.0 { continue; }
+                draw_text_halo(img, &gf, &route.name, sx, sy, px, 0.3,
+                    g.color, g.halo.then_some(g.halo_color));
+                placed.push(Placed { x: sx, y: sy, w: w + 4.0, h: h + 2.0 });
+                drawn += 1;
+            }
+        }
+    }
 }

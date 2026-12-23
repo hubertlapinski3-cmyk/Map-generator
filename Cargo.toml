@@ -1,6 +1,6 @@
 [package]
 name = "fantasy-generator"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 description = "ARE-first fantasy map editor in pure Rust (egui), with Azgaar .map compatibility"
 license = "MIT"
