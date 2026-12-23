@@ -2130,6 +2130,51 @@ impl MapData {
         if pack_n == 0 {
             return Err(MapError::Format("heightmap land missed the grid — no pack cells".into()));
         }
+        // Scaffold style: the ARE template is the pale Ancient preset
+        // (parchment ocean #e1d0bc, landmass #e3dfce, heightmap at
+        // 0.7 opacity blurred with skip 2) — with no states wash a
+        // blank world renders near-white in Azgaar, coastlines
+        // invisible. Rewrite the style record (grid+42) and layer
+        // record (grid+44) for clear terrain: blue ocean, green
+        // landmass base, full-opacity unblurred heightmap, dark
+        // coastline stroke, ocean/landmass/coastline layers active.
+        if let Ok(mut style) = serde_json::from_str::<Value>(&lines[grid_line + 42]) {
+            style["ocean"]["groups"]["base"]["attrs"]["fill"] = "#9fc3e0".into();
+            style["ocean"]["groups"]["pattern"]["attrs"]["opacity"] = 0.into();
+            style["ocean"]["options"]["bands"]["color"] = "#7fb0d8".into();
+            style["ocean"]["options"]["bands"]["shore"] = "#5d8fb8".into();
+            style["landmass"]["attrs"]["fill"] = "#aac378".into();
+            style["landmass"]["attrs"]["opacity"] = 1.into();
+            style["texture"]["attrs"]["opacity"] = 0.into();
+            style["heightmap"]["groups"]["landHeights"]["attrs"]["opacity"] = 1.into();
+            style["heightmap"]["groups"]["landHeights"]["attrs"]["filter"] = Value::Null;
+            style["heightmap"]["groups"]["landHeights"]["options"]["skip"] = 0.into();
+            style["heightmap"]["groups"]["oceanHeights"]["attrs"]["opacity"] = 1.into();
+            style["heightmap"]["groups"]["oceanHeights"]["attrs"]["filter"] = Value::Null;
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"] = "#3d4a42".into();
+            style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"] = 0.8.into();
+            style["coastline"]["groups"]["lake_island"]["attrs"]["stroke"] = "#3d5a74".into();
+            style["coastline"]["groups"]["lake_island"]["attrs"]["stroke-width"] = 0.8.into();
+            lines[grid_line + 42] = style.to_string();
+        }
+        if let Ok(mut layers) = serde_json::from_str::<Value>(&lines[grid_line + 44]) {
+            layers["active"] = serde_json::json!(["ocean", "landmass", "heightmap",
+                "lakes", "coastline", "rivers", "states", "borders", "routes",
+                "burgIcons", "labels", "scaleBar"]);
+            lines[grid_line + 44] = layers.to_string();
+        }
+        settings["style"]["preset"] = "default".into();
+        lines[1] = settings.to_string();
+        // Stored SVG group attrs mirror the style record; patch the
+        // pale fills so even a non-redrawing load shows terrain.
+        for line in lines.iter_mut() {
+            if line.contains("id=\"landmass\"") {
+                *line = line.replace("fill=\"#e3dfce\"", "fill=\"#aac378\"");
+            }
+            if line.contains("fill=\"#e1d0bc\"") {
+                *line = line.replace("fill=\"#e1d0bc\"", "fill=\"#9fc3e0\"");
+            }
+        }
         // Templated SVG records still declare ARE's 960x1440 canvas;
         // rewrite them to the scaffold shape so Azgaar does not clip.
         for line in lines.iter_mut() {
@@ -2749,6 +2794,22 @@ mod tests {
         assert_eq!(re.active_states().count(), 1);
         assert_eq!(re.cells.len(), world.cells.len());
         assert_eq!(re.land_cells(), world.land_cells());
+        // Scaffold style must not be the pale Ancient template:
+        // Azgaar showed near-white terrain/coastlines for blanks.
+        let saved = std::fs::read_to_string(&out).unwrap();
+        assert!(saved.contains("\"fill\":\"#9fc3e0\""), "blue ocean base");
+        assert!(saved.contains("\"fill\":\"#aac378\""), "green landmass base");
+        assert!(!saved.contains("#e1d0bc") && !saved.contains("#e3dfce"),
+            "no parchment fills left");
+        let style_line = saved.lines().find(|l| l.starts_with("{\"biomes\"")).unwrap();
+        let style: Value = serde_json::from_str(style_line).unwrap();
+        assert_eq!(style["heightmap"]["groups"]["landHeights"]["attrs"]["opacity"], 1);
+        assert_eq!(style["heightmap"]["groups"]["landHeights"]["options"]["skip"], 0);
+        assert_eq!(style["coastline"]["groups"]["sea_island"]["attrs"]["stroke"], "#3d4a42");
+        let layers_line = saved.lines().find(|l| l.starts_with("{\"active\":[")).unwrap();
+        for layer in ["ocean", "landmass", "heightmap", "coastline"] {
+            assert!(layers_line.contains(&format!("\"{layer}\"")), "{layer} active");
+        }
         // Aspect options: landscape doodle keeps its shape by default,
         // explicit shapes are honoured exactly.
         let mut img2 = image::GrayImage::new(160, 80);

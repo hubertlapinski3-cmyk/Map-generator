@@ -91,6 +91,9 @@ pub struct App {
     selected_river: Option<u32>,
     selected_route: Option<u32>,
     terrain_cache: Option<(u64, egui::Mesh)>,
+    /// Cached coarse land/state grid for label scoring (keyed by
+    /// cell state+height hash); was rebuilt every frame.
+    label_grid_cache: Option<(u64, std::rc::Rc<Vec<bool>>, std::rc::Rc<Vec<u32>>)>,
     frame_ms: f32,
     selected_burg: Option<u32>,
     new_town_name: String,
@@ -192,6 +195,7 @@ impl App {
             selected_river: None,
             selected_route: None,
             terrain_cache: None,
+            label_grid_cache: None,
             frame_ms: 0.0,
             selected_burg: None,
             new_town_name: String::new(),
@@ -278,6 +282,7 @@ impl App {
         self.selected_river = None;
         self.selected_route = None;
         self.terrain_cache = None;
+        self.label_grid_cache = None;
         self.pending_stroke_snapshot = None;
         self.stroke_snapshot_taken = false;
         self.last_paint_pos = None;
@@ -864,7 +869,10 @@ impl eframe::App for App {
         if keys.6 && !typing && !modal_open { self.search_focus = true; }
         if keys.7 && !typing && !modal_open { self.fit_pending = true; }
         if keys.8 {
-            // Esc during an inspector rename restores the original.
+            // Esc stacking: exactly ONE layer per press, topmost
+            // first — rename session, inline label edit, help,
+            // dialogs (innermost first), welcome, then transient
+            // measure/search. Was: one Esc cancelled everything.
             if let Some((kind, id, original, _buffer)) = self.rename_session.take() {
                 if let Some(map) = &mut self.map {
                     match kind.as_str() {
@@ -882,9 +890,15 @@ impl eframe::App for App {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
-            }
-            // Esc cancels the topmost dialog first, then transient state.
-            if self.heightmap.is_some() && !self.pending_scaffold {
+            } else if self.label_edit.is_some() {
+                self.label_edit = None;
+                self.status = "Rename cancelled".into();
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            } else if self.show_help {
+                self.show_help = false;
+            } else if self.heightmap.is_some() && !self.pending_scaffold {
                 self.heightmap = None;
                 self.heightmap_texture = None;
                 self.status = "Heightmap import cancelled".into();
@@ -896,12 +910,17 @@ impl eframe::App for App {
                 self.pending_open = None;
             } else if self.pending_scaffold {
                 self.pending_scaffold = false;
+            } else if self.pending_recovery.is_some() {
+                self.pending_recovery = None;
+            } else if self.pending_untitled_recovery.is_some() {
+                self.pending_untitled_recovery = None;
             } else if self.show_welcome {
                 self.show_welcome = false;
+            } else if !self.measure.is_empty() {
+                self.measure.clear();
+            } else if !self.search.is_empty() {
+                self.search.clear();
             }
-            self.show_help = false;
-            self.measure.clear();
-            self.search.clear();
         }
         if keys.9 && !typing && !modal_open {
             self.show_chrome = !self.show_chrome;
@@ -2709,33 +2728,55 @@ impl App {
             }
         }
 
-        // Coarse land grid for capital-label scoring: labels stay on
-        // their landmass instead of drifting over ocean (Velgrad /
-        // Tarnport sat west over water). Built once per frame.
-        let land_grid: Vec<bool> = {
-            let (cols, rows) = (96usize, 144usize);
-            let mut g = vec![false; cols * rows];
-            for c in &map.cells {
-                let gx = ((c.x / map.width.max(1.0)) * cols as f64) as usize;
-                let gy = ((c.y / map.height.max(1.0)) * rows as f64) as usize;
-                if gx < cols && gy < rows && c.is_land() { g[gy * cols + gx] = true; }
+        // Coarse land/state grid for label scoring, CACHED keyed by
+        // cell state+height hash (was rebuilt every frame). Kingdom
+        // labels score against their own territory, capitals against
+        // land — HAVSTRAND/QASRAL escaped their territory at fit
+        // zoom because only water was penalised.
+        let (land_grid, state_grid) = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            (map.width.to_bits(), map.height.to_bits(), map.cells.len()).hash(&mut hasher);
+            for c in &map.cells { (c.state, c.height.to_bits()).hash(&mut hasher); }
+            let key = hasher.finish();
+            if self.label_grid_cache.as_ref().map(|(k, _, _)| *k) != Some(key) {
+                let (cols, rows) = (96usize, 144usize);
+                let mut g = vec![false; cols * rows];
+                let mut sg = vec![0u32; cols * rows];
+                for c in &map.cells {
+                    let gx = ((c.x / map.width.max(1.0)) * cols as f64) as usize;
+                    let gy = ((c.y / map.height.max(1.0)) * rows as f64) as usize;
+                    if gx < cols && gy < rows && c.is_land() {
+                        g[gy * cols + gx] = true;
+                        sg[gy * cols + gx] = c.state;
+                    }
+                }
+                self.label_grid_cache = Some((key, std::rc::Rc::new(g), std::rc::Rc::new(sg)));
             }
-            g
+            let (_, g, sg) = self.label_grid_cache.as_ref().unwrap();
+            (g.clone(), sg.clone())
         };
-        let water_fraction = |r: egui::Rect| -> f32 {
+        let grid_fraction = |r: egui::Rect, want_state: Option<u32>| -> f32 {
             let (cols, rows) = (96usize, 144usize);
-            let mut water = 0; let mut total = 0;
+            let mut miss = 0; let mut total = 0;
             for fy in [0.1f32, 0.5, 0.9] { for fx in [0.05f32, 0.27, 0.5, 0.73, 0.95] {
                 let pos = Pos2::new(r.min.x + r.width() * fx, r.min.y + r.height() * fy);
                 let (mx, my) = to_map(pos);
                 total += 1;
-                if mx < 0.0 || my < 0.0 || mx >= map.width || my >= map.height { water += 1; continue; }
+                if mx < 0.0 || my < 0.0 || mx >= map.width || my >= map.height { miss += 1; continue; }
                 let gx = ((mx / map.width) * cols as f64) as usize;
                 let gy = ((my / map.height) * rows as f64) as usize;
-                if !land_grid[gy.min(rows - 1) * cols + gx.min(cols - 1)] { water += 1; }
+                let idx = gy.min(rows - 1) * cols + gx.min(cols - 1);
+                let ok = match want_state {
+                    Some(st) => state_grid[idx] == st,
+                    None => land_grid[idx],
+                };
+                if !ok { miss += 1; }
             } }
-            water as f32 / total as f32
+            miss as f32 / total as f32
         };
+        let water_fraction = |r: egui::Rect| grid_fraction(r, None);
 
         // Towns + labels with declutter
         let cinzel = |size: f32| egui::FontId::new(size, egui::FontFamily::Name("cinzel".into()));
@@ -2779,9 +2820,12 @@ impl App {
                             base = cpos + dir * 48.0;
                         }
                     }
-                    let size = (26.0 * zoom).clamp(12.0, 30.0);
+                    // Try shrinking before escaping: narrow/small
+                    // kingdoms (HAVSTRAND, QASRAL) get a smaller
+                    // label inside their territory instead of a
+                    // full-size one spilling over neighbours/sea.
                     let text = s.name.to_uppercase();
-                    let tsize = painter.layout_no_wrap(text.clone(), cinzel(size), Color32::WHITE).size();
+                    let base_size = (26.0 * zoom).clamp(12.0, 30.0);
                     let offsets = [
                         Vec2::ZERO, Vec2::new(0.0, -30.0), Vec2::new(0.0, 30.0),
                         Vec2::new(-52.0, 0.0), Vec2::new(52.0, 0.0),
@@ -2791,24 +2835,39 @@ impl App {
                         Vec2::new(-84.0, -30.0), Vec2::new(84.0, -30.0),
                         Vec2::new(-84.0, 30.0), Vec2::new(84.0, 30.0),
                     ];
-                    let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
-                    for off in offsets {
-                        let pos = base + off;
-                        let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
-                        let label_overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
-                        let overlap: f32 = label_overlap
-                            + dot_obstacles.iter().map(|p| overlap_area(*p, r)).sum::<f32>() * 3.0;
-                        let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5 + water_fraction(r) * 1500.0;
-                        if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
-                            best = Some((score, pos, r, label_overlap));
+                    // (score, pos, rect, label_overlap, escape, size)
+                    let mut best: Option<(f32, Pos2, egui::Rect, f32, f32, f32)> = None;
+                    for shrink in [1.0f32, 0.82, 0.66] {
+                        let size = (base_size * shrink).max(10.5);
+                        if shrink < 1.0 && size >= base_size { continue; }
+                        let tsize = painter.layout_no_wrap(text.clone(), cinzel(size), Color32::WHITE).size();
+                        for off in offsets {
+                            // Clamp inside the canvas: never clip.
+                            let half = (tsize + Vec2::new(8.0, 4.0)) / 2.0;
+                            let pos = Pos2::new(
+                                (base.x + off.x).clamp(rect.min.x + half.x + 2.0, rect.max.x - half.x - 2.0),
+                                (base.y + off.y).clamp(rect.min.y + half.y + 2.0, rect.max.y - half.y - 2.0),
+                            );
+                            let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
+                            let label_overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
+                            let overlap: f32 = label_overlap
+                                + dot_obstacles.iter().map(|p| overlap_area(*p, r)).sum::<f32>() * 3.0;
+                            let escape = grid_fraction(r, Some(s.id));
+                            let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5
+                                + escape * 4200.0 + (1.0 - shrink) * 260.0;
+                            if best.map(|(bs, _, _, _, _, _)| score < bs).unwrap_or(true) {
+                                best = Some((score, pos, r, label_overlap, escape, size));
+                            }
                         }
                     }
-                    let (_, pos, label_rect, overlap) = best.unwrap();
-                    // At fit zoom a small kingdom whose label cannot
-                    // clear its neighbours hides rather than stacking;
+                    let (_, pos, label_rect, overlap, escape, size) = best.unwrap();
+                    // At fit zoom a label that still mostly escapes
+                    // its territory (or stacks on neighbours) hides
+                    // rather than lying about where the kingdom is;
                     // it returns as soon as you zoom in.
                     let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
-                    if zoom < 0.7 && cells < 160 && overlap > label_rect.area() * 0.30 {
+                    if zoom < 0.7 && ((cells < 160 && overlap > label_rect.area() * 0.30)
+                        || escape > 0.55) {
                         continue;
                     }
                     for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
