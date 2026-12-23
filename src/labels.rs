@@ -42,7 +42,7 @@ fn draw_text_halo(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64,
             let bounds = outlined.px_bounds();
             let halo_col = halo.unwrap_or(color);
             let passes: &[(i32,i32,[u8;3])] = if halo.is_some() {
-                &[(-1,0,halo_col),(1,0,halo_col),(0,-1,halo_col),(0,1,halo_col),(0,0,color),(0,0,color)]
+                &[(-1,0,halo_col),(1,0,halo_col),(0,-1,halo_col),(0,1,halo_col),(0,0,color)]
             } else { &[(0,0,color)] };
             for &(dx,dy,col) in passes {
                 outlined.draw(|gx, gy, cov| {

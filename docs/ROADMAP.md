@@ -54,6 +54,7 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Submap crop + canvas resample safe subset (pass 19)
 - [x] Azgaar reload verification for edit classes through pass 18 (pass-19 submap pending)
 - [x] Docs/packaging: README install/run (Mac/Windows/Linux), CI macOS .app bundle zip + Windows zip + Linux tarball, v0.20.0 (pass 20; CI itself still never run)
+- [x] Icon (SVG/PNG/.icns/.ico, window + mac bundle + Windows exe resource + Linux desktop/hicolor, universal2 mac), shortcut audit (Tab trap, modifier-blind keys, ?-close, Cmd/Ctrl labels, arrows/+/-/D/F11), AccessKit + named custom controls, atlas/3D perf (span fills, glyph/sampler/colour caches) + `--bench` profile, v0.21.0 (pass 21)
 
 ## Next candidates (in value order)
 

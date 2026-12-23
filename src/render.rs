@@ -258,14 +258,20 @@ impl Default for Layers {
 
 fn disc_blend(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3], alpha: f64) {
     let (w, h) = (img.width() as i32, img.height() as i32);
-    for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
-        for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
-            if x < 0 || y < 0 || x >= w || y >= h { continue; }
+    let y0 = ((cy - r).floor() as i32).max(0);
+    let y1 = ((cy + r).ceil() as i32).min(h - 1);
+    let x0 = ((cx - r).floor() as i32).max(0);
+    let x1 = ((cx + r).ceil() as i32).min(w - 1);
+    let buf = img.as_mut();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
             let d = ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() / r;
             if d <= 1.0 {
                 let a = alpha * (1.0 - d * d);
-                let old = img.get_pixel(x as u32, y as u32).0;
-                img.put_pixel(x as u32, y as u32, Rgb(blend(old, color, a)));
+                let i = (y as usize * w as usize + x as usize) * 3;
+                for k in 0..3 {
+                    buf[i + k] = (buf[i + k] as f64 * (1.0 - a) + color[k] as f64 * a).round() as u8;
+                }
             }
         }
     }
@@ -274,14 +280,19 @@ fn disc_blend(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3], alph
 fn disc(img: &mut RgbImage, cx: f64, cy: f64, r: f64, color: [u8; 3]) {
     let (w, h) = (img.width() as i32, img.height() as i32);
     let r2 = r * r;
-    for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
-        for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
-            if x < 0 || y < 0 || x >= w || y >= h {
-                continue;
-            }
-            if (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2) <= r2 {
-                img.put_pixel(x as u32, y as u32, Rgb(color));
-            }
+    let y0 = ((cy - r).floor() as i32).max(0);
+    let y1 = ((cy + r).ceil() as i32).min(h - 1);
+    let buf = img.as_mut();
+    for y in y0..=y1 {
+        let dy = y as f64 - cy;
+        let dx_max = (r2 - dy * dy).max(0.0).sqrt();
+        let x0 = ((cx - dx_max).ceil() as i32).max(0);
+        let x1 = ((cx + dx_max).floor() as i32).min(w - 1);
+        if x0 > x1 { continue; }
+        let row = y as usize * w as usize * 3;
+        for x in x0..=x1 {
+            let i = row + x as usize * 3;
+            buf[i] = color[0]; buf[i + 1] = color[1]; buf[i + 2] = color[2];
         }
     }
 }
@@ -290,13 +301,13 @@ fn fill_polygon(img: &mut RgbImage, poly: &[(f64, f64)], color: [u8; 3]) {
     if poly.len() < 3 {
         return;
     }
-    let min_y = poly.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor() as i32;
-    let max_y = poly.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil() as i32;
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let min_y = (poly.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor() as i32).max(0);
+    let max_y = (poly.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil() as i32).min(h - 1);
+    let mut xs: Vec<f64> = Vec::with_capacity(8);
+    let buf = img.as_mut();
     for y in min_y..=max_y {
-        if y < 0 || y >= img.height() as i32 {
-            continue;
-        }
-        let mut xs = Vec::new();
+        xs.clear();
         for pair in poly.windows(2).chain(std::iter::once([poly[poly.len() - 1], poly[0]].as_slice())) {
             let (x1, y1) = pair[0];
             let (x2, y2) = pair[1];
@@ -306,10 +317,13 @@ fn fill_polygon(img: &mut RgbImage, poly: &[(f64, f64)], color: [u8; 3]) {
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for pair in xs.chunks_exact(2) {
-            for x in pair[0].ceil() as i32..=pair[1].floor() as i32 {
-                if x >= 0 && x < img.width() as i32 {
-                    img.put_pixel(x as u32, y as u32, Rgb(color));
-                }
+            let x0 = (pair[0].ceil() as i32).max(0);
+            let x1 = (pair[1].floor() as i32).min(w - 1);
+            if x0 > x1 { continue; }
+            let row = y as usize * w as usize * 3;
+            for x in x0..=x1 {
+                let i = row + x as usize * 3;
+                buf[i] = color[0]; buf[i + 1] = color[1]; buf[i + 2] = color[2];
             }
         }
     }
@@ -324,24 +338,32 @@ fn line(img: &mut RgbImage, a: (f64, f64), b: (f64, f64), color: [u8; 3]) {
 }
 
 pub fn line_w(img: &mut RgbImage, a: (f64,f64), b: (f64,f64), color: [u8;3], r: f64) {
-    let steps = (((b.0-a.0).powi(2)+(b.1-a.1).powi(2)).sqrt() as usize).max(1);
+    // Stamp discs every ~0.8r instead of every pixel: same stroke,
+    // far fewer disc fills on thick borders/rivers (pass 21).
+    let len = ((b.0-a.0).powi(2)+(b.1-a.1).powi(2)).sqrt();
+    let steps = ((len / (r * 0.8).max(0.6)).ceil() as usize).max(1);
     for i in 0..=steps { let t=i as f64/steps as f64; disc(img, a.0+(b.0-a.0)*t, a.1+(b.1-a.1)*t, r, color); }
 }
 pub fn dashed_line(img: &mut RgbImage, a: (f64,f64), b: (f64,f64), color: [u8;3], dash: f64) {
     let len=((b.0-a.0).powi(2)+(b.1-a.1).powi(2)).sqrt();
-    let steps=(len as usize).max(1);
+    let steps=((len/0.75).ceil() as usize).max(1);
     for i in 0..=steps { let t=i as f64/steps as f64; if (t*len/dash)%2.0<1.0 { disc(img,a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t,0.9,color); } }
 }
 /// Shared Voronoi edge between two cells (common polygon vertices).
 pub fn shared_edge(a: &crate::map::Cell, b: &crate::map::Cell) -> Option<((f64,f64),(f64,f64))> {
-    let mut common: Vec<(f64,f64)> = Vec::new();
+    let mut first: Option<(f64, f64)> = None;
     for &p in &a.polygon {
-        if b.polygon.iter().any(|&q| (p.0-q.0).abs()<0.6 && (p.1-q.1).abs()<0.6)
-            && !common.iter().any(|&q| (p.0-q.0).abs()<0.6 && (p.1-q.1).abs()<0.6) {
-            common.push(p);
+        if b.polygon.iter().any(|&q| (p.0-q.0).abs()<0.6 && (p.1-q.1).abs()<0.6) {
+            match first {
+                None => first = Some(p),
+                Some(f) if (p.0-f.0).abs()>=0.6 || (p.1-f.1).abs()>=0.6 => {
+                    return Some((f, p));
+                }
+                _ => {}
+            }
         }
     }
-    if common.len()>=2 { Some((common[0],common[1])) } else { None }
+    None
 }
 
 
@@ -580,6 +602,11 @@ pub fn relief_glyph(kind: ReliefKind, variant: u32)
 }
 
 fn draw_relief(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, margin: f64, top: f64) {
+    // Glyph segment lists cached per (kind, variant): was two Vec
+    // allocations per icon per render (pass 21).
+    let mut glyphs: std::collections::HashMap<(u8, u32),
+        (Vec<((f64, f64), (f64, f64))>, Vec<((f64, f64), f64)>)> =
+        std::collections::HashMap::new();
     for icon in relief_icons_with(map, layers.relief_density, layers.relief_size) {
         let (cx, cy) = (margin + icon.x * scale, top + icon.y * scale);
         let s = icon.size * scale;
@@ -587,12 +614,13 @@ fn draw_relief(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64, ma
             continue;
         }
         let ink = icon.kind.ink();
-        let (segs, discs) = relief_glyph(icon.kind, icon.variant);
-        for (a, b) in &segs {
+        let (segs, discs) = glyphs.entry((icon.kind as u8, icon.variant))
+            .or_insert_with(|| relief_glyph(icon.kind, icon.variant));
+        for (a, b) in segs.iter() {
             line_w(img, (cx + a.0 * s, cy + a.1 * s), (cx + b.0 * s, cy + b.1 * s),
                    ink, 0.72 * scale.max(0.55));
         }
-        for (c, rad) in &discs {
+        for (c, rad) in discs.iter() {
             disc(img, cx + c.0 * s, cy + c.1 * s, rad * s, ink);
         }
     }
@@ -633,9 +661,18 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     let pt = |x: f64, y: f64| (margin + x * scale, top + y * scale);
     // Sea panel
     let (sx, sy) = pt(0.0, 0.0);
-    for y in sy as u32..(sy + map.height * scale) as u32 {
-        for x in sx as u32..(sx + map.width * scale) as u32 {
-            if x < w && y < h { img.put_pixel(x, y, Rgb(palette(layers.palette).water_shallow_deep.last().copied().unwrap_or(WATER[0]))); }
+    {
+        let deep = palette(layers.palette).water_shallow_deep.last().copied().unwrap_or(WATER[0]);
+        let (x0, y0) = (sx as u32, sy as u32);
+        let x1 = ((sx + map.width * scale) as u32).min(w);
+        let y1 = ((sy + map.height * scale) as u32).min(h);
+        let buf = img.as_mut();
+        for y in y0..y1 {
+            let row = y as usize * w as usize * 3;
+            for x in x0..x1 {
+                let i = row + x as usize * 3;
+                buf[i] = deep[0]; buf[i + 1] = deep[1]; buf[i + 2] = deep[2];
+            }
         }
     }
     // Shallow-water halo: soft discs around coastal land, under land fill.

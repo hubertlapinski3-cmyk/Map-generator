@@ -19,11 +19,13 @@ Azgaar `.map` files so existing worlds keep working.
 Editor-first app. Dark modern chrome (tool rail, inspector, presets, search, status bar), atlas/Islamabad canvas, map is the hero.
 Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 
+<img src="assets/icon/icon-128.png" width="96" alt="FantasyGenerator icon">
+
 ![FantasyGenerator editing ARE](docs/gui.png)
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.20, pass 20 — docs/packaging):
+Working now (v0.21, pass 21 — icon, shortcuts/accessibility, performance):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -40,7 +42,9 @@ Working now (v0.20, pass 20 — docs/packaging):
   Biome), right
   inspector (tool cards scroll, Layers fixed), layer
   presets (Political/Physical/Height/Culture/Land), search, status bar,
-  keyboard shortcuts + help, Tab hides chrome, fit-on-open
+  keyboard shortcuts + help (?), F11 hides chrome (Tab stays
+  focus navigation), arrow-key pan / +/- zoom / D for 3D,
+  AccessKit screen-reader labels, fit-on-open
 - Editing: kingdom paint/fill/create/delete, culture paint + hex/swatch
   colours, province paint/create/delete (inside its kingdom only),
   biome paint (land only), river/route select+rename+delete (river
@@ -169,15 +173,18 @@ Artifacts section on GitHub, then:
   `FantasyGenerator.app` to Applications (or run it in place).
   The bundle is unsigned/not notarised, so first launch needs
   right-click → **Open** → **Open**; after that it opens normally.
-  It ships with the generic app icon for now.
+  Universal binary (Apple Silicon + Intel) with the
+  FantasyGenerator icon; `.map` files can be opened with it.
 - **Windows** — unzip `FantasyGenerator-Windows.zip` anywhere and
-  run `fantasy-generator.exe`. The binary is unsigned, so
+  run `fantasy-generator.exe` (icon embedded, no console window).
+  The binary is unsigned, so
   SmartScreen may warn on first launch: **More info** → **Run
   anyway**. No installer, no registry entries; delete the folder
   to uninstall.
 - **Linux** — untar `FantasyGenerator-Linux.tar.gz` and run
   `./fantasy-generator`. Needs system X11/Wayland libraries
-  (present on any desktop install).
+  (present on any desktop install). A `.desktop` file and hicolor
+  icons are included for menu integration.
 
 Each package also carries `assets/` (ARE sample + fonts/licences),
 README and LICENSE for reference; the app itself does not read
@@ -212,7 +219,7 @@ On Linux, building also needs the GUI dev libraries:
 cargo run -- path/to/map.map   # or no arg: bundled ARE sample          # open the app with a map
 cargo run -- --check path/to/map.map  # parse + summary
 cargo run -- --render path/to/map.map out.png
-cargo run -- --bench path/to/map.map
+cargo run -- --bench path/to/map.map   # profile load/atlas/relief/3D
 cargo run -- --transform in.map out.map flip-h   # flip-v|rot90|rot180|rot270
 cargo run -- --crop in.map out.map 240 60 720 540 2   # submap x0 y0 x1 y1 [scale]
 cargo run -- --resample in.map out.map 0.5            # whole-canvas density
@@ -226,10 +233,11 @@ MAP_GENERATOR_TEST_MAP=path/to/map.map cargo test
 
 ## Roadmap
 
-Editor passes 1–20 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
-for the honest Azgaar-tool audit); pass 20 is docs/packaging
-(macOS `.app` bundle + Windows zip in CI, install instructions
-above). Next: generator phase (rivers from drainage →
+Editor passes 1–21 are done (see [docs/ROADMAP.md](docs/ROADMAP.md)
+for the honest Azgaar-tool audit); pass 21 is the app icon wired
+into every package, a shortcut/accessibility audit (Tab trap and
+modifier-blind tool keys fixed, AccessKit on), and atlas/3D
+performance work with a `--bench` profile. Next: generator phase (rivers from drainage →
 cultures/settlements/states by 1300s rules → routes), then signed
 Mac/Windows installers once CI runs.
 

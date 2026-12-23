@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FantasyGenerator
+Comment=Fantasy map editor with Azgaar .map compatibility
+Exec=fantasy-generator %f
+Icon=fantasy-generator
+Terminal=false
+Categories=Graphics;2DGraphics;
+MimeType=application/x-fantasy-map;

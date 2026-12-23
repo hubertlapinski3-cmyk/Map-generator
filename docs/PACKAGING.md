@@ -1,6 +1,6 @@
 # Packaging
 
-Version 0.20.0 (pass 20, docs/packaging). Pure Rust + egui; the
+Version 0.21.0 (pass 21, icon + shortcuts/accessibility + performance). Pure Rust + egui; the
 binary embeds the ARE sample and both fonts, so it runs standalone —
 `assets/` in each package is for reference/reuse, not a runtime
 requirement. The only system dependencies are GUI libraries
@@ -14,14 +14,14 @@ sample, then uploads one artifact per OS:
 
 | Artifact | Contents |
 |---|---|
-| `FantasyGenerator-macOS` | `FantasyGenerator-macOS.zip` containing `FantasyGenerator.app` (binary in `Contents/MacOS`, assets/README/LICENSE in `Contents/Resources`, `Info.plist` version taken from Cargo.toml, min macOS 11) |
-| `FantasyGenerator-Windows` | `FantasyGenerator-Windows.zip` containing `FantasyGenerator/fantasy-generator.exe` + assets/README/LICENSE |
-| `FantasyGenerator-Linux` | `FantasyGenerator-Linux.tar.gz` containing `FantasyGenerator/fantasy-generator` + assets/README/LICENSE |
+| `FantasyGenerator-macOS` | `FantasyGenerator-macOS.zip` containing `FantasyGenerator.app` (universal2 arm64+x86_64 binary in `Contents/MacOS`, `FantasyGenerator.icns` + assets/README/LICENSE in `Contents/Resources`, `Info.plist` version from Cargo.toml, `.map` document type, min macOS 11) |
+| `FantasyGenerator-Windows` | `FantasyGenerator-Windows.zip` containing `FantasyGenerator/fantasy-generator.exe` (icon/version resource embedded via build.rs, GUI subsystem — no console window) + `FantasyGenerator.ico` + assets/README/LICENSE |
+| `FantasyGenerator-Linux` | `FantasyGenerator-Linux.tar.gz` containing `FantasyGenerator/fantasy-generator` + `FantasyGenerator.desktop` + hicolor icons + assets/README/LICENSE |
 
 Install/run instructions for each platform are in the README
 ("Install / run"), including the unsigned-app first-launch steps:
 macOS right-click → Open, Windows SmartScreen → More info → Run
-anyway. The macOS bundle still uses the generic app icon.
+anyway. Icon source: `assets/icon/` (SVG + PNG set + `.icns` + multi-size `.ico`); the window icon is embedded from `icon-256.png`.
 
 ## Honest status
 
@@ -32,9 +32,8 @@ the tested platform. Treat the first CI run as the real test of
 this packaging.
 
 Not yet: code signing / notarisation, `.dmg`, Windows installer
-(MSI/NSIS), app icon, auto-update. Those need signing certificates
-(and an icon); until then the unsigned bundle/zip is the
-distribution.
+(MSI/NSIS), auto-update. Those need signing certificates; until
+then the unsigned bundle/zip is the distribution.
 
 ## Release checklist (once push works)
 

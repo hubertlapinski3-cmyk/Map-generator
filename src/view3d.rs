@@ -107,10 +107,11 @@ impl<'a> Sampler<'a> {
     /// Inverse-distance weighted sample of the 4 nearest cells:
     /// height + colour blend smoothly across cell borders, so
     /// coasts slope instead of stepping cell to cell (pass 18).
-    fn smooth(&self, x: f64, y: f64) -> (f64, Vec<(usize, f64)>) {
+    fn smooth(&self, x: f64, y: f64) -> (f64, [(usize, f64); 4], usize) {
         let bx = ((x / self.cell) as i32).max(0) as usize;
         let by = ((y / self.cell) as i32).max(0) as usize;
-        let mut near: Vec<(f64, usize)> = Vec::with_capacity(5);
+        let mut near: [(f64, usize); 4] = [(f64::MAX, 0); 4];
+        let mut near_n = 0usize;
         for dy in -1i32..=1 {
             for dx in -1i32..=1 {
                 let (nx, ny) = (bx as i32 + dx, by as i32 + dy);
@@ -120,25 +121,33 @@ impl<'a> Sampler<'a> {
                 for &i in &self.buckets[idx] {
                     let c = &self.map.cells[i];
                     let d2 = (c.x - x).powi(2) + (c.y - y).powi(2);
-                    let pos = near.iter().position(|&(d, _)| d2 < d).unwrap_or(near.len());
-                    if pos < 4 { near.insert(pos, (d2, i)); near.truncate(4); }
+                    // Insertion into a fixed 4-slot array: no
+                    // allocation per sampled vertex (pass 21).
+                    let mut pos = near_n;
+                    while pos > 0 && d2 < near[pos - 1].0 { pos -= 1; }
+                    if pos < 4 {
+                        let mut k = near_n.min(3);
+                        while k > pos { near[k] = near[k - 1]; k -= 1; }
+                        near[pos] = (d2, i);
+                        near_n = (near_n + 1).min(4);
+                    }
                 }
             }
         }
-        if near.is_empty() { return (0.0, vec![(0, 1.0)]); }
+        if near_n == 0 { return (0.0, [(0, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)], 1); }
         // Sharp enough to keep kingdom/biome borders readable,
         // soft enough to smooth the coastline height step.
         let mut total = 0.0;
         let mut height = 0.0;
-        let mut weights = Vec::with_capacity(near.len());
-        for (d2, i) in near {
+        let mut weights = [(0usize, 0.0f64); 4];
+        for (slot, &(d2, i)) in near[..near_n].iter().enumerate() {
             let w = 1.0 / (d2 + 9.0);
             total += w;
             height += w * self.map.cells[i].height;
-            weights.push((i, w));
+            weights[slot] = (i, w);
         }
-        for w in &mut weights { w.1 /= total; }
-        (height / total, weights)
+        for w in &mut weights[..near_n] { w.1 /= total; }
+        (height / total, weights, near_n)
     }
     fn at(&self, x: f64, y: f64) -> usize {
         let bx = ((x / self.cell) as i32).max(0) as usize;
@@ -161,10 +170,12 @@ impl<'a> Sampler<'a> {
     }
 }
 
-fn shade(color: [u8; 3], n: [f64; 3], view: &View3d) -> [u8; 3] {
+fn light_dir(view: &View3d) -> [f64; 3] {
     let az = view.light_azimuth.to_radians();
     let el = view.light_elevation.to_radians();
-    let l = [az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()];
+    [az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()]
+}
+fn shade(color: [u8; 3], n: [f64; 3], l: [f64; 3]) -> [u8; 3] {
     let d = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).clamp(-1.0, 1.0);
     let f = 0.84 + 0.26 * d;
     [0, 1, 2].map(|i| (color[i] as f64 * f).clamp(0.0, 255.0) as u8)
@@ -270,6 +281,12 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     let water_of = |height: f64| blend(
         terrain_color_palette(palette(layers.palette), height),
         [62, 102, 142], 0.18);
+    // Per-cell colours once: cell_color was recomputed up to 4x
+    // per grid vertex (pass 21).
+    let cell_colors: Vec<[u8; 3]> = map.cells.iter().enumerate()
+        .map(|(ci, cell)| if cell.is_land() { cell_color(map, ci, l) }
+             else { water_of(cell.height) })
+        .collect();
     let mut grid: Vec<Vec<([f64; 3], [u8; 3], bool)>> = Vec::with_capacity(ny + 1);
     for j in 0..=ny {
         let mut row = Vec::with_capacity(nx + 1);
@@ -278,14 +295,12 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
             let my = map.height * j as f64 / ny as f64;
             // Weighted sample: height/colour blend across the
             // nearest cells, so coasts slope smoothly (pass 18).
-            let (height, weights) = sampler.smooth(mx, my);
+            let (height, weights, weights_n) = sampler.smooth(mx, my);
             let land = height >= crate::map::SEA_LEVEL;
             let z = z_km(height).clamp(-3.0 * exagg.max(1.0), f64::MAX);
             let mut acc = [0.0f64; 3];
-            for (ci, w) in &weights {
-                let cell = &map.cells[*ci];
-                let c = if cell.is_land() { cell_color(map, *ci, l) }
-                    else { water_of(cell.height) };
+            for (ci, w) in &weights[..weights_n] {
+                let c = cell_colors[*ci];
                 for k in 0..3 { acc[k] += w * c[k] as f64; }
             }
             let color = [0, 1, 2].map(|k| acc[k].clamp(0.0, 255.0) as u8);
@@ -347,6 +362,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
     // front-facing when its raw normal points toward the camera.
     // Culling backfaces stops the globe patch showing through the
     // Earth disc when orbited to the far side (pass 18).
+    let light = light_dir(view);
     let view_dir = if view.mode == Mode3d::Globe { [0.0, 0.0, 1.0] }
         else { [sy * sp, cy * sp, cp] };
     for j in 0..ny {
@@ -379,18 +395,18 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
                 let (s2, d2) = project(p2.0);
                 tris.push(Tri { pts: [s0, s1, s2],
                     depth: (d0 + d1 + d2) / 3.0,
-                    color: shade(base, n, view) });
+                    color: shade(base, n, light) });
             }
         }
     }
-    tris.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+    tris.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
 
     // Overlays projected on the surface. Each point carries
     // depth + facing: on the globe, far-side points (surface
     // normal away from camera) are culled instead of drawing
     // through the Earth; segments/dots depth-sort (pass 18).
     let surface = |mx: f64, my: f64| -> ((f64, f64), f64, bool) {
-        let (height, _) = sampler.smooth(mx, my);
+        let (height, _, _) = sampler.smooth(mx, my);
         let z = z_km(height).max(0.0) + if view.mode == Mode3d::TrueScale { 0.05 } else { 1.0 };
         let p = match view.mode {
             Mode3d::Globe => globe_view(globe_point(map, mx, my, z), view),
@@ -450,7 +466,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
             push_line(pts, color, 1.1, &mut lines);
         }
     }
-    lines.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+    lines.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
     let mut dots = Vec::new();
     if view.towns {
         for burg in map.active_burgs() {
@@ -461,7 +477,7 @@ pub fn build_scene(map: &MapData, layers: Layers, view: &View3d, w: f64, h: f64)
                 label: if view.labels && burg.capital { Some(burg.name.clone()) } else { None } });
         }
     }
-    dots.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+    dots.sort_unstable_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
     let north = if view.mode == Mode3d::Globe {
         (project(globe_view([0.0, 0.0, 0.0], view)).0,
          project(globe_view([0.0, -height_km * 0.08, 0.0], view)).0)
@@ -602,42 +618,57 @@ pub fn render_scene_png(map: &MapData, layers: Layers, view: &View3d,
 }
 
 fn fill_tri(img: &mut RgbImage, pts: [(f64, f64); 3], color: [u8; 3]) {
-    let min_y = pts.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor() as i32;
-    let max_y = pts.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil() as i32;
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let min_y = (pts.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor() as i32).max(0);
+    let max_y = (pts.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil() as i32).min(h - 1);
+    let buf = img.as_mut();
     for y in min_y..=max_y {
-        if y < 0 || y >= img.height() as i32 { continue; }
-        let mut xs = Vec::new();
+        let mut xs = [0.0f64; 3];
+        let mut n = 0usize;
         for i in 0..3 {
             let (x1, y1) = pts[i];
             let (x2, y2) = pts[(i + 1) % 3];
             if (y1 <= y as f64 && y2 > y as f64) || (y2 <= y as f64 && y1 > y as f64) {
-                xs.push(x1 + (y as f64 - y1) / (y2 - y1) * (x2 - x1));
+                xs[n] = x1 + (y as f64 - y1) / (y2 - y1) * (x2 - x1);
+                n += 1;
             }
         }
-        if xs.len() >= 2 {
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            for x in xs[0].ceil() as i32..=xs[xs.len() - 1].floor() as i32 {
-                if x >= 0 && x < img.width() as i32 {
-                    img.put_pixel(x as u32, y as u32, Rgb(color));
-                }
+        if n >= 2 {
+            xs[..n].sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let x0 = (xs[0].ceil() as i32).max(0);
+            let x1 = (xs[n - 1].floor() as i32).min(w - 1);
+            if x0 > x1 { continue; }
+            let row = y as usize * w as usize * 3;
+            for x in x0..=x1 {
+                let i = row + x as usize * 3;
+                buf[i] = color[0]; buf[i + 1] = color[1]; buf[i + 2] = color[2];
             }
         }
     }
 }
 
 fn disc(img: &mut RgbImage, c: (f64, f64), r: f64, color: [u8; 3]) {
-    for y in (c.1 - r).floor() as i32..=(c.1 + r).ceil() as i32 {
-        for x in (c.0 - r).floor() as i32..=(c.0 + r).ceil() as i32 {
-            if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 { continue; }
-            if (x as f64 - c.0).powi(2) + (y as f64 - c.1).powi(2) <= r * r {
-                img.put_pixel(x as u32, y as u32, Rgb(color));
-            }
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let y0 = ((c.1 - r).floor() as i32).max(0);
+    let y1 = ((c.1 + r).ceil() as i32).min(h - 1);
+    let buf = img.as_mut();
+    for y in y0..=y1 {
+        let dy = y as f64 - c.1;
+        let dx_max = (r * r - dy * dy).max(0.0).sqrt();
+        let x0 = ((c.0 - dx_max).ceil() as i32).max(0);
+        let x1 = ((c.0 + dx_max).floor() as i32).min(w - 1);
+        if x0 > x1 { continue; }
+        let row = y as usize * w as usize * 3;
+        for x in x0..=x1 {
+            let i = row + x as usize * 3;
+            buf[i] = color[0]; buf[i + 1] = color[1]; buf[i + 2] = color[2];
         }
     }
 }
 
 fn draw_line(img: &mut RgbImage, a: (f64, f64), b: (f64, f64), color: [u8; 3], width: f64) {
-    let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() as usize).max(1);
+    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let steps = ((len / (width * 0.5).max(0.6)).ceil() as usize).max(1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
         disc(img, (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), width * 0.6, color);

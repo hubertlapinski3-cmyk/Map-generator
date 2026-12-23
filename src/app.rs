@@ -4,7 +4,7 @@
 
 use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
-use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, GUI_HALO, PALETTES};
+use crate::render::{cell_color, relief_glyph, shared_edge, LabelStyle, Layers, ReliefIcon, PALETTES};
 use crate::view3d::{build_scene, render_scene_png, ColourMode, Mode3d, Scene, View3d};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
@@ -30,6 +30,16 @@ const MUTED: Color32 = Color32::from_rgb(0x9A, 0x97, 0x8F);
 #[allow(dead_code)]
 const DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
 const OK: Color32 = Color32::from_rgb(0x7B, 0xA0, 0x5B);
+/// Platform command-key label (shortcuts use modifiers.command,
+/// which is Cmd on macOS and Ctrl elsewhere).
+const MOD: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+fn safe_file_stem(name: &str) -> String {
+    let stem: String = name.chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '-' })
+        .collect();
+    let stem = stem.trim().trim_matches('-').trim().to_string();
+    if stem.is_empty() { "map".into() } else { stem }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
@@ -186,13 +196,18 @@ struct WorldDraft {
 }
 
 fn recent_file() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
     #[cfg(target_os = "macos")]
-    let dir = base.join("Library/Application Support/FantasyGenerator");
-    #[cfg(not(target_os = "macos"))]
-    let dir = base.join(".config/fantasy-generator");
+    let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support/FantasyGenerator");
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var_os("APPDATA").map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("FantasyGenerator");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".")).join(".config"))
+        .join("fantasy-generator");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("recent.txt")
 }
@@ -349,7 +364,7 @@ impl App {
         self.selected_burg = None;
         self.selected_river = None;
         self.selected_route = None;
-        self.terrain_cache = None;
+        self.terrain_cache = None; self.scene3d_cache = None;
         self.relief_cache = None;
         self.label_grid_cache = None;
         self.scene3d_cache = None;
@@ -519,7 +534,7 @@ impl App {
     fn save_as(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .add_filter("Azgaar map", &["map"])
-            .set_file_name(format!("{}.map", self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "map".into())))
+            .set_file_name(format!("{}.map", safe_file_stem(&self.map.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "map".into()))))
             .save_file()
         {
             self.save_to(p);
@@ -536,7 +551,7 @@ impl App {
         if let Some(map) = &self.map {
             if let Some(p) = rfd::FileDialog::new()
                 .add_filter("PNG image", &["png"])
-                .set_file_name(format!("{}-atlas.png", map.name))
+                .set_file_name(format!("{}-atlas.png", safe_file_stem(&map.name)))
                 .save_file()
             {
                 self.status = match crate::render::render_png(map, self.layers, 1.5, &p) {
@@ -555,7 +570,7 @@ impl App {
             _ => ("json", "JSON summary", map.export_json()),
         };
         if let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext])
-            .set_file_name(format!("{}-atlas.{ext}", map.name)).save_file() {
+            .set_file_name(format!("{}-atlas.{ext}", safe_file_stem(&map.name))).save_file() {
             self.status = match std::fs::write(&p, body) {
                 Ok(()) => format!("Exported {label} {}", p.display()),
                 Err(e) => format!("export error: {e}"),
@@ -747,7 +762,7 @@ impl App {
                 Some((changed, lo, hi)) => {
                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                     self.dirty = true;
-                    self.terrain_cache = None;
+                    self.terrain_cache = None; self.scene3d_cache = None;
                     self.status = if draft.recompute_biomes {
                         format!("World applied · temp {lo:.0}–{hi:.0}°C · {changed} biome cells re-derived")
                     } else if draft.recompute_climate {
@@ -771,7 +786,7 @@ impl App {
                 // Keep any unapplied climate draft open on the
                 // transformed map instead of discarding it silently.
                 self.dirty = true;
-                self.terrain_cache = None;
+                self.terrain_cache = None; self.scene3d_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
                 self.draft_river = None;
@@ -804,7 +819,7 @@ impl App {
                 self.path = None;
                 self.world_draft = None;
                 self.dirty = true;
-                self.terrain_cache = None;
+                self.terrain_cache = None; self.scene3d_cache = None;
                 self.label_grid_cache = None;
                 self.fit_pending = true;
                 self.draft_river = None;
@@ -839,7 +854,7 @@ impl App {
             self.layers.relief_size = map.relief_size;
             self.layers.palette = map.palette;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
-            self.terrain_cache = None;
+            self.terrain_cache = None; self.scene3d_cache = None;
             self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Undo".into();
@@ -859,7 +874,7 @@ impl App {
             self.layers.relief_size = map.relief_size;
             self.layers.palette = map.palette;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
-            self.terrain_cache = None;
+            self.terrain_cache = None; self.scene3d_cache = None;
             self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Redo".into();
@@ -1039,12 +1054,20 @@ fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         for c in SWATCHES {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
             ui.painter().rect_filled(rect, 4.0, c32(c));
             if c == current {
                 ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
             }
-            if resp.on_hover_text(format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).clicked() {
+            resp.widget_info(|| egui::WidgetInfo::selected(
+                egui::accesskit::Role::Button, true, c == current,
+                format!("Colour #{:02x}{:02x}{:02x}", c[0], c[1], c[2])));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(rect, 4.0,
+                    Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+            }
+            let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if resp.on_hover_text(format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).clicked() || enter {
                 picked = Some(c);
             }
         }
@@ -1063,7 +1086,7 @@ enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String), Cancelled }
 fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str,
                 session: &mut Option<(String, u32, String, String)>)
     -> (bool, RenameOutcome) {
-    let key = egui::Id::new(("rename-buffer", kind, id));
+    let key = egui::Id::unique(("rename-buffer", kind, id));
     let stored: Option<(String, String)> = ui.ctx().data(|d| d.get_temp(key));
     let (original, mut buffer) = stored.unwrap_or_else(|| (current.to_string(), current.to_string()));
     let resp = ui.text_edit_singleline(&mut buffer);
@@ -1176,20 +1199,27 @@ impl eframe::App for App {
             if !modal_open { self.confirm_close = true; }
         }
 
-        // Shortcuts (inactive while typing, except Esc / Cmd+S).
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // Shortcuts: inactive only while a text field wants the
+        // keyboard (pass 21 — was: any focused widget, so Tab
+        // focus-navigation killed every shortcut incl. Tab itself).
+        let typing = ctx.egui_wants_keyboard_input();
         let keys = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
                 i.modifiers.command && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
                 i.modifiers.command && i.key_pressed(egui::Key::S) && !i.modifiers.shift,
                 i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S),
-                i.modifiers.command && i.key_pressed(egui::Key::O),
-                i.modifiers.command && i.key_pressed(egui::Key::E),
-                i.modifiers.command && i.key_pressed(egui::Key::K),
-                i.modifiers.command && i.key_pressed(egui::Key::Num0),
+                i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::O),
+                i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::E),
+                i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::K),
+                i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Num0),
                 i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::Tab),
+                // Chrome toggle moved off Tab (focus navigation).
+                i.key_pressed(egui::Key::F11)
+                    || (i.modifiers.command && i.key_pressed(egui::Key::Backslash)),
+                i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Q),
+                i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::N),
             )
         });
         if keys.0 && !typing && !modal_open { self.do_undo(); }
@@ -1284,8 +1314,23 @@ impl eframe::App for App {
         if keys.9 && !typing && !modal_open {
             self.show_chrome = !self.show_chrome;
         }
+        if keys.10 && !typing && !modal_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if keys.11 && !typing && !modal_open {
+            self.import_heightmap_dialog();
+        }
+        // ? / F1 toggles help even while help is open (modal gate
+        // used to make ? unable to close its own window).
+        if !typing && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt
+            && (i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1))) {
+            if self.show_help || !modal_open { self.show_help = !self.show_help; }
+        }
         if !typing && !modal_open {
             let tool_key = ctx.input(|i| {
+                if i.modifiers.command || i.modifiers.alt || i.modifiers.shift {
+                    return None;
+                }
                 [
                     (egui::Key::V, Tool::Select),
                     (egui::Key::B, Tool::Kingdom),
@@ -1309,6 +1354,9 @@ impl eframe::App for App {
                 self.tool = t;
             }
             let (smaller, bigger, preset_key) = ctx.input(|i| {
+                if i.modifiers.command || i.modifiers.alt || i.modifiers.shift {
+                    return (false, false, None);
+                }
                 (
                     i.key_pressed(egui::Key::OpenBracket),
                     i.key_pressed(egui::Key::CloseBracket),
@@ -1322,9 +1370,43 @@ impl eframe::App for App {
             if let Some(idx) = preset_key {
                 self.apply_preset([Preset::Political, Preset::Physical, Preset::Height, Preset::Culture, Preset::Land][idx]);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
-                self.show_help = !self.show_help;
+            // Keyboard canvas navigation (accessibility): arrows
+            // pan (Shift = faster, handled above guard so read
+            // separately), +/- zoom about centre, Home fits,
+            // D toggles 3D.
+            let nav = ctx.input(|i| {
+                if i.modifiers.command || i.modifiers.alt { return (Vec2::ZERO, 1.0f32, false, false); }
+                let step = if i.modifiers.shift { 160.0 } else { 48.0 };
+                let mut pan = Vec2::ZERO;
+                if i.key_pressed(egui::Key::ArrowLeft) { pan.x += step; }
+                if i.key_pressed(egui::Key::ArrowRight) { pan.x -= step; }
+                if i.key_pressed(egui::Key::ArrowUp) { pan.y += step; }
+                if i.key_pressed(egui::Key::ArrowDown) { pan.y -= step; }
+                let zoom = if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    1.2
+                } else if i.key_pressed(egui::Key::Minus) { 1.0 / 1.2 } else { 1.0 };
+                (pan, zoom, i.key_pressed(egui::Key::Home),
+                 !i.modifiers.shift && i.key_pressed(egui::Key::D))
+            });
+            if self.view3d_on {
+                if nav.0 != Vec2::ZERO {
+                    self.view3d.yaw -= nav.0.x as f64 * 0.002;
+                    self.view3d.pitch = (self.view3d.pitch - nav.0.y as f64 * 0.002).clamp(0.05, 1.45);
+                }
+                if nav.1 != 1.0 {
+                    self.view3d.zoom = (self.view3d.zoom * nav.1 as f64).clamp(0.2, 8.0);
+                }
+            } else {
+                self.offset += nav.0;
+                if nav.1 != 1.0 {
+                    let centre = self.last_canvas.center() - self.last_canvas.min;
+                    let rel = centre - self.offset;
+                    self.zoom = (self.zoom * nav.1).clamp(0.05, 6.0);
+                    self.offset = centre - rel * nav.1;
+                }
             }
+            if nav.2 { self.fit_pending = true; }
+            if nav.3 { self.view3d_on = !self.view3d_on; }
         }
 
         // Title reflects dirty state.
@@ -1341,11 +1423,11 @@ impl eframe::App for App {
             egui::Panel::top("top").exact_size(48.0).frame(panel_frame()).show(ui, |ui| { card().show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.menu_button("Menu", |ui| {
-                        if ui.button("Open .map…  (Ctrl+O)").clicked() { self.open_dialog(); ui.close(); }
+                        if ui.button(&format!("Open .map…  ({MOD}+O)")).clicked() { self.open_dialog(); ui.close(); }
                         if ui.button("Open ARE sample").clicked() { self.request_open(None); ui.close(); }
-                        if ui.button("Save  (Ctrl+S)").clicked() { self.save(); ui.close(); }
-                        if ui.button("Save as…  (Ctrl+Shift+S)").clicked() { self.save_as(); ui.close(); }
-                        if ui.button("Export atlas PNG  (Ctrl+E)").clicked() { self.export_png(); ui.close(); }
+                        if ui.button(&format!("Save  ({MOD}+S)")).clicked() { self.save(); ui.close(); }
+                        if ui.button(&format!("Save as…  ({MOD}+Shift+S)")).clicked() { self.save_as(); ui.close(); }
+                        if ui.button(&format!("Export atlas PNG  ({MOD}+E)")).clicked() { self.export_png(); ui.close(); }
                         if ui.button("Export atlas SVG…").clicked() { self.export_text("svg"); ui.close(); }
                         if ui.button("Export GeoJSON…").clicked() { self.export_text("geojson"); ui.close(); }
                         if ui.button("Export JSON summary…").clicked() { self.export_text("json"); ui.close(); }
@@ -1434,7 +1516,7 @@ impl eframe::App for App {
                     }
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text(if narrow { "Search (Ctrl+K)" } else { "Search map (Ctrl+K)" })
+                            .hint_text(if narrow { format!("Search ({MOD}+K)") } else { format!("Search map ({MOD}+K)") })
                             .desired_width(if narrow { 128.0 } else { 190.0 }),
                     );
                     if self.search_focus {
@@ -1442,12 +1524,12 @@ impl eframe::App for App {
                         self.search_focus = false;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("?").on_hover_text("Shortcuts").clicked() { self.show_help = !self.show_help; }
+                        if ui.button("?").on_hover_text("Keyboard shortcuts (?)").clicked() { self.show_help = !self.show_help; }
                         if primary_maybe(ui, "Save", !modal_open).clicked() { self.save(); }
                         if pill(ui, "Export", false).clicked() { self.export_png(); }
                         ui.separator();
-                        if ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z)").clicked() { self.do_redo(); }
-                        if ui.button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() { self.do_undo(); }
+                        if ui.button("Redo").on_hover_text(&format!("Redo ({MOD}+Shift+Z)")).clicked() { self.do_redo(); }
+                        if ui.button("Undo").on_hover_text(&format!("Undo ({MOD}+Z)")).clicked() { self.do_undo(); }
                     });
                 });
             }); });
@@ -1542,18 +1624,23 @@ impl eframe::App for App {
         if self.show_help {
             egui::Window::new("Shortcuts").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 for (k, v) in [
-                    ("V B C H T F I M L R U P E", "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome"),
-                    ("Space+drag / middle-drag", "Pan"),
-                    ("Wheel", "Zoom to cursor"),
-                    ("Ctrl+0", "Fit map"),
-                    ("[ ]", "Brush size"),
-                    ("1–5", "Layer presets"),
-                    ("Ctrl+K", "Search"),
-                    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
-                    ("Ctrl+S / Ctrl+Shift+S", "Save / Save as"),
-                    ("Ctrl+O / Ctrl+E", "Open / Export PNG"),
-                    ("Tab", "Hide chrome"),
-                    ("Esc", "Cancel / clear measure"),
+                    ("V B C H T F I M L R U P E".to_string(), "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome"),
+                    ("D".into(), "Toggle 3D visualisation"),
+                    ("Arrows / Shift+Arrows".into(), "Pan map (orbit in 3D); Shift = faster"),
+                    ("+ / −".into(), "Zoom in / out"),
+                    ("Space+drag / middle-drag".into(), "Pan"),
+                    ("Wheel".into(), "Zoom to cursor"),
+                    (format!("{MOD}+0 / Home"), "Fit map"),
+                    ("[ ]".into(), "Brush size"),
+                    ("1–5".into(), "Layer presets"),
+                    (format!("{MOD}+K"), "Search"),
+                    (format!("{MOD}+Z / {MOD}+Shift+Z"), "Undo / redo"),
+                    (format!("{MOD}+S / {MOD}+Shift+S"), "Save / Save as"),
+                    (format!("{MOD}+O / {MOD}+E / {MOD}+N"), "Open / Export PNG / New from heightmap"),
+                    (format!("F11 / {MOD}+\\"), "Hide chrome (Tab stays focus navigation)"),
+                    (format!("{MOD}+Q"), "Quit"),
+                    ("? / F1".into(), "This shortcut sheet"),
+                    ("Esc".into(), "Cancel / clear measure"),
                 ] {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(k).strong().monospace());
@@ -1935,7 +2022,7 @@ impl eframe::App for App {
                         if ui.button("Dismiss").clicked() { self.show_welcome = false; dismiss_welcome(); }
                     });
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("? shortcuts · Tab hides chrome · Ctrl+K searches everything, notes included.")
+                    ui.label(egui::RichText::new(&format!("? shortcuts · F11 hides chrome · {MOD}+K searches everything, notes included."))
                         .color(MUTED).size(12.0));
                 });
         }
@@ -2041,7 +2128,7 @@ impl eframe::App for App {
                         push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
                         self.dirty = true;
                     }
-                    self.terrain_cache = None;
+                    self.terrain_cache = None; self.scene3d_cache = None;
                     self.status = format!(
                         "Heightmap applied: {changed} grid points moved, {clamped} coastline crossings clamped. Dialog stays open to tweak strength; Cancel closes. Note: climate/biomes/rivers are not recomputed.");
                 }
@@ -2294,7 +2381,7 @@ impl App {
                     let (cells, towns) = stats.get(&s.id).copied().unwrap_or((0, 0));
                     let selected = self.paint_state == s.id;
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width() - 12.0, 21.0), Sense::click());
+                        Vec2::new(ui.available_width() - 12.0, 24.0), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, if selected { ACTIVE_BG } else { CARD2 });
                     }
@@ -2307,7 +2394,15 @@ impl App {
                     ui.painter().with_clip_rect(rect).text(rect.min + Vec2::new(32.0, 10.5), egui::Align2::LEFT_CENTER,
                         format!("{} — {cells} cells · {towns} towns", s.name),
                         egui::FontId::proportional(13.0), TEXT);
-                    if resp.clicked() {
+                    resp.widget_info(|| egui::WidgetInfo::selected(
+                        egui::accesskit::Role::Button, true, selected,
+                        format!("Kingdom {} — {cells} cells, {towns} towns", s.name)));
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(rect, 4.0,
+                            Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                    }
+                    if resp.clicked()
+                        || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         self.paint_state = s.id;
                         self.hex_text = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
                         if self.tool == Tool::Select { self.tool = Tool::Kingdom; }
@@ -3180,7 +3275,7 @@ impl App {
                                 self.dirty = true;
                             }
                             self.layers.palette = i;
-                            self.terrain_cache = None;
+                            self.terrain_cache = None; self.scene3d_cache = None;
                             self.status = format!("Palette {} — saved as Azgaar heightmap scheme on save", pal.name);
                         }
                         let (rect, _) = ui.allocate_exact_size(
@@ -3310,7 +3405,7 @@ impl App {
                             self.dirty = true;
                         }
                         self.layers.palette = i;
-                        self.terrain_cache = None;
+                        self.terrain_cache = None; self.scene3d_cache = None;
                         self.scene3d_cache = None;
                         self.status = format!(
                             "Palette {} — exact in Azgaar on save (no sepia/blur)", pal.name);
@@ -3377,7 +3472,7 @@ impl App {
                 if let Some(map) = &self.map {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("PNG image", &["png"])
-                        .set_file_name(format!("{}-3d.png", map.name))
+                        .set_file_name(format!("{}-3d.png", safe_file_stem(&map.name)))
                         .save_file()
                     {
                         let img = render_scene_png(map, self.layers, &self.view3d, 1400, 1050);
@@ -3396,6 +3491,9 @@ impl App {
 
     fn canvas3d(&mut self, ui: &mut egui::Ui) {
         let (response, mut painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        response.widget_info(|| egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Canvas, true,
+            "3D map view. Arrow keys orbit, plus and minus zoom, D returns to 2D."));
         let rect = response.rect;
         self.last_canvas = rect;
         painter.rect_filled(rect, 0.0, Color32::from_rgb(16, 20, 26));
@@ -3418,7 +3516,7 @@ impl App {
         }
         let Some(map) = &self.map else {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER,
-                "No map loaded — Ctrl+O to open",
+                &format!("No map loaded — {MOD}+O to open"),
                 egui::FontId::proportional(20.0), Color32::DARK_GRAY);
             return;
         };
@@ -3540,6 +3638,9 @@ impl App {
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let canvas_start = Instant::now();
         let (response, mut painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        response.widget_info(|| egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Canvas, true,
+            "Map canvas. Arrow keys pan, plus and minus zoom, Home fits, D toggles 3D."));
         let rect = response.rect;
         self.last_canvas = rect;
         painter.rect_filled(rect, 0.0, c32(crate::render::blend(
@@ -3572,7 +3673,9 @@ impl App {
                 }
             }
         }
-        let space_pan = ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down());
+        let space_pan = ui.input(|i| i.pointer.middle_down())
+            || (ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input()
+                && ui.ctx().memory(|m| m.focused().is_none()));
         let panning = self.tool == Tool::Select || space_pan;
         if response.dragged() && panning {
             self.offset += response.drag_delta();
@@ -3584,7 +3687,7 @@ impl App {
         }
 
         let Some(map) = &mut self.map else {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "No map loaded — Ctrl+O to open", egui::FontId::proportional(20.0), Color32::DARK_GRAY);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("No map loaded — {MOD}+O to open"), egui::FontId::proportional(20.0), Color32::DARK_GRAY);
             return;
         };
         let zoom = self.zoom;
@@ -4423,7 +4526,7 @@ impl App {
 
         // Inline label editor (Label tool): floating field at the label.
         if let Some(edit) = &mut self.label_edit {
-            let area = egui::Area::new(egui::Id::new("label-edit"))
+            let area = egui::Area::new(egui::Id::unique("label-edit"))
                 .fixed_pos(edit.pos + Vec2::new(10.0, -14.0))
                 .order(egui::Order::Middle);
             let mut commit = false;

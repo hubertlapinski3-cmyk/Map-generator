@@ -2,6 +2,9 @@
 //!
 //! Editor-first app: `.map` parser + geometry reconstruction, egui
 //! shell (tool rail / inspector / presets), headless check/render/bench CLI.
+// GUI subsystem on Windows (no console window behind the app);
+// CLI invocations re-attach to the parent console in main().
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod delaunay_js;
@@ -24,7 +27,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator [file.map]                 open the app (optionally with a map)");
     eprintln!("  fantasy-generator --check <file.map>         parse and print a summary");
     eprintln!("  fantasy-generator --render <file.map> <out.png>  render a PNG headlessly");
-    eprintln!("  fantasy-generator --bench <file.map>         time atlas render");
+    eprintln!("  fantasy-generator --bench <file.map>         profile load/atlas/relief/3D renders");
     eprintln!("  fantasy-generator --spikes <file.map>        outline spike metric per feature");
     eprintln!("  fantasy-generator --make-biome-test <in.map> <out.map>  paint Hot desert disc (Azgaar biome verify)");
     eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
@@ -64,6 +67,28 @@ fn window_size() -> [f32; 2] {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if !args.is_empty() {
+        // windows_subsystem="windows" detaches the console; attach
+        // to the parent's so CLI output (--check/--bench/…) shows.
+        extern "system" { fn AttachConsole(pid: u32) -> i32; }
+        unsafe { AttachConsole(u32::MAX); } // ATTACH_PARENT_PROCESS
+    }
+    if let Some(flag) = args.first().filter(|a| a.starts_with("--"))
+        .filter(|a| !matches!(a.as_str(),
+            "--check" | "--render" | "--bench" | "--spikes" | "--help"
+            | "--make-biome-test" | "--make-test-edit" | "--heightmap"
+            | "--apply-heightmap" | "--make-pass5-test" | "--export-svg"
+            | "--export-geojson" | "--export-json" | "--make-pass13-test"
+            | "--make-pass12-test" | "--make-pass14-test" | "--make-pass16-test"
+            | "--make-pass15-test" | "--generate-names" | "--transform"
+            | "--render3d" | "--palette-sheet" | "--make-pass17-test"
+            | "--make-pass18-test" | "--crop" | "--resample"
+            | "--make-pass19-test" | "--new-from-heightmap")) {
+        eprintln!("error: unknown option {flag}");
+        print_usage();
+        return ExitCode::FAILURE;
+    }
     match args.first().map(|s| s.as_str()) {
         Some("--check") => {
             let Some(path) = args.get(1) else {
@@ -104,16 +129,39 @@ fn main() -> ExitCode {
         }
         Some("--bench") => {
             let Some(path) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            let t_load = std::time::Instant::now();
             match map::MapData::load(&PathBuf::from(path)) {
                 Ok(m) => {
-                    let t = std::time::Instant::now();
-                    let n = 20;
-                    for _ in 0..n {
-                        let img = render::render_image(&m, { let mut l = render::Layers::default(); l.label_style = m.label_style; l.palette = m.palette; l.relief_density = m.relief_density; l.relief_size = m.relief_size; l }, 0.75, true);
-                        std::hint::black_box(img.width());
+                    println!("load: {:.1} ms ({} cells)", t_load.elapsed().as_secs_f64() * 1000.0, m.cells.len());
+                    let layers = { let mut l = render::Layers::default();
+                        l.label_style = m.label_style; l.palette = m.palette;
+                        l.relief_density = m.relief_density; l.relief_size = m.relief_size; l };
+                    fn bench(name: &str, n: usize, mut f: impl FnMut() -> usize) {
+                        f(); // warm caches/fonts
+                        let t = std::time::Instant::now();
+                        let mut acc = 0usize;
+                        for _ in 0..n { acc = acc.wrapping_add(f()); }
+                        std::hint::black_box(acc);
+                        println!("{name}: {:.1} ms/frame avg over {n}",
+                            t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+                    };
+                    bench("atlas render", 20, || {
+                        render::render_image(&m, layers, 0.75, true).width() as usize });
+                    let mut no_relief = layers; no_relief.relief = false;
+                    bench("atlas no-relief", 20, || {
+                        render::render_image(&m, no_relief, 0.75, true).width() as usize });
+                    bench("atlas no-labels", 20, || {
+                        render::render_image(&m, layers, 0.75, false).width() as usize });
+                    bench("relief icons", 50, || {
+                        render::relief_icons_with(&m, layers.relief_density, layers.relief_size).len() });
+                    for mode in [view3d::Mode3d::Atlas, view3d::Mode3d::TrueScale,
+                                 view3d::Mode3d::Globe, view3d::Mode3d::CrossSection] {
+                        let view = view3d::View3d { mode, ..Default::default() };
+                        bench(&format!("3d scene {}", mode.label()), 20, || {
+                            view3d::build_scene(&m, layers, &view, 1200.0, 900.0).tris.len() });
+                        bench(&format!("3d png {}", mode.label()), 10, || {
+                            view3d::render_scene_png(&m, layers, &view, 1200, 900).width() as usize });
                     }
-                    println!("atlas render: {:.1} ms/frame avg over {n} ({} cells)",
-                        t.elapsed().as_secs_f64() * 1000.0 / n as f64, m.cells.len());
                     ExitCode::SUCCESS
                 }
                 Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
@@ -162,7 +210,7 @@ fn main() -> ExitCode {
             let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
                 print_usage(); return ExitCode::FAILURE;
             };
-            if inp == out { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
             let run = || -> Result<String, String> {
                 let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
                 // Paint a visible border change: disc on the A/B frontier
@@ -680,11 +728,24 @@ fn main() -> ExitCode {
 
         _ => {
             let initial = args.first().map(PathBuf::from);
+            let icon = image::load_from_memory(include_bytes!("../assets/icon/icon-256.png"))
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let (width, height) = rgba.dimensions();
+                    std::sync::Arc::new(egui::IconData {
+                        rgba: rgba.into_raw(), width, height,
+                    })
+                })
+                .ok();
+            let mut viewport = egui::ViewportBuilder::default()
+                .with_inner_size(window_size())
+                .with_min_inner_size([760.0, 540.0])
+                .with_title("FantasyGenerator");
+            if let Some(icon) = icon {
+                viewport = viewport.with_icon(icon);
+            }
             let options = eframe::NativeOptions {
-                viewport: egui::ViewportBuilder::default()
-                    .with_inner_size(window_size())
-                    .with_min_inner_size([760.0, 540.0])
-                    .with_title("FantasyGenerator"),
+                viewport,
                 ..Default::default()
             };
             match eframe::run_native(

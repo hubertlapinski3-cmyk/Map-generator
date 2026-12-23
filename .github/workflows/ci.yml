@@ -19,7 +19,20 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: "Build release (macOS universal2)"
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create -output target/release/fantasy-generator \
+            target/aarch64-apple-darwin/release/fantasy-generator \
+            target/x86_64-apple-darwin/release/fantasy-generator
+      - name: Build release
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked
       - name: Headless check on bundled ARE sample
         run: cargo run --release --locked -- --check assets/ARE.map
         shell: bash
@@ -35,6 +48,7 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp target/release/fantasy-generator "$APP/Contents/MacOS/"
           cp -r assets "$APP/Contents/Resources/assets"
+          cp assets/icon/icon.icns "$APP/Contents/Resources/FantasyGenerator.icns"
           cp README.md LICENSE "$APP/Contents/Resources/"
           cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -45,6 +59,14 @@ jobs:
             <key>CFBundleDisplayName</key><string>FantasyGenerator</string>
             <key>CFBundleIdentifier</key><string>io.github.hubertlapinski3-cmyk.fantasygenerator</string>
             <key>CFBundleExecutable</key><string>fantasy-generator</string>
+            <key>CFBundleIconFile</key><string>FantasyGenerator</string>
+            <key>CFBundleDocumentTypes</key>
+            <array><dict>
+              <key>CFBundleTypeName</key><string>Azgaar map</string>
+              <key>CFBundleTypeExtensions</key><array><string>map</string></array>
+              <key>CFBundleTypeRole</key><string>Editor</string>
+              <key>LSHandlerRank</key><string>Alternate</string>
+            </dict></array>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>$VERSION</string>
             <key>CFBundleVersion</key><string>$VERSION</string>
@@ -64,6 +86,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/FantasyGenerator | Out-Null
           Copy-Item target/release/fantasy-generator.exe dist/FantasyGenerator/
+          Copy-Item assets/icon/icon.ico dist/FantasyGenerator/FantasyGenerator.ico
           Copy-Item -Recurse assets dist/FantasyGenerator/assets
           Copy-Item README.md, LICENSE dist/FantasyGenerator/
           Compress-Archive -Path dist/FantasyGenerator -DestinationPath dist/FantasyGenerator-Windows.zip
@@ -75,6 +98,11 @@ jobs:
         run: |
           mkdir -p dist/FantasyGenerator
           cp target/release/fantasy-generator dist/FantasyGenerator/
+          cp assets/FantasyGenerator.desktop dist/FantasyGenerator/
+          mkdir -p dist/FantasyGenerator/icons/hicolor/256x256/apps dist/FantasyGenerator/icons/hicolor/128x128/apps dist/FantasyGenerator/icons/hicolor/64x64/apps
+          cp assets/icon/icon-256.png dist/FantasyGenerator/icons/hicolor/256x256/apps/fantasy-generator.png
+          cp assets/icon/icon-128.png dist/FantasyGenerator/icons/hicolor/128x128/apps/fantasy-generator.png
+          cp assets/icon/icon-64.png dist/FantasyGenerator/icons/hicolor/64x64/apps/fantasy-generator.png
           cp -r assets dist/FantasyGenerator/assets
           cp README.md LICENSE dist/FantasyGenerator/
           tar -czf dist/FantasyGenerator-Linux.tar.gz -C dist FantasyGenerator
