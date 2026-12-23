@@ -241,6 +241,18 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
             }
         }
     }
+    // Sea depth bands from cell height (Islamabad water stops); enclosed
+    // water (mostly land neighbours) reads as a pale lake.
+    if layers.terrain {
+        for cell in &map.cells {
+            if cell.polygon.len() < 3 || cell.is_land() { continue; }
+            let land_nb = cell.neighbors.iter().filter(|&&n| map.cells[n].is_land()).count();
+            let lake = !cell.neighbors.is_empty() && land_nb * 2 >= cell.neighbors.len();
+            let color = if lake || land_nb > 0 { sea_color(cell.height, lake) } else { WATER[0] };
+            let poly: Vec<(f64,f64)> = cell.polygon.iter().map(|&(x,y)| pt(x,y)).collect();
+            fill_polygon(&mut img, &poly, color);
+        }
+    }
     // Land cells (smoothed terrain + hillshade + thematic wash)
     for (idx, cell) in map.cells.iter().enumerate() {
         if cell.polygon.len() < 3 || !cell.is_land() { continue; }
@@ -300,9 +312,15 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     }
     if layers.rivers {
         for river in map.active_rivers() {
-            let pts: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
-            let r = if river.length > 90.0 { 1.5 } else { 1.0 };
-            for pair in pts.windows(2) { line_w(&mut img, pair[0], pair[1], [52,102,186], r*scale.max(0.7)); }
+            let raw: Vec<(f64,f64)> = river.cells.iter().filter_map(|&c| map.cells.get(c)).map(|c| pt(c.x,c.y)).collect();
+            let pts = chaikin(&raw, 2);
+            let base = if river.length > 90.0 { 1.6 } else { 1.05 };
+            let n = pts.len().max(2) as f64;
+            for (i, pair) in pts.windows(2).enumerate() {
+                // Taper: hairline at source, full width at mouth.
+                let t = i as f64 / (n - 1.0);
+                line_w(&mut img, pair[0], pair[1], [52,102,186], base * (0.35 + 0.65 * t) * scale.max(0.7));
+            }
         }
     }
     if layers.towns {
@@ -322,4 +340,28 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
         crate::labels::draw_atlas(&mut img, map, layers, scale, margin, top);
     }
     img
+}
+
+/// Chaikin corner-cutting: turns angular cell-centre polylines into
+/// smooth river courses. Endpoints preserved.
+pub fn chaikin(pts: &[(f64, f64)], iterations: usize) -> Vec<(f64, f64)> {
+    let mut cur: Vec<(f64, f64)> = pts.to_vec();
+    for _ in 0..iterations {
+        if cur.len() < 3 { break; }
+        let mut next = vec![cur[0]];
+        for w in cur.windows(2) {
+            next.push((w[0].0 * 0.75 + w[1].0 * 0.25, w[0].1 * 0.75 + w[1].1 * 0.25));
+            next.push((w[0].0 * 0.25 + w[1].0 * 0.75, w[0].1 * 0.25 + w[1].1 * 0.75));
+        }
+        next.push(*cur.last().unwrap());
+        cur = next;
+    }
+    cur
+}
+
+/// Sea/lake colour: Islamabad water stops softened toward deep water so
+/// depth bands read as shading, not pale blobs.
+pub fn sea_color(height: f64, lake: bool) -> [u8; 3] {
+    if lake { blend(WATER[1], WATER[2], 0.45) }
+    else { blend(WATER[0], terrain_color(height), 0.42) }
 }

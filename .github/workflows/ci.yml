@@ -23,3 +23,18 @@ jobs:
       - name: Headless check on bundled ARE sample
         run: cargo run --release --locked -- --check assets/ARE.map
         shell: bash
+      - name: Package binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/fantasy-generator.exe dist/
+          else
+            cp target/release/fantasy-generator dist/
+          fi
+          cp -r assets dist/assets
+          cp README.md LICENSE dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FantasyGenerator-${{ runner.os }}
+          path: dist

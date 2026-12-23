@@ -20,6 +20,17 @@ fn print_usage() {
     eprintln!("  fantasy-generator --make-test-edit <in.map> <out.map>  paint+rename, save (Azgaar reload test)");
 }
 
+/// FG_WINDOW=900x650 overrides the startup size (screenshot testing).
+fn window_size() -> [f32; 2] {
+    if let Ok(v) = std::env::var("FG_WINDOW") {
+        let mut it = v.split('x');
+        if let (Some(w), Some(h)) = (it.next(), it.next()) {
+            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) { return [w, h]; }
+        }
+    }
+    [1100.0, 800.0]
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -133,7 +144,8 @@ fn main() -> ExitCode {
             let initial = args.first().map(PathBuf::from);
             let options = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([1100.0, 800.0])
+                    .with_inner_size(window_size())
+                    .with_min_inner_size([760.0, 540.0])
                     .with_title("FantasyGenerator"),
                 ..Default::default()
             };

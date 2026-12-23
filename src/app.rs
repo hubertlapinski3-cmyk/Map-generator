@@ -47,6 +47,13 @@ enum Preset {
     Custom,
 }
 
+struct LabelEdit {
+    burg: Option<u32>, // None = kingdom (paint_state)
+    text: String,
+    pos: egui::Pos2,
+    focus: bool,
+}
+
 pub struct App {
     map: Option<MapData>,
     path: Option<PathBuf>,
@@ -92,6 +99,7 @@ pub struct App {
     measure: Vec<(f64, f64)>,
     pointer_info: String,
     fonts_installed: bool,
+    label_edit: Option<LabelEdit>,
 }
 
 fn recent_file() -> PathBuf {
@@ -159,6 +167,7 @@ impl App {
             measure: Vec::new(),
             pointer_info: String::new(),
             fonts_installed: false,
+            label_edit: None,
         };
         match initial {
             Some(path) => app.open(path),
@@ -635,6 +644,25 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(format!("saved {t}")).color(OK).small());
                     }
                     ui.separator();
+                    // Narrow window: presets collapse to a menu so Save
+                    // never clips off the right edge (900px check).
+                    let narrow = ui.ctx().content_rect().width() < 1020.0;
+                    if narrow {
+                        ui.menu_button("View", |ui| {
+                            for (preset, label) in [
+                                (Preset::Political, "Political"),
+                                (Preset::Physical, "Physical"),
+                                (Preset::Height, "Height"),
+                                (Preset::Culture, "Culture"),
+                                (Preset::Land, "Land"),
+                            ] {
+                                if ui.selectable_label(self.preset == preset, label).clicked() {
+                                    self.apply_preset(preset);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
                     for (preset, label) in [
                         (Preset::Political, "Political"),
                         (Preset::Physical, "Physical"),
@@ -642,18 +670,18 @@ impl eframe::App for App {
                         (Preset::Culture, "Culture"),
                         (Preset::Land, "Land"),
                     ] {
-                        if pill(ui, label, self.preset == preset).clicked() {
+                        if !narrow && pill(ui, label, self.preset == preset).clicked() {
                             self.apply_preset(preset);
                         }
                     }
-                    if self.preset == Preset::Custom {
+                    if !narrow && self.preset == Preset::Custom {
                         let _ = pill(ui, "Custom", true);
                     }
                     ui.separator();
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text("Search town / kingdom  (Ctrl+K)")
-                            .desired_width(190.0),
+                            .desired_width(if narrow { 120.0 } else { 190.0 }),
                     );
                     if self.search_focus {
                         search_resp.request_focus();
@@ -1238,6 +1266,14 @@ impl App {
                     self.layers.kingdom_alpha = alpha as f64;
                 }
             }
+            // Wash priority is exclusive; say so instead of surprising.
+            let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
+                else if self.layers.cultures { Some("Cultures wash overrides provinces/kingdoms") }
+                else if self.layers.provinces { Some("Provinces wash overrides kingdoms") }
+                else { None };
+            if let Some(w) = wash {
+                ui.label(egui::RichText::new(w).color(MUTED).small());
+            }
             if changed {
                 self.preset = Preset::Custom;
             }
@@ -1443,7 +1479,13 @@ impl App {
                         match nearest {
                             Some((id, d)) if d <= (20.0 / zoom as f64).powi(2) => {
                                 self.selected_burg = Some(id);
-                                self.status = "Town label selected — rename in Towns card".into();
+                                if let Some(b) = map.burgs.iter().find(|b| b.id == id) {
+                                    self.label_edit = Some(LabelEdit {
+                                        burg: Some(id), text: b.name.clone(),
+                                        pos: to_screen(b.x, b.y), focus: true,
+                                    });
+                                }
+                                self.status = "Rename inline — Enter commits, Esc cancels".into();
                             }
                             _ => {
                                 if let Some(ci) = map.cell_at(mx, my).filter(|&i| map.cells[i].is_land()) {
@@ -1453,7 +1495,13 @@ impl App {
                                         if let Some(st) = map.states.iter().find(|st| st.id == state) {
                                             self.hex_text = format!("#{:02x}{:02x}{:02x}", st.color[0], st.color[1], st.color[2]);
                                         }
-                                        self.status = "Kingdom label selected — rename in Kingdoms card".into();
+                                        if let Some(st) = map.states.iter().find(|st| st.id == state) {
+                                            self.label_edit = Some(LabelEdit {
+                                                burg: None, text: st.name.clone(),
+                                                pos: to_screen(mx, my), focus: true,
+                                            });
+                                        }
+                                        self.status = "Rename inline — Enter commits, Esc cancels".into();
                                     }
                                 }
                             }
@@ -1578,6 +1626,15 @@ impl App {
                         }
                     }
                 }
+                if self.layers.terrain {
+                    for cell in &map.cells {
+                        if cell.polygon.len() < 3 || cell.is_land() { continue; }
+                        let land_nb = cell.neighbors.iter().filter(|&&n| map.cells[n].is_land()).count();
+                        let lake = !cell.neighbors.is_empty() && land_nb * 2 >= cell.neighbors.len();
+                        let col = if lake || land_nb > 0 { crate::render::sea_color(cell.height, lake) } else { WATER[0] };
+                        push_tri(&mut mesh, &cell.polygon, c32(col));
+                    }
+                }
                 for (idx, cell) in map.cells.iter().enumerate() {
                     if cell.polygon.len() < 3 || !cell.is_land() { continue; }
                     push_tri(&mut mesh, &cell.polygon, c32(cell_color(map, idx, self.layers)));
@@ -1655,9 +1712,17 @@ impl App {
                     .filter_map(|&c| map.cells.get(c))
                     .map(|c| to_screen(c.x, c.y))
                     .collect();
-                let w = if river.length > 90.0 { 1.8 } else { 1.2 };
-                for pair in pts.windows(2) {
-                    painter.line_segment([pair[0], pair[1]], Stroke::new(w, Color32::from_rgb(52, 102, 186)));
+                let raw: Vec<(f64, f64)> = pts.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+                let smooth = crate::render::chaikin(&raw, 2);
+                let base = if river.length > 90.0 { 1.9 } else { 1.25 };
+                let n = smooth.len().max(2) as f32;
+                for (i, pair) in smooth.windows(2).enumerate() {
+                    let t = i as f32 / (n - 1.0);
+                    painter.line_segment(
+                        [Pos2::new(pair[0].0 as f32, pair[0].1 as f32),
+                         Pos2::new(pair[1].0 as f32, pair[1].1 as f32)],
+                        Stroke::new(base * (0.35 + 0.65 * t), Color32::from_rgb(52, 102, 186)),
+                    );
                 }
             }
         }
@@ -1739,6 +1804,81 @@ impl App {
                         }
                         painter.text(pos + *off, *align, &burg.name, garamond(size), Color32::from_rgb(43, 38, 30));
                         placed.push(*label_rect);
+                    }
+                }
+            }
+        }
+
+        // River/route names appear as you zoom in (decluttered).
+        if self.layers.labels && zoom > 1.05 {
+            if self.layers.rivers {
+                let mut rivers: Vec<_> = map.active_rivers().collect();
+                rivers.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
+                for river in rivers {
+                    if river.name.is_empty() || river.cells.len() < 3 { continue; }
+                    let mid = river.cells[river.cells.len() / 2];
+                    if let Some(c) = map.cells.get(mid) {
+                        let pos = to_screen(c.x, c.y);
+                        let w = river.name.len() as f32 * 6.5;
+                        let r = egui::Rect::from_center_size(pos, Vec2::new(w, 14.0));
+                        if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
+                            painter.text(pos, egui::Align2::CENTER_CENTER, &river.name,
+                                garamond(14.0), Color32::from_rgb(38, 74, 130));
+                            placed.push(r);
+                        }
+                    }
+                }
+            }
+            if self.layers.routes && zoom > 1.45 {
+                for route in map.active_routes() {
+                    if route.name.is_empty() || route.points.len() < 3 { continue; }
+                    let (x, y) = route.points[route.points.len() / 2];
+                    let pos = to_screen(x, y);
+                    let w = route.name.len() as f32 * 6.0;
+                    let r = egui::Rect::from_center_size(pos, Vec2::new(w, 13.0));
+                    if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
+                        painter.text(pos, egui::Align2::CENTER_CENTER, &route.name,
+                            garamond(13.0), Color32::from_rgb(96, 66, 38));
+                        placed.push(r);
+                    }
+                }
+            }
+        }
+
+        // Inline label editor (Label tool): floating field at the label.
+        if let Some(edit) = &mut self.label_edit {
+            let area = egui::Area::new(egui::Id::new("label-edit"))
+                .fixed_pos(edit.pos + Vec2::new(10.0, -14.0))
+                .order(egui::Order::Foreground);
+            let mut commit = false;
+            let mut cancel = false;
+            area.show(ui.ctx(), |ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(170.0));
+                if edit.focus { resp.request_focus(); edit.focus = false; }
+                if resp.lost_focus() {
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) { commit = true; }
+                    else if ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancel = true; }
+                    else { commit = true; }
+                }
+            });
+            if cancel {
+                self.label_edit = None;
+                self.status = "Rename cancelled".into();
+            } else if commit {
+                let edit = self.label_edit.take().unwrap();
+                let name = edit.text.trim().to_string();
+                if !name.is_empty() {
+                    let snap = map.snapshot();
+                    let changed = match edit.burg {
+                        Some(id) => map.burgs.iter_mut().find(|b| b.id == id && !b.removed)
+                            .map(|b| { let c = b.name != name; b.name = name.clone(); c }).unwrap_or(false),
+                        None => map.states.iter_mut().find(|st| st.id == self.paint_state && !st.removed)
+                            .map(|st| { let c = st.name != name; st.name = name.clone(); c }).unwrap_or(false),
+                    };
+                    if changed {
+                        push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                        self.dirty = true;
+                        self.status = format!("Renamed to {name}");
                     }
                 }
             }
