@@ -924,6 +924,39 @@ mod tests {
         assert_eq!(map.states[1].color, [255, 0, 0]);
     }
 
+    #[test]
+    fn bundled_are_sample_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).expect("bundled ARE loads");
+        assert_eq!(map.name, "ARE");
+        assert_eq!(map.active_states().count(), 10);
+        assert_eq!(map.active_burgs().count(), 98);
+        assert_eq!(map.cells.len(), 4513);
+        assert_eq!(map.land_cells(), 2762);
+        // Paint a border cell into a neighbour kingdom, rename, recolour.
+        let g = map.active_states().find(|s| s.name == "G").unwrap().id;
+        let ga = map.capitals().into_iter().find(|b| b.name == "Ga").unwrap();
+        let (gx, gy) = (ga.x, ga.y);
+        let changed = map.paint(gx, gy, 90.0, g);
+        assert!(changed > 0);
+        assert!(map.set_state_color_hex(g, "#123abc"));
+        let out = std::env::temp_dir().join("fantasy-generator-are-roundtrip.map");
+        map.save(&out).unwrap();
+        let reloaded = MapData::load(&out).unwrap();
+        assert_eq!(reloaded.active_states().count(), 10);
+        assert_eq!(reloaded.active_burgs().count(), 98);
+        assert_eq!(reloaded.rivers.len(), 155);
+        assert_eq!(reloaded.routes.len(), 48);
+        assert_eq!(
+            reloaded.states.iter().find(|s| s.id == g).unwrap().color,
+            [0x12, 0x3a, 0xbc]
+        );
+        // Unknown lines preserved: same line count as original.
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let saved = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(orig.lines().count(), saved.lines().count());
+    }
+
     /// Real ARE files, only when MAP_GENERATOR_TEST_MAP is set (not committed).
     #[test]
     fn parses_are_when_provided() {
