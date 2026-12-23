@@ -1,9 +1,12 @@
 [package]
 name = "fantasy-generator"
-version = "0.1.0"
+version = "0.14.0"
 edition = "2021"
 description = "ARE-first fantasy map editor in pure Rust (egui), with Azgaar .map compatibility"
 license = "MIT"
+repository = "https://github.com/hubertlapinski3-cmyk/Map-generator"
+keywords = ["fantasy", "map-editor", "azgaar", "egui"]
+categories = ["gui"]
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

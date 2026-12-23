@@ -33,6 +33,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --export-svg|--export-geojson|--export-json <in.map> <out>  vector/GIS/summary export");
     eprintln!("  fantasy-generator --make-pass13-test <in.map> <out.map>  new river+route+culture (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
+    eprintln!("  fantasy-generator --make-pass14-test <in.map> <out.map>  climate/coords edit + recompute (Azgaar reload test)");
+    eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
 
@@ -317,6 +319,54 @@ fn main() -> ExitCode {
                 Ok(format!("new river {rid} FG-Pass13 River ({}->{}) , route {route_id} FG-Pass13 Route {}->{}, culture {cid} FG-Pass13 Culture centre {center} painted {painted} cells; counts rivers {} routes {} cultures {}; saved {out} (reload-verified)",
                     aa.name, ab.name, aa.name, ab.name,
                     re.active_rivers().count(), re.active_routes().count(), re.active_cultures().count()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--make-pass14-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let mut w = m.world.clone();
+                w.equator = 30.0; w.north_pole = -30.0; w.precipitation = 80.0;
+                w.lat_n = 60.0; w.lat_s = 35.0; w.winds = [90.0, 90.0, 270.0, 270.0, 90.0, 270.0];
+                let (changed, lo, hi) = m.set_world(w, true, false).ok_or("set_world refused")?;
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                if re.world.equator != 30.0 || re.world.precipitation != 80.0
+                    || re.world.lat_n != 60.0 || re.world.winds[0] != 90.0
+                    || re.active_states().count() != m.active_states().count() {
+                    return Err("pass14 reload mismatch".into());
+                }
+                Ok(format!("climate equator 30 northPole -30 precip 80 lat 60..35 winds E/W, temp recomputed {lo:.1}..{hi:.1}C biome-changed {changed}; counts {} kingdoms {} towns; saved {out} (reload-verified)",
+                    re.active_states().count(), re.active_burgs().count()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+        Some("--transform") => {
+            let (Some(inp), Some(out), Some(kind)) = (args.get(1), args.get(2), args.get(3)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let t = match kind.as_str() {
+                "flip-h" => map::Transform::FlipH, "flip-v" => map::Transform::FlipV,
+                "rot90" => map::Transform::Rotate90, "rot180" => map::Transform::Rotate180,
+                "rot270" => map::Transform::Rotate270,
+                _ => { eprintln!("error: transform must be flip-h|flip-v|rot90|rot180|rot270"); return ExitCode::FAILURE; }
+            };
+            let run = || -> Result<String, String> {
+                let m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let tm = m.transformed(t).map_err(|e| e.to_string())?;
+                tm.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let spikes: Vec<String> = re.spike_report().iter()
+                    .map(|(fid, ty, n, seg, exc)| format!("{fid}:{ty} {n}v seg{seg:.0} exc{exc:.0}")).collect();
+                Ok(format!("{} {}x{} -> {}x{}, {} cells {} kingdoms {} towns {} rivers {} routes; outlines [{}]; saved {out} (reload-verified)",
+                    t.label(), m.width, m.height, re.width, re.height, re.cells.len(),
+                    re.active_states().count(), re.active_burgs().count(),
+                    re.active_rivers().count(), re.active_routes().count(), spikes.join(", ")))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

@@ -186,6 +186,86 @@ impl Cell {
     }
 }
 
+/// World climate + coordinates (settings.geography / .climate,
+/// the fields Azgaar's World editor writes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSettings {
+    pub map_size: f64,      // % of planet shown
+    pub latitude: f64,      // % shift
+    pub longitude: f64,     // % shift
+    pub lat_n: f64, pub lat_s: f64, pub lon_w: f64, pub lon_e: f64,
+    pub equator: f64, pub north_pole: f64, pub south_pole: f64, // °C
+    pub precipitation: f64, // %
+    pub winds: [f64; 6],    // degrees, Azgaar latitude bands
+}
+impl Default for WorldSettings {
+    fn default() -> Self { Self { map_size: 8.0, latitude: 22.0, longitude: 49.0,
+        lat_n: 53.6, lat_s: 39.2, lon_w: -1.3, lon_e: 8.3,
+        equator: 39.0, north_pole: -20.0, south_pole: -17.0,
+        precipitation: 58.0, winds: [225.0, 45.0, 225.0, 315.0, 135.0, 315.0] } }
+}
+impl WorldSettings {
+    pub fn valid(&self) -> bool {
+        [self.map_size, self.latitude, self.longitude, self.lat_n, self.lat_s,
+         self.lon_w, self.lon_e, self.equator, self.north_pole, self.south_pole,
+         self.precipitation].iter().all(|v| v.is_finite())
+        && self.winds.iter().all(|v| v.is_finite())
+        && (0.1..=100.0).contains(&self.map_size)
+        && (-90.0..=90.0).contains(&self.lat_n) && (-90.0..=90.0).contains(&self.lat_s)
+        && self.lat_n > self.lat_s
+        && (-180.0..=180.0).contains(&self.lon_w) && (-180.0..=180.0).contains(&self.lon_e)
+        && self.lon_e > self.lon_w
+        && (-80.0..=80.0).contains(&self.equator)
+        && (-100.0..=60.0).contains(&self.north_pole)
+        && (-100.0..=60.0).contains(&self.south_pole)
+        && (0.0..=500.0).contains(&self.precipitation)
+        && (0.0..=100.0).contains(&self.latitude)
+        && (0.0..=100.0).contains(&self.longitude)
+        && self.winds.iter().all(|v| (0.0..=360.0).contains(v))
+    }
+    /// Latitude of a map y (top = lat_n).
+    pub fn lat_at(&self, y: f64, height: f64) -> f64 {
+        if height <= 0.0 { return self.lat_n; }
+        self.lat_n - (y / height) * (self.lat_n - self.lat_s)
+    }
+    pub fn lon_at(&self, x: f64, width: f64) -> f64 {
+        if width <= 0.0 { return self.lon_w; }
+        self.lon_w + (x / width) * (self.lon_e - self.lon_w)
+    }
+}
+
+/// Exact, index-preserving map transforms (Azgaar's Transform tool
+/// resamples destructively; these keep every cell/entity index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform { FlipH, FlipV, Rotate90, Rotate180, Rotate270 }
+impl Transform {
+    pub fn label(&self) -> &'static str {
+        match self { Self::FlipH => "Flip horizontally", Self::FlipV => "Flip vertically",
+            Self::Rotate90 => "Rotate 90°", Self::Rotate180 => "Rotate 180°", Self::Rotate270 => "Rotate 270°" }
+    }
+    fn swaps_axes(&self) -> bool { matches!(self, Self::Rotate90 | Self::Rotate270) }
+    /// Transform a direction angle in degrees (winds, regiments).
+    fn angle(&self, a: f64) -> f64 {
+        let v = match self {
+            Self::FlipH => 360.0 - a,
+            Self::FlipV => 180.0 - a,
+            Self::Rotate90 => a + 90.0,
+            Self::Rotate180 => a + 180.0,
+            Self::Rotate270 => a + 270.0,
+        };
+        v.rem_euclid(360.0)
+    }
+    fn apply(&self, x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
+        match self {
+            Self::FlipH => (w - x, y),
+            Self::FlipV => (x, h - y),
+            Self::Rotate90 => (h - y, x),
+            Self::Rotate180 => (w - x, h - y),
+            Self::Rotate270 => (y, w - x),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MapData {
     pub name: String,
@@ -201,6 +281,12 @@ pub struct MapData {
     pub biomes: Vec<Biome>,
     pub distance_scale: f64,
     pub distance_unit: String,
+    pub world: WorldSettings,
+    world_dirty: bool,
+    climate_applied_precip: f64,
+    /// Geometry was transformed: pack feature outline vertices
+    /// (triangle ordinals) must be recomputed on save.
+    geometry_dirty: bool,
     pub rivers: Vec<River>,
     pub routes: Vec<Route>,
     pub cells: Vec<Cell>,
@@ -218,6 +304,9 @@ pub struct MapData {
     routes_line: usize,
     culture_line: usize,
     grid_heights: Vec<f64>,
+    grid_temp: Vec<f64>,
+    grid_prec: Vec<f64>,
+    grid_boundary: Vec<(f64, f64)>,
     grid_points: Vec<(f64, f64)>,
     grid_h_line: usize,
     state_line: usize,
@@ -355,7 +444,7 @@ impl MapData {
         // (everything before it after settings is the stored SVG).
         let grid_line = lines
             .iter()
-            .position(|l| l.starts_with("{\"spacing\""))
+            .position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\""))
             .ok_or_else(|| MapError::Format("grid record not found".into()))?;
         let at = |offset: usize| -> Result<&str> {
             lines
@@ -403,6 +492,32 @@ impl MapData {
         let raw_provinces = json_array(at(24).unwrap_or("[0]"))?;
         let provinces = parse_provinces(at(24).unwrap_or("[0]"))?;
         let biomes = parse_biomes(lines.get(3).map(|s| s.as_str()).unwrap_or("[]"));
+        let world = {
+            let d = WorldSettings::default();
+            let g = |ptr: &str, fb: f64| settings.pointer(ptr).and_then(|v| v.as_f64()).unwrap_or(fb);
+            let mut winds = d.winds;
+            if let Some(a) = settings.pointer("/climate/winds").and_then(|v| v.as_array()) {
+                for (i, w) in a.iter().take(6).enumerate() {
+                    if let Some(v) = w.as_f64() { winds[i] = v; }
+                }
+            }
+            WorldSettings {
+                map_size: g("/geography/mapSize", d.map_size),
+                latitude: g("/geography/latitude", d.latitude),
+                longitude: g("/geography/longitude", d.longitude),
+                lat_n: g("/geography/coordinates/latN", d.lat_n),
+                lat_s: g("/geography/coordinates/latS", d.lat_s),
+                lon_w: g("/geography/coordinates/lonW", d.lon_w),
+                lon_e: g("/geography/coordinates/lonE", d.lon_e),
+                equator: g("/climate/temperature/equator", d.equator),
+                north_pole: g("/climate/temperature/northPole", d.north_pole),
+                south_pole: g("/climate/temperature/southPole", d.south_pole),
+                precipitation: g("/climate/precipitation", d.precipitation),
+                winds,
+            }
+        };
+        let grid_prec_all = csv_f64(at(2).unwrap_or(""));
+        let grid_temp_all = csv_f64(at(5).unwrap_or(""));
         let distance_scale = settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
         let distance_unit = settings.pointer("/units/distance/unit").and_then(|v| v.as_str()).unwrap_or("km").to_string();
         let raw_states = json_array(at(8)?)?;
@@ -533,6 +648,10 @@ impl MapData {
             biomes,
             distance_scale,
             distance_unit,
+            world: world.clone(),
+            world_dirty: false,
+            climate_applied_precip: world.precipitation,
+            geometry_dirty: false,
             rivers,
             routes,
             cells,
@@ -550,6 +669,9 @@ impl MapData {
             routes_line: grid_line + 31,
             culture_line: grid_line + 13,
             grid_heights: grid_h,
+            grid_temp: if grid_temp_all.len() == points.len() { grid_temp_all } else { vec![10.0; points.len()] },
+            grid_prec: if grid_prec_all.len() == points.len() { grid_prec_all } else { vec![4.0; points.len()] },
+            grid_boundary: boundary,
             grid_points: points,
             grid_h_line: grid_line + 1,
             state_line: grid_line + 19,
@@ -716,8 +838,14 @@ impl MapData {
         }
         let alive: std::collections::HashSet<u32> = self.active_rivers().map(|r| r.id).collect();
         for r in self.active_rivers() {
+            // Neighbour-contiguous, allowing the diagonal of a
+            // cocircular quad: mirroring/rotating flips Delaunay
+            // diagonals, so a course cell pair can stop being
+            // neighbours while staying one cell apart.
             if r.cells.windows(2).any(|w| w[0] < self.cells.len() && w[1] < self.cells.len()
-                && !self.cells[w[0]].neighbors.contains(&w[1])) {
+                && !self.cells[w[0]].neighbors.contains(&w[1])
+                && (self.cells[w[0]].x - self.cells[w[1]].x).hypot(
+                    self.cells[w[0]].y - self.cells[w[1]].y) > self.spacing * 1.9) {
                 return Some(format!("river {} course not neighbour-contiguous", r.name));
             }
             let mut cur = r.parent;
@@ -792,6 +920,48 @@ impl MapData {
                     settings["units"]["distance"]["unit"] = Value::String(self.distance_unit.clone());
                     dirty = true;
                 }
+                // World climate/coords (Azgaar World editor fields).
+                let w = &self.world;
+                let want = [
+                    ("/geography/mapSize", w.map_size), ("/geography/latitude", w.latitude),
+                    ("/geography/longitude", w.longitude),
+                    ("/geography/coordinates/latN", w.lat_n), ("/geography/coordinates/latS", w.lat_s),
+                    ("/geography/coordinates/lonW", w.lon_w), ("/geography/coordinates/lonE", w.lon_e),
+                    ("/climate/temperature/equator", w.equator),
+                    ("/climate/temperature/northPole", w.north_pole),
+                    ("/climate/temperature/southPole", w.south_pole),
+                    ("/climate/precipitation", w.precipitation),
+                ];
+                for (ptr, v) in want {
+                    if (self.world_dirty || settings.pointer(ptr).is_some())
+                        && settings.pointer(ptr).and_then(|x| x.as_f64()) != Some(v) {
+                        let mut cur = &mut settings;
+                        for key in ptr.trim_start_matches('/').split('/') {
+                            if !cur[key].is_object() && !cur[key].is_number() {
+                                cur[key] = serde_json::json!({});
+                            }
+                            cur = &mut cur[key];
+                        }
+                        *cur = Value::from(v);
+                        dirty = true;
+                    }
+                }
+                // Derived coordinate spans Azgaar also stores.
+                for (ptr, v) in [("/geography/coordinates/latT", (w.lat_n - w.lat_s).abs()),
+                                 ("/geography/coordinates/lonT", (w.lon_e - w.lon_w).abs())] {
+                    if settings.pointer(ptr).and_then(|x| x.as_f64()).map(|x| (x - v).abs() > 0.051).unwrap_or(true) {
+                        let mut cur = &mut settings;
+                        for key in ptr.trim_start_matches('/').split('/') { cur = &mut cur[key]; }
+                        *cur = Value::from((v * 10.0).round() / 10.0);
+                        dirty = true;
+                    }
+                }
+                let winds: Vec<Value> = w.winds.iter().map(|v| Value::from(*v)).collect();
+                if (self.world_dirty || settings.pointer("/climate/winds").is_some())
+                    && settings.pointer("/climate/winds") != Some(&Value::Array(winds.clone())) {
+                    settings["climate"]["winds"] = Value::Array(winds);
+                    dirty = true;
+                }
                 if dirty { lines[1] = settings.to_string(); }
             }
         }
@@ -832,6 +1002,53 @@ impl MapData {
             .map(|h| if h.fract() == 0.0 { format!("{}", *h as i64) } else { format!("{h}") })
             .collect::<Vec<_>>()
             .join(",");
+
+        // Grid precipitation (+2) / temperature (+5) arrays.
+        for (off, vals) in [(2usize, &self.grid_prec), (5, &self.grid_temp)] {
+            let idx = self.grid_line + off;
+            if idx >= lines.len() || vals.len() != self.grid_points.len() {
+                return Err(MapError::Format(format!(
+                    "save aborted: grid climate record +{off} length mismatch (layout?)")));
+            }
+            // Azgaar stores these as integer arrays; write integers.
+            lines[idx] = vals.iter().map(|v| format!("{}", v.round() as i64))
+                .collect::<Vec<_>>().join(",");
+        }
+        if self.geometry_dirty {
+            // Pack feature outlines are Delaunay triangle ordinals:
+            // after a transform the triangulation renumbers, so the
+            // saved chains would spike across the ocean in Azgaar.
+            // Recompute them from current geometry (pass-10 logic).
+            let idx = self.grid_line + 6;
+            let mut feats: Value = serde_json::from_str(&lines[idx])
+                .map_err(|_| MapError::Format("save aborted: features record unparseable".into()))?;
+            let pack_pts: Vec<(f64, f64)> = self.cells.iter().map(|c| (c.x, c.y)).collect();
+            let pack_feature: Vec<u32> = self.cells.iter().map(|c| c.feature).collect();
+            let tri = pack_triangulation(&pack_pts, &self.grid_boundary);
+            if let Some(arr) = feats.as_array_mut() {
+                for f in arr.iter_mut().skip(1) {
+                    if f["type"].as_str() == Some("ocean") {
+                        if let Some(o) = f.as_object_mut() { o.remove("shoreline"); }
+                        continue;
+                    }
+                    let fid = f["i"].as_u64().unwrap_or(0) as u32;
+                    match feature_outline_tri(&tri, &pack_pts, &pack_feature, fid) {
+                        Some((_, raw)) => {
+                            let chain = clean_outline(&raw, &tri, &pack_pts, &pack_feature, fid, self.spacing);
+                            if chain.len() <= 2 {
+                                return Err(MapError::Format(format!(
+                                    "save aborted: feature {fid} outline too short after transform")));
+                            }
+                            f["vertices"] = serde_json::json!(chain);
+                        }
+                        None => return Err(MapError::Format(format!(
+                            "save aborted: feature {fid} outline recompute failed after transform"))),
+                    }
+                    if let Some(o) = f.as_object_mut() { o.remove("shoreline"); }
+                }
+            }
+            lines[idx] = serde_json::to_string(&feats)?;
+        }
 
         let mut raw_states = self.raw_states.clone();
         let max_sid = self.states.iter().map(|s| s.id).max().unwrap_or(0) as usize;
@@ -1361,6 +1578,13 @@ impl MapData {
                 .map(|o| o.name != c.name || o.removed != c.removed).unwrap_or(true))
             || check.cells.iter().zip(&self.cells).any(|(a, b)|
                 a.river_owner != b.river_owner || a.culture != b.culture)
+            || check.world != self.world
+            || check.width != self.width || check.height != self.height
+            || check.grid_temp.len() != self.grid_temp.len()
+            || check.grid_temp.iter().zip(&self.grid_temp).any(|(a, b)| (a - b).abs() > 0.051)
+            || check.grid_prec.iter().zip(&self.grid_prec).any(|(a, b)| (a - b).abs() > 0.051)
+            || check.cells.iter().zip(&self.cells).any(|(a, b)|
+                (a.x - b.x).abs() > 0.51 || (a.y - b.y).abs() > 0.51)
             || check.integrity_error().is_some()
             || {
                 // No removed river/route id may survive in any record.
@@ -1886,6 +2110,411 @@ impl MapData {
         changed
     }
 
+
+    /// Apply world climate/coordinate settings. Optionally recompute
+    /// grid temperature/precipitation from latitude+height (precip
+    /// pattern rescaled by the precipitation change, preserving the
+    /// existing wind/coast pattern; winds themselves are stored for
+    /// Azgaar) and optionally re-derive biomes from temp/precip —
+    /// that overwrites painted biomes (e.g. a hand-painted desert),
+    /// so it is opt-in. Returns (biome cells changed, temp range).
+    pub fn set_world(&mut self, new: WorldSettings, recompute_climate: bool,
+                     recompute_biomes: bool) -> Option<(usize, f64, f64)> {
+        if !new.valid() { return None; }
+        let old_precip = self.climate_applied_precip;
+        self.world = new;
+        // Azgaar derives mapSize from the latitude span (latT = 1.8 x
+        // mapSize in ARE); keep them consistent instead of letting
+        // the modal edit both independently.
+        self.world.map_size = ((self.world.lat_n - self.world.lat_s).abs() / 1.8).clamp(0.1, 100.0);
+        self.world_dirty = true;
+        if !recompute_climate && !recompute_biomes {
+            let (lo, hi) = self.grid_temp.iter().fold((f64::MAX, f64::MIN),
+                |(lo, hi), &t| (lo.min(t), hi.max(t)));
+            return Some((0, lo, hi));
+        }
+        if recompute_climate {
+            let w = self.world.clone();
+            let ratio = if old_precip > 0.5 { w.precipitation / old_precip } else { 1.0 };
+            for i in 0..self.grid_points.len() {
+                let (x, y) = self.grid_points[i];
+                let _ = x;
+                let lat = w.lat_at(y, self.height);
+                let pole = if lat >= 0.0 { w.north_pole } else { w.south_pole };
+                let sea = w.equator + (pole - w.equator) * (lat.abs() / 90.0).powf(1.25);
+                let h = self.grid_heights.get(i).copied().unwrap_or(0.0);
+                let lapse = if h > SEA_LEVEL { (h - SEA_LEVEL) * 0.22 } else { 0.0 };
+                self.grid_temp[i] = (sea - lapse).round();
+                // Ocean precipitation is Azgaar's evaporation source:
+                // scale it too, never zero it.
+                self.grid_prec[i] = (self.grid_prec[i] * ratio).clamp(0.0, 255.0).round();
+            }
+            for cell in &mut self.cells {
+                cell.precip = self.grid_prec.get(cell.grid).copied().unwrap_or(0.0);
+            }
+            self.climate_applied_precip = self.world.precipitation;
+        }
+        let mut changed = 0;
+        if recompute_biomes {
+            for i in 0..self.cells.len() {
+                let (h, grid) = (self.cells[i].height, self.cells[i].grid);
+                let temp = self.grid_temp.get(grid).copied().unwrap_or(10.0);
+                let prec = self.grid_prec.get(grid).copied().unwrap_or(0.0);
+                if let Some(b) = self.biome_for(temp, prec, h) {
+                    if self.cells[i].biome != b { self.cells[i].biome = b; changed += 1; }
+                }
+            }
+        }
+        let (lo, hi) = self.grid_temp.iter().fold((f64::MAX, f64::MIN),
+            |(lo, hi), &t| (lo.min(t), hi.max(t)));
+        Some((changed, lo, hi))
+    }
+
+    /// Whittaker-style biome from temperature/precipitation/height,
+    /// matched by biome name so custom sets keep unknown cells.
+    fn biome_for(&self, temp: f64, prec: f64, height: f64) -> Option<u32> {
+        let name = if height < SEA_LEVEL { "Marine" }
+            else if temp < -5.0 { "Glacier" }
+            else if temp < 0.0 { "Tundra" }
+            else if height <= 24.0 && prec >= 35.0 && temp > 5.0 { "Wetland" }
+            else if temp >= 25.0 {
+                if prec < 8.0 { "Hot desert" } else if prec < 20.0 { "Savanna" }
+                else if prec < 35.0 { "Tropical seasonal forest" } else { "Tropical rainforest" }
+            } else if temp >= 18.0 {
+                if prec < 6.0 { "Hot desert" } else if prec < 15.0 { "Grassland" }
+                else if prec < 30.0 { "Temperate deciduous forest" } else { "Temperate rainforest" }
+            } else if temp >= 10.0 {
+                if prec < 5.0 { "Cold desert" } else if prec < 12.0 { "Grassland" }
+                else if prec < 25.0 { "Temperate deciduous forest" } else { "Temperate rainforest" }
+            } else if prec < 5.0 { "Cold desert" }
+            else if prec < 18.0 { "Taiga" } else { "Temperate deciduous forest" };
+        self.biomes.iter().find(|b| b.name == name).map(|b| b.id)
+    }
+
+    pub fn grid_temp_range(&self) -> (f64, f64) {
+        self.grid_temp.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)))
+    }
+
+    /// Exact flip/rotate: every cell/entity index is preserved, only
+    /// coordinates change. Coordinate-bearing records are rewritten,
+    /// the result reparsed and integrity/spike-checked before it is
+    /// returned; on any failure the original map is untouched.
+    /// Climate/coordinate settings stay with the frame (content moves
+    /// within it), matching a mirror/rotate of the map itself.
+    /// Azgaar's own Transform resamples destructively instead.
+    pub fn transformed(&self, t: Transform) -> Result<MapData> {
+        let (w, h) = (self.width, self.height);
+        let (nw, nh) = if t.swaps_axes() { (h, w) } else { (w, h) };
+        let mut lines = self.lines.clone();
+        let xy = |v: &mut Value| {
+            if let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64()) {
+                let (nx, ny) = t.apply(x, y, w, h);
+                v["x"] = Value::from(round2(nx));
+                v["y"] = Value::from(round2(ny));
+            }
+        };
+        let pts = |v: &mut Value| {
+            if let Some(a) = v.as_array_mut() {
+                for p in a.iter_mut() {
+                    if let Some(pa) = p.as_array_mut() {
+                        if pa.len() >= 2 {
+                            if let (Some(x), Some(y)) = (pa[0].as_f64(), pa[1].as_f64()) {
+                                let (nx, ny) = t.apply(x, y, w, h);
+                                pa[0] = Value::from(round2(nx));
+                                pa[1] = Value::from(round2(ny));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        // Flat [x, y] pair (state/province pole).
+        let flat = |v: &mut Value| {
+            if let Some(a) = v.as_array_mut() {
+                if a.len() >= 2 {
+                    if let (Some(x), Some(y)) = (a[0].as_f64(), a[1].as_f64()) {
+                        let (nx, ny) = t.apply(x, y, w, h);
+                        a[0] = Value::from(round2(nx));
+                        a[1] = Value::from(round2(ny));
+                    }
+                }
+            }
+        };
+        // JS-written records can contain lone-surrogate escapes
+        // (ARE markers do) that serde_json rejects. Sanitize those
+        // to U+FFFD so the record can be transformed at all; any
+        // other parse failure aborts loudly instead of silently
+        // leaving coordinates untransformed.
+        let parse_rec = |line: &str, off: usize| -> Result<Value> {
+            let mut clean = String::with_capacity(line.len());
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u'
+                    && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(code) = u32::from_str_radix(&line[i + 2..i + 6], 16) {
+                        if (0xD800..0xE000).contains(&code) {
+                            // Keep a valid surrogate pair intact.
+                            let paired = code < 0xDC00 && i + 11 < bytes.len()
+                                && bytes[i + 6] == b'\\' && bytes[i + 7] == b'u'
+                                && bytes[i + 8..i + 12].iter().all(|b| b.is_ascii_hexdigit())
+                                && u32::from_str_radix(&line[i + 8..i + 12], 16)
+                                    .map(|c| (0xDC00..0xE000).contains(&c)).unwrap_or(false);
+                            if !paired {
+                                clean.push_str("\\ufffd");
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                clean.push_str(&line[i..i + ch_len]);
+                i += ch_len;
+            }
+            serde_json::from_str(&clean).map_err(|e| MapError::Format(format!(
+                "transform aborted: record +{off} unparseable ({e})")))
+        };
+        // Header + settings graph size.
+        {
+            let mut parts: Vec<String> = lines[0].split('|').map(|s| s.to_string()).collect();
+            if parts.len() > 5 {
+                parts[4] = format!("{}", nw as i64);
+                parts[5] = format!("{}", nh as i64);
+                lines[0] = parts.join("|");
+            }
+            if let Ok(mut settings) = serde_json::from_str::<Value>(&lines[1]) {
+                settings["graph"]["width"] = Value::from(nw as i64);
+                settings["graph"]["height"] = Value::from(nh as i64);
+                lines[1] = settings.to_string();
+            }
+            // Stored SVG is redrawn by Azgaar from data; keep its
+            // declared size honest at least. Custom label/legend
+            // placement inside the stored SVG stays stale until
+            // Azgaar resaves (true of every FG edit).
+            for l in lines.iter_mut().take(self.grid_line) {
+                if l.contains("<svg") {
+                    *l = l.replace(&format!("width=\"{}\"", w as i64), &format!("width=\"{}\"", nw as i64))
+                          .replace(&format!("height=\"{}\"", h as i64), &format!("height=\"{}\"", nh as i64));
+                }
+            }
+        }
+        // Grid record: points, boundary, dimensions. Azgaar finds
+        // this record by its {"spacing" prefix, so emit spacing
+        // first instead of serde_json's sorted keys.
+        {
+            let mut grid: Value = parse_rec(&lines[self.grid_line].clone(), 0)?;
+            pts(&mut grid["points"]);
+            pts(&mut grid["boundary"]);
+            if t.swaps_axes() {
+                let (cx, cy) = (grid["cellsX"].clone(), grid["cellsY"].clone());
+                grid["cellsX"] = cy; grid["cellsY"] = cx;
+            }
+            if let Some(feats) = grid["features"].as_array_mut() {
+                for f in feats.iter_mut() {
+                    if let Some(o) = f.as_object_mut() { o.remove("shoreline"); }
+                }
+            }
+            let spacing = grid["spacing"].clone();
+            if let Some(o) = grid.as_object_mut() { o.remove("spacing"); }
+            let rest = grid.to_string();
+            lines[self.grid_line] = format!(
+                "{{\"spacing\":{},{}", spacing, &rest[1..]);
+        }
+        // Coordinate-bearing entity records (grid-relative offsets).
+        for off in [8usize, 9, 24, 26, 29, 31, 40, 43, 46] {
+            let idx = self.grid_line + off;
+            if idx >= lines.len() || lines[idx].trim().is_empty() { continue; }
+            let mut v = parse_rec(&lines[idx].clone(), off)?;
+            match off {
+                8 => if let Some(a) = v.as_array_mut() { // states: pole + regiments
+                    for e in a.iter_mut() {
+                        flat(&mut e["pole"]);
+                        if let Some(regs) = e["military"].as_array_mut() {
+                            for r in regs.iter_mut() {
+                                xy(r);
+                                if let (Some(bx), Some(by)) = (r["bx"].as_f64(), r["by"].as_f64()) {
+                                    let (nx, ny) = t.apply(bx, by, w, h);
+                                    r["bx"] = Value::from(round2(nx));
+                                    r["by"] = Value::from(round2(ny));
+                                }
+                                if let Some(a) = r["a"].as_f64() {
+                                    r["a"] = Value::from(round2(t.angle(a)));
+                                }
+                            }
+                        }
+                    }
+                },
+                9 | 29 | 43 => if let Some(a) = v.as_array_mut() { // burgs/markers/relief x,y
+                    for e in a.iter_mut() { if e.is_object() { xy(e); } }
+                },
+                24 => if let Some(a) = v.as_array_mut() { // provinces: pole
+                    for e in a.iter_mut() { if e.is_object() { flat(&mut e["pole"]); } }
+                },
+                26 | 31 => if let Some(a) = v.as_array_mut() { // rivers/routes points
+                    for e in a.iter_mut() { pts(&mut e["points"]); }
+                },
+                40 => if let Some(a) = v.as_array_mut() { // rulers
+                    for e in a.iter_mut() { pts(&mut e["points"]); }
+                },
+                46 => if let Some(a) = v.as_array_mut() { // journeys
+                    for e in a.iter_mut() {
+                        if let Some(segs) = e["segments"].as_array_mut() {
+                            for seg in segs.iter_mut() { pts(&mut seg["points"]); }
+                        }
+                    }
+                },
+                _ => {}
+            }
+            lines[idx] = v.to_string();
+        }
+        // Pack-cell reconstruction order changes under mirror/rotate
+        // (split-midpoint order follows angular neighbour order), so
+        // ~200 pack indices swap with an adjacent split cell. Map
+        // each original cell to the reconstructed cell at its
+        // transformed position, then permute every pack-length CSV
+        // record and remap cell-index references to match. Without
+        // this, state/biome/etc. attach to the wrong neighbour.
+        let text = lines.join("\r\n") + "\r\n";
+        let probe = MapData::parse(&text)?;
+        if probe.cells.len() != self.cells.len() {
+            return Err(MapError::Format("transform aborted: cell count changed".into()));
+        }
+        let mapping: Vec<usize> = {
+            let mut used = vec![false; probe.cells.len()];
+            let mut map = vec![usize::MAX; self.cells.len()];
+            // Greedy by ascending distance: exact matches first.
+            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+            for (i, c) in self.cells.iter().enumerate() {
+                let (x, y) = t.apply(c.x, c.y, w, h);
+                for (j, d) in probe.cells.iter().enumerate() {
+                    let dist = (x - d.x).hypot(y - d.y);
+                    if dist < self.spacing * 2.0 { pairs.push((dist, i, j)); }
+                }
+            }
+            pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for (_, i, j) in pairs {
+                if map[i] == usize::MAX && !used[j] {
+                    map[i] = j;
+                    used[j] = true;
+                }
+            }
+            if map.iter().any(|&j| j == usize::MAX) {
+                return Err(MapError::Format(
+                    "transform aborted: pack cells could not be matched after transform".into()));
+            }
+            map
+        };
+        let remap = |v: &mut Value| {
+            if let Some(c) = v.as_u64() {
+                if (c as usize) < mapping.len() {
+                    *v = Value::from(mapping[c as usize]);
+                }
+            }
+        };
+        // Permute pack-length CSV records.
+        for idx in (self.grid_line + 1)..lines.len() {
+            let line = &lines[idx];
+            if line.is_empty() || !line.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-')) {
+                continue;
+            }
+            let vals: Vec<&str> = line.split(',').collect();
+            if vals.len() != self.cells.len() { continue; }
+            let mut out = vec![""; vals.len()];
+            for (i, &j) in mapping.iter().enumerate() { out[j] = vals[i]; }
+            lines[idx] = out.join(",");
+        }
+        // Remap cell-index references in JSON records.
+        for off in [6usize, 7, 8, 9, 23, 24, 26, 29, 31, 32, 46] {
+            let idx = self.grid_line + off;
+            if idx >= lines.len() || lines[idx].trim().is_empty() { continue; }
+            let mut v = parse_rec(&lines[idx].clone(), off)?;
+            if let Some(a) = v.as_array_mut() {
+                for e in a.iter_mut() {
+                    if !e.is_object() { continue; }
+                    for key in ["cell", "center", "source", "mouth", "firstCell", "outCell"] {
+                        if e.get(key).is_some() { remap(&mut e[key]); }
+                    }
+                    if off == 32 { // zones: cells list
+                        if let Some(cells) = e["cells"].as_array_mut() {
+                            for c in cells.iter_mut() { remap(c); }
+                        }
+                    }
+                    if off == 26 { // rivers: course cells (keep -1 terminals)
+                        if let Some(cells) = e["cells"].as_array_mut() {
+                            for c in cells.iter_mut() {
+                                if c.as_i64().map(|n| n >= 0).unwrap_or(false) { remap(c); }
+                            }
+                        }
+                    }
+                    if off == 31 { // routes: point cells
+                        if let Some(points) = e["points"].as_array_mut() {
+                            for p in points.iter_mut() {
+                                if let Some(pa) = p.as_array_mut() {
+                                    if pa.len() >= 3 { remap(&mut pa[2]); }
+                                }
+                            }
+                        }
+                    }
+                    if off == 46 { // journeys: segment from/to + point cells
+                        if let Some(segs) = e["segments"].as_array_mut() {
+                            for seg in segs.iter_mut() {
+                                remap(&mut seg["from"]);
+                                remap(&mut seg["to"]);
+                                if let Some(points) = seg["points"].as_array_mut() {
+                                    for p in points.iter_mut() {
+                                        if let Some(pa) = p.as_array_mut() {
+                                            if pa.len() >= 3 { remap(&mut pa[2]); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            lines[idx] = v.to_string();
+        }
+        let text = lines.join("\r\n") + "\r\n";
+        let mut map = MapData::parse(&text)?;
+        // Winds rotate/mirror with the content.
+        for wind in map.world.winds.iter_mut() { *wind = t.angle(*wind); }
+        map.world_dirty = true;
+        if map.cells.len() != self.cells.len()
+            || map.active_burgs().count() != self.active_burgs().count()
+            || map.active_states().count() != self.active_states().count()
+            || map.active_rivers().count() != self.active_rivers().count()
+            || map.active_routes().count() != self.active_routes().count()
+            || map.width != nw || map.height != nh
+            || map.integrity_error().is_some() {
+            return Err(MapError::Format(format!(
+                "transform aborted: integrity check failed ({:?})",
+                map.integrity_error())));
+        }
+        // Outline spike check on the new geometry before committing.
+        {
+            let pack_pts: Vec<(f64, f64)> = map.cells.iter().map(|c| (c.x, c.y)).collect();
+            let pack_feature: Vec<u32> = map.cells.iter().map(|c| c.feature).collect();
+            let tri = pack_triangulation(&pack_pts, &map.grid_boundary);
+            let mut fids: Vec<u32> = pack_feature.iter().copied().collect();
+            fids.sort_unstable(); fids.dedup();
+            for fid in fids {
+                if fid == 0 { continue; }
+                if map.feature_types.get(fid as usize).map(|t| t.as_str()) == Some("ocean") { continue; }
+                if let Some((_, raw)) = feature_outline_tri(&tri, &pack_pts, &pack_feature, fid) {
+                    let chain = clean_outline(&raw, &tri, &pack_pts, &pack_feature, fid, map.spacing);
+                    let (seg, exc) = outline_spike_metric(&chain, &tri, &pack_pts, &pack_feature, fid);
+                    if exc > map.spacing * 3.0 || seg > map.spacing * 6.0 {
+                        return Err(MapError::Format(format!(
+                            "transform aborted: feature {fid} outline seg {seg:.0}px excursion {exc:.0}px")));
+                    }
+                }
+            }
+        }
+        map.geometry_dirty = true;
+        Ok(map)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             cells_state: self.cells.iter().map(|c| c.state).collect(),
@@ -1905,10 +2534,30 @@ impl MapData {
             provinces: self.provinces.clone(),
             distance_scale: self.distance_scale,
             distance_unit: self.distance_unit.clone(),
+            world: self.world.clone(),
+            world_dirty: self.world_dirty,
+            climate_applied_precip: self.climate_applied_precip,
+            grid_temp: self.grid_temp.clone(),
+            grid_prec: self.grid_prec.clone(),
+            full: None,
         }
     }
 
+    /// Snapshot that also captures geometry/raw lines, for undoing
+    /// a transform (which replaces the whole map).
+    pub fn snapshot_is_full(snap: &Snapshot) -> bool { snap.full.is_some() }
+
+    pub fn snapshot_full(&self) -> Snapshot {
+        let mut snap = self.snapshot();
+        snap.full = Some(Box::new(self.clone()));
+        snap
+    }
+
     pub fn restore(&mut self, snap: &Snapshot) {
+        if let Some(full) = &snap.full {
+            *self = (**full).clone();
+            return;
+        }
         for (i, cell) in self.cells.iter_mut().enumerate() {
             if let Some(&v) = snap.cells_state.get(i) { cell.state = v; }
             if let Some(&v) = snap.cells_height.get(i) { cell.height = v; }
@@ -1928,6 +2577,14 @@ impl MapData {
         self.provinces = snap.provinces.clone();
         self.distance_scale = snap.distance_scale;
         self.distance_unit = snap.distance_unit.clone();
+        self.world = snap.world.clone();
+        self.world_dirty = snap.world_dirty;
+        self.climate_applied_precip = snap.climate_applied_precip;
+        self.grid_temp = snap.grid_temp.clone();
+        self.grid_prec = snap.grid_prec.clone();
+        for cell in &mut self.cells {
+            cell.precip = self.grid_prec.get(cell.grid).copied().unwrap_or(0.0);
+        }
     }
 
 
@@ -1935,7 +2592,7 @@ impl MapData {
     /// (max segment px, max vertex excursion px). Diagnostic for
     /// Azgaar-visible ocean spikes in scaffold outlines.
     pub fn spike_report(&self) -> Vec<(u32, String, usize, f64, f64)> {
-        let Some(gi) = self.lines.iter().position(|l| l.starts_with("{\"spacing\""))
+        let Some(gi) = self.lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\""))
             else { return Vec::new() };
         let Ok(grid) = serde_json::from_str::<Value>(&self.lines[gi]) else { return Vec::new() };
         let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().map(|a| a.iter()
@@ -2643,6 +3300,11 @@ impl MapData {
             self.cells.len(),
             self.land_cells()
         ));
+        out.push_str(&format!(
+            "World: lat {:.1}..{:.1} lon {:.1}..{:.1} equator {:.0}C poles {:.0}/{:.0}C precip {:.0}% winds {:?}\n",
+            self.world.lat_s, self.world.lat_n, self.world.lon_w, self.world.lon_e,
+            self.world.equator, self.world.north_pole, self.world.south_pole,
+            self.world.precipitation, self.world.winds));
         out.push_str(&format!("Kingdoms: {}\n", self.active_states().count()));
         let stats = self.state_stats();
         let mut states: Vec<&State> = self.active_states().collect();
@@ -2996,8 +3658,11 @@ fn clean_outline(
     let excs: std::collections::HashMap<usize, f64> =
         out.iter().map(|&v| (v, exc(v))).collect();
     while out.len() > 3 {
-        // Worst excursion whose removal chord stays sane (<=5 spacing);
-        // a longer chord could cut across land/another lobe.
+        // Worst excursion whose removal chord stays sane. A vertex
+        // >2.55 spacing from every same-feature point is an ocean
+        // spike (mirroring flips Delaunay diagonals and can throw a
+        // circumcentre 100+px out); its chord shortcuts the spike
+        // base, so allow a long chord there.
         let cand = out.iter().enumerate()
             .filter(|(i, &v)| {
                 if excs[&v] <= limit { return false; }
@@ -3028,7 +3693,7 @@ impl MapData {
         }
         let template = include_str!("../assets/ARE.map");
         let mut lines: Vec<String> = template.lines().map(|l| l.to_string()).collect();
-        let grid_line = lines.iter().position(|l| l.starts_with("{\"spacing\""))
+        let grid_line = lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\""))
             .ok_or_else(|| MapError::Format("template grid record missing".into()))?;
         let (width, height) = aspect.dimensions(img);
         let spacing = 11.76f64;
@@ -3380,6 +4045,13 @@ pub struct Snapshot {
     provinces: Vec<Province>,
     distance_scale: f64,
     distance_unit: String,
+    world: WorldSettings,
+    world_dirty: bool,
+    climate_applied_precip: f64,
+    grid_temp: Vec<f64>,
+    grid_prec: Vec<f64>,
+    /// Full-map snapshot (transform undo: geometry/lines change).
+    full: Option<Box<MapData>>,
 }
 
 fn json_array(line: &str) -> Result<Vec<Value>> {
@@ -3734,13 +4406,13 @@ mod tests {
         assert_eq!(re.active_routes().count(), 47);
         let saved = std::fs::read_to_string(&out).unwrap();
         // Parsed-JSON check: no river/route entry carries a tombstone.
-        let gl0 = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let gl0 = saved.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         for off in [26usize, 31] {
             let arr: Value = serde_json::from_str(saved.lines().nth(gl0 + off).unwrap()).unwrap();
             assert!(arr.as_array().unwrap().iter().all(|e| e.get("removed").is_none()));
         }
         // Cell route links no longer reference the deleted route.
-        let gl = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let gl = saved.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         let links: Value = serde_json::from_str(saved.lines().nth(gl + 30).unwrap()).unwrap();
         assert!(links.as_object().unwrap().values()
             .all(|m| m.as_object().unwrap().values().all(|v| v.as_u64() != Some(route_id as u64))));
@@ -3759,7 +4431,7 @@ mod tests {
         assert_eq!(re2.rivers.len(), before - gone);
         assert!(re2.rivers.iter().all(|r| r.id != main && r.parent != main && r.basin != main));
         let saved2 = std::fs::read_to_string(&out2).unwrap();
-        let gl2 = saved2.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let gl2 = saved2.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         let rarr: Vec<u32> = saved2.lines().nth(gl2 + 16).unwrap()
             .split(',').map(|v| v.parse().unwrap_or(0)).collect();
         assert!(rarr.iter().all(|&v| v != main), "cell river refs cleared");
@@ -3774,7 +4446,7 @@ mod tests {
         let out3 = std::env::temp_dir().join("fantasy-generator-trib-delete.map");
         map3.save(&out3).unwrap();
         let saved3 = std::fs::read_to_string(&out3).unwrap();
-        let gl3 = saved3.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let gl3 = saved3.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         let r3: Vec<u32> = saved3.lines().nth(gl3 + 16).unwrap()
             .split(',').map(|v| v.parse().unwrap_or(0)).collect();
         assert!(r3[shared] == trib.parent || r3[shared] != trib.id,
@@ -3942,7 +4614,7 @@ mod tests {
         let out = std::env::temp_dir().join("fantasy-generator-lake-delete.map");
         map.save(&out).unwrap();
         let saved = std::fs::read_to_string(&out).unwrap();
-        let gl2 = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let gl2 = saved.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         let feats: Value = serde_json::from_str(saved.lines().nth(gl2 + 6).unwrap()).unwrap();
         let lake = &feats[2];
         assert_eq!(lake["type"], "lake");
@@ -4066,7 +4738,7 @@ mod tests {
         assert_eq!(style["coastline"]["groups"]["sea_island"]["attrs"]["stroke-width"], 1.0);
         // Pack features must carry outline vertices + group: Azgaar
         // landmass/mask/coastline draw only from these.
-        let grid_idx = saved.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let grid_idx = saved.lines().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
         let pack_features: Value =
             serde_json::from_str(saved.lines().nth(grid_idx + 6).unwrap()).unwrap();
         let islands: Vec<_> = pack_features.as_array().unwrap().iter()
@@ -4087,7 +4759,7 @@ mod tests {
             let are_text = include_str!("../assets/ARE.map");
             let are = MapData::parse(are_text).unwrap();
             let lines: Vec<&str> = are_text.lines().collect();
-            let gi = lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+            let gi = lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
             let grid: Value = serde_json::from_str(lines[gi]).unwrap();
             let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().unwrap().iter()
                 .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
@@ -4115,7 +4787,7 @@ mod tests {
         // (golden ARE chain exactness asserted above).
         {
             let check_spikes = |world: &MapData, label: &str| {
-                let gi = world.lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+                let gi = world.lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
                 let grid: Value = serde_json::from_str(&world.lines[gi]).unwrap();
                 let boundary: Vec<(f64, f64)> = grid["boundary"].as_array().unwrap().iter()
                     .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
@@ -4153,7 +4825,7 @@ mod tests {
                 (15..85).contains(&x) && (15..85).contains(&y)
                     && !((40..60).contains(&x) && (40..60).contains(&y))
             }, "Lakeworld");
-            let gi = lake_world.lines.iter().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+            let gi = lake_world.lines.iter().position(|l| l.starts_with('{') && l.contains("\"spacing\"") && l.contains("\"points\"")) .unwrap();
             let feats: Value = serde_json::from_str(&lake_world.lines[gi + 6]).unwrap();
             let lake = feats.as_array().unwrap().iter().find(|f| f["type"] == "lake")
                 .expect("lake feature present");
@@ -4254,6 +4926,94 @@ mod tests {
         let re = MapData::load(&out).unwrap();
         assert!(re.integrity_error().is_none());
     }
+        #[test]
+    fn pass14_world_climate_transform_roundtrip() {
+        let are = MapData::parse(include_str!("../assets/ARE.map")).unwrap();
+        assert_eq!(are.world.equator, 39.0);
+        assert_eq!(are.world.lat_n, 53.6);
+        assert_eq!(are.world.winds.len(), 6);
+        // Climate edit + recompute, biomes untouched unless asked.
+        let mut m = are.clone();
+        let biomes_before: Vec<u32> = m.cells.iter().map(|c| c.biome).collect();
+        let mut w = m.world.clone();
+        w.equator = 30.0; w.precipitation = 80.0; w.lat_n = 60.0; w.lat_s = 35.0;
+        w.winds = [90.0; 6];
+        let (changed, lo, hi) = m.set_world(w, true, false).unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(biomes_before, m.cells.iter().map(|c| c.biome).collect::<Vec<_>>());
+        assert!(hi < 20.0 && lo < 0.0, "colder world {lo}..{hi}");
+        // Invalid coords refused, world unchanged.
+        let mut bad = m.world.clone(); bad.lat_n = 10.0;
+        assert!(m.set_world(bad, false, false).is_none());
+        assert_eq!(m.world.lat_n, 60.0);
+        // Biome re-derive is opt-in and changes cells.
+        let w2 = m.world.clone();
+        let (changed2, _, _) = m.set_world(w2, false, true).unwrap();
+        assert!(changed2 > 0, "biome recompute changes cells");
+        assert!(m.integrity_error().is_none());
+        // Save/reload preserves world + climate arrays.
+        let out = std::env::temp_dir().join("fantasy-generator-pass14.map");
+        m.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert_eq!(re.world, m.world);
+        assert_eq!(re.grid_temp.len(), m.grid_temp.len());
+        // Transforms: counts/dims/integrity, double flip restores towns.
+        for t in [Transform::FlipH, Transform::FlipV, Transform::Rotate90,
+                  Transform::Rotate180, Transform::Rotate270] {
+            let tm = are.transformed(t).unwrap();
+            assert_eq!(tm.cells.len(), are.cells.len());
+            assert_eq!(tm.active_burgs().count(), are.active_burgs().count());
+            assert!(tm.integrity_error().is_none(), "{t:?}");
+            let out = std::env::temp_dir().join("fantasy-generator-transform.map");
+            tm.save(&out).unwrap();
+            let re = MapData::load(&out).unwrap();
+            assert_eq!((re.width, re.height), (tm.width, tm.height));
+            for (_, _, _, seg, exc) in re.spike_report() {
+                assert!(exc < 35.0 && seg < 60.0, "{t:?} outline seg {seg} exc {exc}");
+            }
+        }
+        // Grid record keeps Azgaar's {"spacing" prefix; markers and
+        // regiments move with the flip; precip ocean not zeroed.
+        let flipped = are.transformed(Transform::FlipH).unwrap();
+        let out = std::env::temp_dir().join("fantasy-generator-flip.map");
+        flipped.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.lines().any(|l| l.starts_with("{\"spacing\"")),
+            "grid record prefix preserved");
+        let gl = text.lines().position(|l| l.starts_with("{\"spacing\"")).unwrap();
+        let markers: Value = serde_json::from_str(text.lines().nth(gl + 29).unwrap()).unwrap();
+        assert_eq!(markers.as_array().unwrap().len(), 23);
+        assert!((markers[0]["x"].as_f64().unwrap() - (960.0 - 311.42)).abs() < 0.1,
+            "marker mirrored: {}", markers[0]["x"]);
+        let states: Value = serde_json::from_str(text.lines().nth(gl + 8).unwrap()).unwrap();
+        let regs: Vec<&Value> = states.as_array().unwrap().iter()
+            .filter_map(|st| st["military"].as_array()).flatten().collect();
+        assert_eq!(regs.len(), 30);
+        assert!(regs.iter().all(|r| r["x"].as_f64().unwrap() > 0.0));
+        // State attachment: every capital sits in its own kingdom.
+        for b in flipped.capitals() {
+            assert_eq!(flipped.cells[b.cell].state, b.state, "capital {} cell state", b.name);
+        }
+        let mut wet = are.clone();
+        let mut w = wet.world.clone(); w.precipitation = 80.0;
+        wet.set_world(w, true, false).unwrap();
+        let ocean_prec: f64 = wet.grid_prec.iter().zip(&wet.grid_heights)
+            .filter(|(_, &h)| h < SEA_LEVEL).map(|(&p, _)| p).sum();
+        assert!(ocean_prec > 0.0, "ocean precipitation preserved");
+        let twice = are.transformed(Transform::FlipH).unwrap()
+            .transformed(Transform::FlipH).unwrap();
+        for (a, b) in are.burgs.iter().zip(&twice.burgs) {
+            assert!((a.x - b.x).abs() < 0.1 && (a.y - b.y).abs() < 0.1);
+        }
+        // Full snapshot undo of a transform.
+        let snap = are.snapshot_full();
+        let mut flipped = are.transformed(Transform::Rotate90).unwrap();
+        assert_eq!(flipped.width, are.height);
+        flipped.restore(&snap);
+        assert_eq!(flipped.width, are.width);
+        assert_eq!(flipped.cells.len(), are.cells.len());
+    }
+
     #[test]
     fn pass13_create_edit_delete_roundtrip() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");

@@ -2,7 +2,7 @@
 //! dark modern chrome, atlas canvas, left tool rail, right inspector,
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
-use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot,
+use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
 use crate::render::{cell_color, shared_edge, Layers, GUI_HALO};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
@@ -149,6 +149,14 @@ pub struct App {
     new_route_group: String,
     new_culture_name: String,
     placing_culture: bool,
+    /// World climate/coords + transform modal draft.
+    world_draft: Option<WorldDraft>,
+}
+
+struct WorldDraft {
+    settings: WorldSettings,
+    recompute_climate: bool,
+    recompute_biomes: bool,
 }
 
 fn recent_file() -> PathBuf {
@@ -255,6 +263,7 @@ impl App {
             new_route_group: "roads".into(),
             new_culture_name: String::new(),
             placing_culture: false,
+            world_draft: None, // FG_OPEN_WORLD=1 opens it (screenshots)
         };
         match initial {
             Some(path) => app.open(path),
@@ -594,11 +603,76 @@ impl App {
         if let Some(hex) = prov_hex { self.province_hex_text = hex; }
     }
 
+    fn open_world(&mut self) {
+        if let Some(map) = &self.map {
+            self.world_draft = Some(WorldDraft {
+                settings: map.world.clone(),
+                recompute_climate: false,
+                recompute_biomes: false,
+            });
+        }
+    }
+
+    fn apply_world(&mut self) {
+        let Some(draft) = self.world_draft.take() else { return };
+        if let Some(map) = &mut self.map {
+            if !draft.settings.valid() {
+                self.status = "World settings refused: check latitude/longitude ranges".into();
+                self.world_draft = Some(draft);
+                return;
+            }
+            let snap = map.snapshot();
+            match map.set_world(draft.settings,
+                draft.recompute_climate || draft.recompute_biomes, draft.recompute_biomes) {
+                Some((changed, lo, hi)) => {
+                    push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                    self.dirty = true;
+                    self.terrain_cache = None;
+                    self.status = if draft.recompute_biomes {
+                        format!("World applied · temp {lo:.0}–{hi:.0}°C · {changed} biome cells re-derived")
+                    } else if draft.recompute_climate {
+                        format!("World applied · temperature/precipitation recomputed ({lo:.0}–{hi:.0}°C)")
+                    } else {
+                        "World settings saved into the map (climate arrays untouched)".into()
+                    };
+                }
+                None => self.status = "World settings refused (out of range)".into(),
+            }
+        }
+    }
+
+    fn apply_transform(&mut self, t: Transform) {
+        let Some(map) = &self.map else { return };
+        match map.transformed(t) {
+            Ok(new_map) => {
+                let snap = map.snapshot_full();
+                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                self.map = Some(new_map);
+                // Keep any unapplied climate draft open on the
+                // transformed map instead of discarding it silently.
+                self.dirty = true;
+                self.terrain_cache = None;
+                self.label_grid_cache = None;
+                self.fit_pending = true;
+                self.draft_river = None;
+                self.draft_route = None;
+                self.measure.clear();
+                self.status = format!("{} done — cells/towns/kingdoms remapped exactly (undo available). Climate arrays moved with the land; recompute if the frame should drive them.", t.label());
+            }
+            Err(e) => self.status = format!("Transform refused: {e}"),
+        }
+    }
+
     fn do_undo(&mut self) {
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
-            self.redo.push(map.snapshot());
+            let redo_snap = if MapData::snapshot_is_full(&snap) { map.snapshot_full() } else { map.snapshot() };
+            self.redo.push(redo_snap);
+            let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
+            if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
+            self.terrain_cache = None;
+            self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Undo".into();
             self.revalidate_targets();
@@ -608,8 +682,13 @@ impl App {
     fn do_redo(&mut self) {
         self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.redo.pop()) {
-            self.undo.push(map.snapshot());
+            let undo_snap = if MapData::snapshot_is_full(&snap) { map.snapshot_full() } else { map.snapshot() };
+            self.undo.push(undo_snap);
+            let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
+            if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
+            self.terrain_cache = None;
+            self.label_grid_cache = None;
             self.dirty = true;
             self.status = "Redo".into();
             self.revalidate_targets();
@@ -663,6 +742,13 @@ impl App {
 fn push_snapshot_raw(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, snap: Snapshot) {
     undo.push(snap);
     if undo.len() > 80 { undo.remove(0); }
+    // Full-map (transform) snapshots clone every record; cap them
+    // by count so repeated flips can't hold hundreds of MB.
+    while undo.iter().filter(|s| MapData::snapshot_is_full(s)).count() > 4 {
+        if let Some(i) = undo.iter().position(|s| MapData::snapshot_is_full(s)) {
+            undo.remove(i);
+        } else { break; }
+    }
     redo.clear();
 }
 fn push_snapshot(undo: &mut Vec<Snapshot>, redo: &mut Vec<Snapshot>, map: &MapData) {
@@ -848,10 +934,18 @@ impl eframe::App for App {
         // Any modal blocks input to everything beneath it: pointer
         // via the scrim below, keyboard (incl. Ctrl+S) gated here,
         // drag & drop ignored. Esc still cancels the topmost modal.
+        if std::env::var_os("FG_OPEN_WORLD").is_some() && self.world_draft.is_none()
+            && self.map.is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {});
+            // Screenshot hook: open once at startup.
+            if self.undo.is_empty() && !self.dirty { self.open_world(); }
+        }
         let modal_open = self.show_welcome || self.heightmap.is_some()
             || self.confirm_close || self.pending_open.is_some()
             || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
             || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
+            || self.world_draft.is_some()
             || self.show_help;
         // Drag & drop .map
         let dropped: Vec<PathBuf> = if modal_open { Vec::new() } else { ctx.input(|i| {
@@ -883,7 +977,9 @@ impl eframe::App for App {
         // Dirty-close guard.
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            // Don't stack the close dialog (second gold CTA) over
+            // another modal; Esc/close that first, then close again.
+            if !modal_open { self.confirm_close = true; }
         }
 
         // Shortcuts (inactive while typing, except Esc / Cmd+S).
@@ -943,6 +1039,9 @@ impl eframe::App for App {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
+            } else if self.world_draft.is_some() {
+                self.world_draft = None;
+                self.status = "World settings cancelled".into();
             } else if self.show_help {
                 self.show_help = false;
             } else if self.heightmap.is_some() && !self.pending_scaffold {
@@ -1052,6 +1151,7 @@ impl eframe::App for App {
                         if ui.button("Export JSON summary…").clicked() { self.export_text("json"); ui.close(); }
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
+                        if ui.button("World climate & coordinates…").clicked() { self.open_world(); ui.close(); }
                         if ui.button("Welcome / sample card").clicked() { self.show_welcome = true; ui.close(); }
                         if !self.recent.is_empty() {
                             ui.separator();
@@ -1358,6 +1458,80 @@ impl eframe::App for App {
                 });
             });
         }
+        if self.world_draft.is_some() {
+            let mut apply = false;
+            let mut cancel = false;
+            let mut transform: Option<Transform> = None;
+            let screen = ctx.content_rect();
+            egui::Window::new("World climate & coordinates").order(egui::Order::Foreground)
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.set_width((screen.width() - 64.0).clamp(300.0, 460.0));
+                    if let Some(d) = &mut self.world_draft {
+                        let w = &mut d.settings;
+                        ui.label(egui::RichText::new("COORDINATES").color(MUTED).size(12.0).strong());
+                        egui::Grid::new("world-coords").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("North lat"); ui.add(egui::DragValue::new(&mut w.lat_n).range(-90.0..=90.0).speed(0.1).suffix("°"));
+                            ui.label("South lat"); ui.add(egui::DragValue::new(&mut w.lat_s).range(-90.0..=90.0).speed(0.1).suffix("°")); ui.end_row();
+                            ui.label("West lon"); ui.add(egui::DragValue::new(&mut w.lon_w).range(-180.0..=180.0).speed(0.1).suffix("°"));
+                            ui.label("East lon"); ui.add(egui::DragValue::new(&mut w.lon_e).range(-180.0..=180.0).speed(0.1).suffix("°")); ui.end_row();
+                            ui.label("Map size"); ui.label(format!("{:.1}% (from lat span)", (w.lat_n - w.lat_s).abs() / 1.8));
+                            ui.label("Lat shift"); ui.add(egui::DragValue::new(&mut w.latitude).range(0.0..=100.0).speed(0.5).suffix("%")); ui.end_row();
+                            ui.label("Lon shift"); ui.add(egui::DragValue::new(&mut w.longitude).range(0.0..=100.0).speed(0.5).suffix("%"));
+                            ui.label(""); ui.label(""); ui.end_row();
+                        });
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("CLIMATE").color(MUTED).size(12.0).strong());
+                        egui::Grid::new("world-climate").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("Equator"); ui.add(egui::DragValue::new(&mut w.equator).range(-80.0..=80.0).speed(0.5).suffix("°C"));
+                            ui.label("Precipitation"); ui.add(egui::DragValue::new(&mut w.precipitation).range(0.0..=500.0).speed(1.0).suffix("%")); ui.end_row();
+                            ui.label("North pole"); ui.add(egui::DragValue::new(&mut w.north_pole).range(-100.0..=60.0).speed(0.5).suffix("°C"));
+                            ui.label("South pole"); ui.add(egui::DragValue::new(&mut w.south_pole).range(-100.0..=60.0).speed(0.5).suffix("°C")); ui.end_row();
+                        });
+                        ui.label(egui::RichText::new("Winds by latitude band (°, saved for Azgaar)").color(MUTED).small());
+                        ui.horizontal_wrapped(|ui| {
+                            for wind in w.winds.iter_mut() {
+                                ui.add(egui::DragValue::new(wind).range(0.0..=360.0).speed(5.0));
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut d.recompute_climate,
+                            "Recompute temperature + precipitation arrays");
+                        ui.label(egui::RichText::new(
+                            "Temperature from latitude + height lapse; precipitation pattern rescaled, not regenerated.")
+                            .color(MUTED).small());
+                        ui.checkbox(&mut d.recompute_biomes,
+                            "Also re-derive biomes from temp/precip");
+                        ui.label(egui::RichText::new(
+                            "Warning: overwrites painted biomes (incl. hand-painted deserts) using FG's Whittaker table, not Azgaar's biome rules. Relief icons and population are not updated.")
+                            .color(MUTED).small());
+                        if !w.valid() {
+                            ui.label(egui::RichText::new("North must be above south, east right of west.")
+                                .color(DANGER).small());
+                        }
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("TRANSFORM MAP (exact remap)").color(MUTED).size(12.0).strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for t in [Transform::FlipH, Transform::FlipV, Transform::Rotate90,
+                                      Transform::Rotate180, Transform::Rotate270] {
+                                if ui.button(t.label()).clicked() { transform = Some(t); }
+                            }
+                        });
+                        ui.label(egui::RichText::new(
+                            "Unlike Azgaar's destructive resample, flip/rotate remap every cell/town/kingdom exactly. Climate arrays move with the land and winds rotate; recompute climate afterwards if the lat/lon frame should drive temperature.")
+                            .color(MUTED).small());
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if primary(ui, "Apply world settings").clicked() { apply = true; }
+                            if ui.button("Cancel").clicked() { cancel = true; }
+                        });
+                    }
+                });
+            if cancel { self.world_draft = None; }
+            if apply { self.apply_world(); }
+            if let Some(t) = transform { self.apply_transform(t); }
+        }
         if self.show_welcome && self.map.is_some() {
             let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_default();
             let is_sample = self.path.is_none();
@@ -1583,6 +1757,7 @@ impl App {
         // pushing the inspector content under/over them.
         let avail = ui.available_height();
         let layers_h = (avail * 0.38).clamp(90.0, 240.0);
+        let mut open_world_pending = false;
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -2570,6 +2745,14 @@ impl App {
                     map.width, map.height,
                     map.width * map.distance_scale, map.height * map.distance_scale,
                     map.distance_unit)).color(MUTED).small());
+                ui.label(egui::RichText::new(format!(
+                    "{:.1}°{}–{:.1}°{} · {:.1}°{}–{:.1}°{} · equator {:.0}°C · precip {:.0}%",
+                    map.world.lat_n.abs(), if map.world.lat_n >= 0.0 { "N" } else { "S" },
+                    map.world.lat_s.abs(), if map.world.lat_s >= 0.0 { "N" } else { "S" },
+                    map.world.lon_w.abs(), if map.world.lon_w >= 0.0 { "E" } else { "W" },
+                    map.world.lon_e.abs(), if map.world.lon_e >= 0.0 { "E" } else { "W" },
+                    map.world.equator, map.world.precipitation)).color(MUTED).small());
+                if ui.button("World climate / transform…").clicked() { open_world_pending = true; }
                 ui.label(
                     egui::RichText::new(format!(
                         "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
@@ -2585,6 +2768,7 @@ impl App {
             }
 
         });
+        if open_world_pending { self.open_world(); }
         egui::ScrollArea::vertical().id_salt("layers-scroll").max_height(layers_h)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
