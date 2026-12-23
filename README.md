@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.28, pass 28 — equal-area continent outlines, decor in 3D/search, exact climate globe; pass 27 real-world compare + climate situating):
+Working now (v0.29, pass 29 — 143 original hand-drawn icons, searchable categorized picker; pass 28 equal-area outlines + decor 3D/search + exact climate globe):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)

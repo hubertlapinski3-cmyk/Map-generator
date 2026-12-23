@@ -692,8 +692,19 @@ fn main() -> ExitCode {
                 Ok(m) => {
                     let img = icons::contact_sheet(&m.name,
                         m.width * m.distance_scale, m.height * m.distance_scale);
+                    // Category sheets beside the main sheet.
+                    for cat in icons::IconKind::CATEGORIES {
+                        let sheet = icons::contact_sheet_category(&m.name,
+                            m.width * m.distance_scale,
+                            m.height * m.distance_scale, cat);
+                        let p = std::path::Path::new(out);
+                        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                        let cat_path = p.with_file_name(format!(
+                            "{stem}-{}.png", cat.to_lowercase()));
+                        let _ = sheet.save(&cat_path);
+                    }
                     match img.save(out) {
-                        Ok(()) => { println!("wrote {out} ({} icons)", icons::IconKind::ALL.len()); ExitCode::SUCCESS }
+                        Ok(()) => { println!("wrote {out} + 10 category sheets ({} icons)", icons::IconKind::ALL.len()); ExitCode::SUCCESS }
                         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
                     }
                 }

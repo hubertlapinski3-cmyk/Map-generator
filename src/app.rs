@@ -203,6 +203,8 @@ pub struct App {
     /// map units, selected placed icon id.
     decor_kind: crate::icons::IconKind,
     decor_size: f32,
+    decor_search: String,
+    decor_category: String,
     selected_decor: Option<u32>,
     decor_resize_undo_taken: bool,
     /// Real-world compare (pass 27): overlay region slug, centre
@@ -428,6 +430,8 @@ impl App {
             export_job: None,
             decor_kind: crate::icons::IconKind::Dragon,
             decor_size: 44.0,
+            decor_search: String::new(),
+            decor_category: "All".into(),
             selected_decor: None,
             decor_resize_undo_taken: false,
             compare_on: std::env::var("FG_COMPARE").is_ok()
@@ -2827,8 +2831,34 @@ impl App {
                 ui.label(egui::RichText::new(
                     "Click map to place · drag icon to move · right-click / Delete removes. FG-only: saved in a .fg-decor.json sidecar beside the .map, drawn in PNG/SVG exports, never in the Azgaar file.")
                     .color(MUTED).small());
-                // Icon palette: 4 columns of glyph buttons.
-                let kinds = crate::icons::IconKind::ALL;
+                // Searchable categorized picker (pass 29: 143 icons).
+                ui.label(egui::RichText::new(format!(
+                    "{} original hand-drawn icons — search or pick a category",
+                    crate::icons::IconKind::ALL.len())).color(MUTED).small());
+                ui.text_edit_singleline(&mut self.decor_search)
+                    .on_hover_text("Filter icons by name, slug or category");
+                ui.horizontal_wrapped(|ui| {
+                    for cat in std::iter::once("All")
+                        .chain(crate::icons::IconKind::CATEGORIES) {
+                        if ui.selectable_label(self.decor_category == cat, cat).clicked() {
+                            self.decor_category = cat.into();
+                        }
+                    }
+                });
+                let q = self.decor_search.trim().to_lowercase();
+                let kinds: Vec<crate::icons::IconKind> =
+                    crate::icons::IconKind::ALL.into_iter().filter(|k| {
+                        (self.decor_category == "All"
+                            || k.category() == self.decor_category)
+                        && (q.is_empty() || k.name().to_lowercase().contains(&q)
+                            || k.slug().contains(&q)
+                            || k.category().to_lowercase().contains(&q))
+                    }).collect();
+                if kinds.is_empty() {
+                    ui.label(egui::RichText::new("No icons match.").color(MUTED).small());
+                }
+                egui::ScrollArea::vertical().max_height(300.0)
+                    .id_salt("decor-picker").show(ui, |ui| {
                 for row in kinds.chunks(4) {
                     ui.horizontal(|ui| {
                         for kind in row {
@@ -2875,6 +2905,7 @@ impl App {
                         }
                     });
                 }
+                });
                 ui.add(egui::Slider::new(&mut self.decor_size, 12.0..=160.0)
                     .text("New icon size (map units)"));
                 if let Some(map) = &self.map {
