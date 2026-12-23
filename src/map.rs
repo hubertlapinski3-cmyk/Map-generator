@@ -174,6 +174,7 @@ pub struct Cell {
     pub flux: f64,
     pub river_owner: u32,
     pub confluence: f64,
+    pub precip: f64,
     pub neighbors: Vec<usize>,
     /// Voronoi cell polygon (circumcentres of adjacent Delaunay triangles).
     pub polygon: Vec<(f64, f64)>,
@@ -419,6 +420,7 @@ impl MapData {
         let culture_arr = csv_u32(at(13)?);
         let pop = csv_f64(at(15)?);
         let conf_arr = csv_f64(at(12).unwrap_or(""));
+        let prec_arr = csv_f64(at(2).unwrap_or(""));
         let flux_arr = csv_f64(at(14).unwrap_or(""));
         let river_arr = csv_u32(at(16).unwrap_or(""));
         let state_arr = csv_u32(at(19)?);
@@ -456,6 +458,7 @@ impl MapData {
                 flux: 0.0,
                 river_owner: 0,
                 confluence: 0.0,
+                precip: 0.0,
                 neighbors: Vec::new(),
                 polygon: Vec::new(),
             });
@@ -484,6 +487,7 @@ impl MapData {
                         flux: 0.0,
                         river_owner: 0,
                         confluence: 0.0,
+                        precip: 0.0,
                         neighbors: Vec::new(),
                         polygon: Vec::new(),
                     });
@@ -510,6 +514,7 @@ impl MapData {
             cell.confluence = conf_arr.get(i).copied().unwrap_or(0.0);
             cell.flux = flux_arr.get(i).copied().unwrap_or(0.0);
             cell.river_owner = river_arr.get(i).copied().unwrap_or(0);
+            cell.precip = prec_arr.get(cell.grid).copied().unwrap_or(0.0);
             cell.neighbors = neigh[i].clone();
             cell.polygon = polygons[i].clone();
         }
@@ -711,6 +716,18 @@ impl MapData {
         }
         let alive: std::collections::HashSet<u32> = self.active_rivers().map(|r| r.id).collect();
         for r in self.active_rivers() {
+            if r.cells.windows(2).any(|w| w[0] < self.cells.len() && w[1] < self.cells.len()
+                && !self.cells[w[0]].neighbors.contains(&w[1])) {
+                return Some(format!("river {} course not neighbour-contiguous", r.name));
+            }
+            let mut cur = r.parent;
+            for _ in 0..=self.rivers.len() {
+                if cur == 0 || cur == r.id { break; }
+                cur = self.rivers.iter().find(|x| x.id == cur).map(|x| x.parent).unwrap_or(0);
+                if cur == r.id && r.parent != r.id {
+                    return Some(format!("river {} parent cycle", r.name));
+                }
+            }
             if r.parent != 0 && !alive.contains(&r.parent) {
                 return Some(format!("river {} parent {} missing", r.name, r.parent));
             }
@@ -1101,17 +1118,28 @@ impl MapData {
                     entry["name"] = Value::String(r.name.clone());
                     if !r.group.is_empty() { entry["group"] = Value::String(r.group.clone()); }
                     if !r.kind.is_empty() { entry["type"] = Value::String(r.kind.clone()); }
-                    entry["cells"] = Value::Array(r.cells.iter().map(|&c| Value::from(c)).collect());
-                    entry["source"] = Value::from(r.source);
-                    entry["mouth"] = Value::from(r.mouth);
-                    entry["parent"] = Value::from(r.parent);
-                    entry["basin"] = Value::from(r.basin);
-                    entry["discharge"] = Value::from(r.discharge);
-                    entry["length"] = Value::from(r.length);
-                    entry["width"] = Value::from(r.width);
-                    if r.width_factor > 0.0 { entry["widthFactor"] = Value::from(r.width_factor); }
-                    if r.source_width > 0.0 { entry["sourceWidth"] = Value::from(r.source_width); }
-                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); o.remove("points"); }
+                    // Only rewrite course fields when the course
+                    // actually changed: untouched rivers keep Azgaar
+                    // meander `points` and -1 edge terminals verbatim.
+                    let raw_cells: Vec<i64> = entry["cells"].as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
+                    let course_changed = raw_cells != r.cells.iter().map(|&c| c as i64).collect::<Vec<_>>()
+                        || entry["parent"].as_u64() != Some(r.parent as u64)
+                        || entry["basin"].as_u64() != Some(r.basin as u64);
+                    if course_changed {
+                        entry["cells"] = Value::Array(r.cells.iter().map(|&c| Value::from(c)).collect());
+                        entry["source"] = Value::from(r.source);
+                        entry["mouth"] = Value::from(r.mouth);
+                        entry["parent"] = Value::from(r.parent);
+                        entry["basin"] = Value::from(r.basin);
+                        entry["discharge"] = Value::from(r.discharge);
+                        entry["length"] = Value::from(r.length);
+                        entry["width"] = Value::from(r.width);
+                        if r.width_factor > 0.0 { entry["widthFactor"] = Value::from(r.width_factor); }
+                        if r.source_width > 0.0 { entry["sourceWidth"] = Value::from(r.source_width); }
+                        if let Some(o) = entry.as_object_mut() { o.remove("points"); }
+                    }
+                    if let Some(o) = entry.as_object_mut() { o.remove("removed"); }
                 }
             }
             raw_rivers.push(entry);
@@ -1496,7 +1524,7 @@ impl MapData {
             if dead.contains(&cell.river_owner) {
                 match survivor.get(&i) {
                     Some(&owner) => cell.river_owner = owner,
-                    None => { cell.river_owner = 0; cell.flux = 0.0; cell.confluence = 0.0; }
+                    None => { cell.river_owner = 0; cell.flux = cell.precip; cell.confluence = 0.0; }
                 }
             }
         }
@@ -1541,6 +1569,36 @@ impl MapData {
         Some(path)
     }
 
+    pub fn path_cells_cost(&self, from: usize, to: usize,
+        passable: impl Fn(&Cell) -> bool, cost: impl Fn(&Cell) -> f64) -> Option<Vec<usize>> {
+        if from >= self.cells.len() || to >= self.cells.len() { return None; }
+        if from == to { return Some(vec![from]); }
+        let mut dist = vec![f64::INFINITY; self.cells.len()];
+        let mut prev = vec![usize::MAX; self.cells.len()];
+        let mut heap = std::collections::BinaryHeap::new();
+        dist[from] = 0.0;
+        heap.push(std::cmp::Reverse((0u64, from)));
+        while let Some(std::cmp::Reverse((_, u))) = heap.pop() {
+            if u == to { break; }
+            for &v in &self.cells[u].neighbors {
+                if v != to && !passable(&self.cells[v]) { continue; }
+                let w = ((self.cells[u].x - self.cells[v].x).powi(2)
+                    + (self.cells[u].y - self.cells[v].y).powi(2)).sqrt() * cost(&self.cells[v]);
+                if dist[u] + w < dist[v] {
+                    dist[v] = dist[u] + w;
+                    prev[v] = u;
+                    heap.push(std::cmp::Reverse(((dist[v] * 1000.0) as u64, v)));
+                }
+            }
+        }
+        if prev[to] == usize::MAX { return None; }
+        let mut path = vec![to];
+        let mut cur = to;
+        while cur != from { cur = prev[cur]; path.push(cur); }
+        path.reverse();
+        Some(path)
+    }
+
     /// Join clicked waypoints into one neighbour-contiguous cell chain.
     pub fn chain_through(&self, waypoints: &[usize], land_only: bool) -> Option<Vec<usize>> {
         if waypoints.len() < 2 { return None; }
@@ -1551,10 +1609,15 @@ impl MapData {
                 if out.last() != Some(&c) { out.push(c); }
             }
         }
-        // A river/route passes each cell once (Azgaar create() rule):
-        // drop later repeats, keeping first occurrence order.
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|c| seen.insert(*c));
+        // A river passes each cell once: truncate loops instead of
+        // dropping repeats (dropping breaks neighbour contiguity).
+        let mut dedup: Vec<usize> = Vec::new();
+        for c in out {
+            if let Some(pos) = dedup.iter().position(|&x| x == c) {
+                dedup.truncate(pos + 1);
+            } else { dedup.push(c); }
+        }
+        let out = dedup;
         if out.len() < 2 { None } else { Some(out) }
     }
 
@@ -1563,7 +1626,7 @@ impl MapData {
             let (a, b) = (&self.cells[w[0]], &self.cells[w[1]]);
             ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
         }).sum();
-        round2(units * self.distance_scale)
+        round2(units) // Azgaar stores map units; UI scales for display
     }
 
     /// Azgaar Rivers.create: cells source->mouth, parent = river owning
@@ -1574,6 +1637,7 @@ impl MapData {
         let mut seen = std::collections::HashSet::new();
         if cells.iter().any(|&c| c >= self.cells.len() || !seen.insert(c)) { return None; }
         if !self.cells[cells[0]].is_land() { return None; }
+        if cells.windows(2).any(|w| !self.cells[w[0]].neighbors.contains(&w[1])) { return None; }
         let id = self.rivers.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         let last_owner = self.cells[*cells.last().unwrap()].river_owner;
         let parent = if last_owner != 0
@@ -1593,6 +1657,10 @@ impl MapData {
             if self.cells[c].river_owner == id { upstream = self.cells[c].flux; }
         }
         let discharge = self.cells[mouth].flux;
+        if parent != id {
+            let last = *cells.last().unwrap();
+            self.cells[last].confluence = self.cells[last].confluence.max(discharge);
+        }
         let source_width = round2((self.cells[cells[0]].flux.max(1.0)).sqrt() / 250.0);
         let width_factor = 1.2;
         let width = round2((0.03 + discharge.max(0.0).sqrt() * 0.005) * width_factor / 1.2);
@@ -1614,12 +1682,13 @@ impl MapData {
         let mut seen = std::collections::HashSet::new();
         if cells.iter().any(|&c| c >= self.cells.len() || !seen.insert(c)) { return false; }
         if !self.cells[cells[0]].is_land() { return false; }
+        if cells.windows(2).any(|w| !self.cells[w[0]].neighbors.contains(&w[1])) { return false; }
         if !self.rivers.iter().any(|r| r.id == id && !r.removed) { return false; }
         let course: std::collections::HashSet<usize> = cells.iter().copied().collect();
         for (i, cell) in self.cells.iter_mut().enumerate() {
             if cell.river_owner == id && !course.contains(&i) {
                 cell.river_owner = 0;
-                cell.flux = 0.0;
+                cell.flux = cell.precip;
                 cell.confluence = 0.0;
             }
         }
@@ -1633,7 +1702,16 @@ impl MapData {
             if self.cells[c].river_owner == id { upstream = self.cells[c].flux; }
         }
         let last_owner = self.cells[*cells.last().unwrap()].river_owner;
-        let parent = if last_owner != 0 && last_owner != id { last_owner } else { id };
+        // Refuse parent cycles: ending on own tributary would make
+        // id -> tributary -> id (Azgaar getBasin recurses unguarded).
+        let mut cycle = false;
+        let mut cur = last_owner;
+        for _ in 0..self.rivers.len() + 1 {
+            if cur == 0 || cur == id { cycle = cur == id; break; }
+            cur = self.rivers.iter().find(|r| r.id == cur).map(|r| r.parent).unwrap_or(0);
+            if cur == last_owner { cycle = true; break; }
+        }
+        let parent = if last_owner != 0 && last_owner != id && !cycle { last_owner } else { id };
         let basin = if parent == id { id } else {
             self.rivers.iter().find(|r| r.id == parent).map(|r| if r.basin == 0 { parent } else { r.basin }).unwrap_or(parent)
         };
@@ -1649,6 +1727,18 @@ impl MapData {
             r.discharge = discharge;
             r.length = length;
             r.width = round2((0.03 + discharge.max(0.0).sqrt() * 0.005) * r.width_factor.max(0.1) / 1.2);
+        }
+        // Whole downstream chain follows the new basin (Azgaar setParent).
+        loop {
+            let mut changed = false;
+            let basins: std::collections::HashMap<u32, u32> = self.rivers.iter()
+                .filter(|r| !r.removed).map(|r| (r.id, r.basin)).collect();
+            for r in self.rivers.iter_mut().filter(|r| !r.removed && r.parent != r.id && r.parent != 0) {
+                if let Some(&b) = basins.get(&r.parent) {
+                    if r.basin != b { r.basin = b; changed = true; }
+                }
+            }
+            if !changed { break; }
         }
         true
     }
@@ -1682,7 +1772,14 @@ impl MapData {
         let a = self.burgs.iter().find(|b| b.id == from && !b.removed)?.clone();
         let b = self.burgs.iter().find(|b| b.id == to && !b.removed)?.clone();
         let sea = group == "searoutes";
-        let cells = self.path_cells(a.cell, b.cell, |c| if sea { !c.is_land() } else { c.is_land() })?;
+        let cells = if sea {
+            self.path_cells(a.cell, b.cell, |c| !c.is_land())?
+        } else {
+            // Height-aware: roads avoid ranges (Azgaar getLandPathCost
+            // spirit; impassable/habitability not modelled).
+            self.path_cells_cost(a.cell, b.cell, |c| c.is_land(),
+                |c| 1.0 + (c.height - SEA_LEVEL).max(0.0) / 18.0)?
+        };
         if cells.len() < 2 { return None; }
         let mut points: Vec<(f64, f64)> = cells.iter().map(|&c| (self.cells[c].x, self.cells[c].y)).collect();
         points[0] = (a.x, a.y);
@@ -2291,9 +2388,9 @@ impl MapData {
         // Legend layout first so the canvas grows instead of dropping
         // kingdoms: wrap entries into rows under the panel.
         let legend_entries: Vec<(String, [u8; 3])> = if !layers.legend { Vec::new() }
-            else if layers.cultures && !layers.kingdoms {
-                self.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
-            } else if layers.biomes {
+            else if layers.biomes {
+                self.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
+            } else if layers.cultures {
                 self.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
             } else {
                 self.active_states().map(|s| (s.full_name.clone(), s.color)).collect()

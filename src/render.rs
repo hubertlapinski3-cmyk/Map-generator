@@ -223,7 +223,25 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
     let margin = if atlas { 46.0 * scale.max(0.6) } else { 0.0 };
     let top = if atlas { 74.0 * scale.max(0.6) } else { 0.0 };
     let w = (map.width * scale + margin * 2.0).ceil() as u32;
-    let legend_extra = if atlas && layers.legend { 72.0 * scale.max(0.6) } else { 0.0 };
+    let legend_extra = if atlas && layers.legend {
+        // Rows the wrapped legend will need (approx entry widths),
+        // so biome legends don't clip or overprint the scale bar.
+        let names: Vec<String> = if layers.biomes {
+            map.biomes.iter().filter(|b| b.id != 0).map(|b| b.name.clone()).collect()
+        } else if layers.cultures {
+            map.active_cultures().map(|c| c.name.clone()).collect()
+        } else {
+            map.active_states().map(|s| s.full_name.clone()).collect()
+        };
+        let avail = map.width * scale;
+        let (mut lx, mut rows) = (0.0f64, 1.0f64);
+        for n in &names {
+            let ew = (35.0 + 10.5 * n.chars().count() as f64) * scale.max(0.6);
+            if lx + ew > avail && lx > 0.0 { lx = 0.0; rows += 1.0; }
+            lx += ew;
+        }
+        (rows * 26.0 + 46.0) * scale.max(0.6)
+    } else { 0.0 };
     let h = (map.height * scale + margin + top + legend_extra).ceil() as u32;
     let mut img = RgbImage::from_pixel(w, h, Rgb([0xF3, 0xED, 0xDC]));
     let pt = |x: f64, y: f64| (margin + x * scale, top + y * scale);

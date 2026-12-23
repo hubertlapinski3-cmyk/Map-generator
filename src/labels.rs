@@ -139,10 +139,10 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
 
     if layers.legend {
         let gf = garamond().unwrap_or_else(|| f.clone());
-        let entries: Vec<(String, [u8; 3])> = if layers.cultures && !layers.kingdoms {
-            map.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
-        } else if layers.biomes {
+        let entries: Vec<(String, [u8; 3])> = if layers.biomes {
             map.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
+        } else if layers.cultures {
+            map.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
         } else {
             map.active_states().map(|s| (s.full_name.clone(), s.color)).collect()
         };

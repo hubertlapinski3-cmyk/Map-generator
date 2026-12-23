@@ -2279,7 +2279,9 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Route between selected town + capital").clicked() {
-                        match (self.selected_burg, map.capitals().first().map(|b| b.id)) {
+                        match (self.selected_burg, self.selected_burg
+                            .and_then(|id| map.burgs.iter().find(|b| b.id == id).map(|b| b.state))
+                            .and_then(|st| map.capitals().into_iter().find(|b| b.state == st).map(|b| b.id))) {
                             (Some(from), Some(to)) if from != to => {
                                 let snap = map.snapshot();
                                 match map.create_route_between_burgs(from, to,
@@ -2303,7 +2305,7 @@ impl App {
                     let mut delete = false;
                     if let Some((len, cur_name)) = map.rivers.iter()
                         .find(|r| r.id == id && !r.removed).map(|r| (r.length, r.name.clone())) {
-                        ui.label(format!("River · {:.0} {}", len, map.distance_unit));
+                        ui.label(format!("River · {:.0} {}", len * map.distance_scale, map.distance_unit));
                         let (gained, outcome) = rename_field(ui, map, "river", id, &cur_name, &mut self.rename_session);
                         if gained { self.text_undo_armed = true; }
                         match outcome {
