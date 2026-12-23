@@ -451,6 +451,11 @@ pub fn draw_caption(img: &mut RgbImage, title: &str, readout: &str) {
 }
 
 /// Scene label (graticule/comparison) on dark 3D background.
+pub fn draw_scene_label_sized(img: &mut RgbImage, text: &str,
+    pos: (f64, f64), size: f64) {
+    draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1, size as f32, 0.0,
+        [58, 48, 38], Some([243, 236, 218]));
+}
 pub fn draw_scene_label(img: &mut RgbImage, text: &str, pos: (f64, f64)) {
     draw_text_halo(img, LabelFont::Garamond, text, pos.0, pos.1, 16.0, 0.0,
         [235, 240, 248], Some([16, 20, 26]));

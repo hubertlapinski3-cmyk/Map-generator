@@ -80,3 +80,5 @@ Map/country-creation tools only. Status is honest: ✅ done,
   so CI (mac/windows/linux) has never run; Mac/Windows runtime unverified.
 
 - [x] Pass 31 critic weak-point fixes: save self-check compares cell.state/burg + burg names/state colours with named mismatch reasons (fixed capital-group parse normalisation, delete_state group, cell.burg sync on add/move/delete/restore), Save-As sidecar guard + foreign autosave preserved, unique-temp + fsync atomic writes (map/export/image), undoable title rename (snapshot carries map name), README matrix complete, compare panel capped/scrollable at 800px, v0.31.0
+
+- [x] Pass 32: weakest icons redrawn (canyon mesa/strata/river, cliff plateau/face/talus, dragon side-profile, two-legged wyvern, eagle/lion griffin — simplified after screenshot critic so they read at map size), country compare regions Belgium/France (metropolitan)/Germany/Spain (mainland+Balearics)/Italy/Japan/China (mainland)/Brazil with area/landmark/self-intersection tests, compare PNG caption (region, true scale, transparency, land area), screenshots icons-terrain/creatures + compare-belgium/france/japan/brazil, v0.32.0

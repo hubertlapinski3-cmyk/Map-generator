@@ -25,7 +25,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.31, pass 31 — critic weak-point fixes: save self-check now compares cell state/burg, burg names and state colours (named mismatch reasons; caught capital-group and cell.burg desyncs, both fixed), Save-As refuses to destroy another map's decor sidecar and preserves its autosave, atomic writes use unique temps + fsync, title rename is undoable, compare panel scrolls at 800px; pass 30: Alaska/Hawaii inset, unified climate temps; pass 29: 143 original hand-drawn icons):
+Working now (v0.32, pass 32 — weakest icons redrawn (canyon/cliff/griffin/wyvern/dragon as readable silhouettes), country-scale compare regions Belgium/France/Germany/Spain/Italy/Japan/China/Brazil, compare PNGs captioned; pass 31: save self-check + atomic writes; pass 29: 143 original hand-drawn icons):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -81,7 +81,8 @@ Working now (v0.31, pass 31 — critic weak-point fixes: save self-check now com
   relief record + full kingdom labels (pass 16) and the
   Wellington palette rendering blue-ocean exact (passes 17–18),
   and the pass-19 submap (3 kingdoms, 29 towns, promoted capital)
-- Real-world compare: Europe/USA/Africa/etc outlines (simplified
+- Real-world compare: Europe/USA/Africa/etc plus Belgium/France/
+  Germany/Spain/Italy/Japan/China/Brazil outlines (simplified
   after Natural Earth, public domain) at true scale, 50% transparent,
   draggable (Select tool), Alaska/Hawaii corner inset (labelled
   shrink), CLI `--compare`; climate situate: latitude slider with
@@ -166,7 +167,7 @@ Working now (v0.31, pass 31 — critic weak-point fixes: save self-check now com
 | Labels / names | ✅ declutter, per-group style saved to `.map`, culture-flavoured name generator, undoable title rename |
 | Relief / palettes | ✅ derived icons + record write-back; 6 topography palettes exact-hex |
 | Icons / decor | ✅ 143 original hand-drawn icons, searchable picker, place/move/delete decor (FG sidecar), 3D + search |
-| Real-world compare / climate | ✅ Europe/USA/Africa/etc 50% transparent true-scale overlay, Alaska/Hawaii inset, latitude climate situate + presets |
+| Real-world compare / climate | ✅ Europe/USA/Africa/etc + Belgium/France/Germany/Spain/Italy/Japan/China/Brazil 50% transparent true-scale overlay, Alaska/Hawaii inset, latitude climate situate + presets |
 | 3D | ✅ atlas / true-scale / on-Earth globe (climate zones), snapshot PNG, scale bars everywhere |
 | Export | ✅ atlas PNG (legend), SVG (layer-aware), GeoJSON, JSON, background progress/cancel |
 | Keyboard / accessibility | ✅ shortcuts, modal focus trap, AccessKit labels |

@@ -1097,5 +1097,28 @@ pub fn render_compare(map: &MapData, slug: &str, opacity: f64, are_over: bool)
             } else { "Alaska + Hawaii inset (true scale)".into() },
             (ox2 as f64 + bw as f64 / 2.0, oy2 as f64 + 14.0));
     }
+    // Pass 32 critic: compare PNGs were unlabelled — say what
+    // the red shape is, adaptive area, % of this map's land,
+    // font scaled with canvas (Brazil-sized canvases).
+    let area_txt = if region.area_km2 < 1_000_000.0 {
+        format!("{:.0} km2", region.area_km2)
+    } else { format!("{:.2}M km2", region.area_km2 / 1e6) };
+    let land_km2: f64 = map.cells.iter().filter(|c| c.is_land())
+        .map(|c| {
+            let p = &c.polygon;
+            let a: f64 = (0..p.len()).map(|i| {
+                let (x0, y0) = p[i];
+                let (x1, y1) = p[(i + 1) % p.len()];
+                x0 * y1 - x1 * y0
+            }).sum::<f64>().abs() / 2.0;
+            a * km * km
+        }).sum();
+    let caption_x = img.width() as f64 / 2.0;
+    let caption_size = (img.width() as f64 / 55.0).clamp(16.0, 44.0);
+    crate::labels::draw_scene_label_sized(&mut img,
+        &format!("{} at true scale ({:.0}% transparent) - {} land; {} land is {:.0}% of it",
+            region.name, (1.0 - opacity) * 100.0, area_txt,
+            map.name, land_km2 / region.area_km2 * 100.0),
+        (caption_x, caption_size), caption_size);
     Some(img)
 }

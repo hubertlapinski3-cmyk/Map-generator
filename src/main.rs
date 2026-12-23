@@ -46,7 +46,7 @@ fn print_usage() {
     eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
     eprintln!("  fantasy-generator --render3d <file.map> <out.png> <atlas|true|globe> [palette-index]  3D snapshot PNG");
     eprintln!("  fantasy-generator --palette-sheet <file.map> <out.png>  ARE in every topography palette");
-    eprintln!("  fantasy-generator --compare <file.map> <out.png> <europe|usa|africa|south-america|australia|greenland|uk|india> [are-over]  true-scale 50% overlay");
+    eprintln!("  fantasy-generator --compare <file.map> <out.png> <europe|usa|africa|south-america|australia|greenland|uk|belgium|france|germany|spain|italy|japan|china|brazil|india> [are-over]  true-scale 50% overlay");
     eprintln!("  fantasy-generator --icons <file.map> <out.png>  hand-drawn icon contact sheet (original line work)");
     eprintln!("  fantasy-generator --make-pass17-test <in.map> <out.map>  Wellington palette scheme (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass18-test <in.map> <out.map>  Wellington exact palette, no Ancient sepia/blur (Azgaar reload test)");
