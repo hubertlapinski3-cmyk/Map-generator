@@ -155,6 +155,9 @@ pub struct Biome {
     pub id: u32,
     pub name: String,
     pub color: [u8; 3],
+    /// Azgaar relief pool: (icon type, weight) + density.
+    pub icons: Vec<(String, f64)>,
+    pub icons_density: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +284,10 @@ pub struct MapData {
     pub biomes: Vec<Biome>,
     pub distance_scale: f64,
     pub distance_unit: String,
+    /// Per-group label style, parsed from / saved to the Azgaar
+    /// style record (labels.groups.*.attrs).
+    pub label_style: crate::render::LabelStyle,
+    label_style_dirty: bool,
     pub world: WorldSettings,
     world_dirty: bool,
     climate_applied_precip: f64,
@@ -520,6 +527,7 @@ impl MapData {
         let grid_temp_all = csv_f64(at(5).unwrap_or(""));
         let distance_scale = settings.pointer("/units/distance/scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
         let distance_unit = settings.pointer("/units/distance/unit").and_then(|v| v.as_str()).unwrap_or("km").to_string();
+        let label_style = parse_label_style(lines.get(grid_line + 42).map(|s| s.as_str()));
         let raw_states = json_array(at(8)?)?;
         let raw_burgs = json_array(at(9)?)?;
         let states = parse_states(at(8)?)?;
@@ -648,6 +656,8 @@ impl MapData {
             biomes,
             distance_scale,
             distance_unit,
+            label_style,
+            label_style_dirty: false,
             world: world.clone(),
             world_dirty: false,
             climate_applied_precip: world.precipitation,
@@ -964,6 +974,59 @@ impl MapData {
                 }
                 if dirty { lines[1] = settings.to_string(); }
             }
+        }
+        // Label style -> Azgaar style record (grid+42,
+        // labels.groups.*.attrs). Only when edited, so untouched
+        // maps keep their exact style bytes.
+        if self.label_style_dirty {
+            let idx = self.grid_line + 42;
+            if idx >= lines.len() {
+                return Err(MapError::Format("save aborted: style record missing".into()));
+            }
+            let mut style: Value = serde_json::from_str(&lines[idx])
+                .map_err(|_| MapError::Format("save aborted: style record unparseable".into()))?;
+            if style.pointer("/labels/groups").is_none() {
+                return Err(MapError::Format("save aborted: style record has no label groups".into()));
+            }
+            let ls = self.label_style;
+            // (Azgaar group, baseline font-size %, our group style,
+            //  burg labels keep their translate offset)
+            let groups: [(&str, f64, crate::render::LabelGroupStyle, bool); 11] = [
+                ("state", 13.0, ls.kingdom, false),
+                ("capital", 9.0, ls.capital, true),
+                ("city", 6.0, ls.town, true),
+                ("town", 5.0, ls.town, true),
+                ("village", 4.0, ls.town, true),
+                ("hamlet", 2.0, ls.town, true),
+                ("fort", 3.0, ls.town, true),
+                ("monastery", 2.0, ls.town, true),
+                ("caravanserai", 2.0, ls.town, true),
+                ("trading_post", 2.0, ls.town, true),
+                ("river", 1.6, ls.river, false),
+            ];
+            let route_group = ("route", 1.6, ls.route, false);
+            for (group, base, g, burg) in groups.into_iter().chain([route_group]) {
+                let attrs = &mut style["labels"]["groups"][group]["attrs"];
+                if !attrs.is_object() { continue; } // group absent in this file
+                let pct = base * g.scale;
+                attrs["font-size"] = Value::String(
+                    if (pct.fract()).abs() < 0.001 { format!("{}%", pct as i64) }
+                    else { format!("{:.1}%", pct) });
+                attrs["fill"] = Value::String(format!("#{:02x}{:02x}{:02x}",
+                    g.color[0], g.color[1], g.color[2]));
+                let shadow = if g.halo {
+                    format!("text-shadow: #{:02x}{:02x}{:02x} 0px 0px 4px",
+                        g.halo_color[0], g.halo_color[1], g.halo_color[2])
+                } else { String::new() };
+                let translate = if burg { "transform: translate(0em, 0.85em)" } else { "" };
+                attrs["style"] = Value::String(match (shadow.is_empty(), translate.is_empty()) {
+                    (false, false) => format!("{shadow}; {translate}"),
+                    (false, true) => format!("{shadow};"),
+                    (true, false) => translate.to_string(),
+                    (true, true) => String::new(),
+                });
+            }
+            lines[idx] = style.to_string();
         }
         // Pack burg array: cell -> burg id (0 = none).
         let burg_line = self.state_line - 8;
@@ -2515,6 +2578,23 @@ impl MapData {
         Ok(map)
     }
 
+    /// Grid temperature at a pack cell (relief snow rules).
+    pub fn cell_temp(&self, idx: usize) -> f64 {
+        self.cells.get(idx)
+            .and_then(|c| self.grid_temp.get(c.grid).copied())
+            .unwrap_or(10.0)
+    }
+
+    /// Apply per-group label style; saved into the Azgaar style
+    /// record on save. Returns false when unchanged/invalid.
+    pub fn set_label_style(&mut self, style: crate::render::LabelStyle) -> bool {
+        let style = style.clamped();
+        if style == self.label_style { return false; }
+        self.label_style = style;
+        self.label_style_dirty = true;
+        true
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             cells_state: self.cells.iter().map(|c| c.state).collect(),
@@ -2534,6 +2614,8 @@ impl MapData {
             provinces: self.provinces.clone(),
             distance_scale: self.distance_scale,
             distance_unit: self.distance_unit.clone(),
+            label_style: self.label_style,
+            label_style_dirty: self.label_style_dirty,
             world: self.world.clone(),
             world_dirty: self.world_dirty,
             climate_applied_precip: self.climate_applied_precip,
@@ -2577,6 +2659,8 @@ impl MapData {
         self.provinces = snap.provinces.clone();
         self.distance_scale = snap.distance_scale;
         self.distance_unit = snap.distance_unit.clone();
+        self.label_style = snap.label_style;
+        self.label_style_dirty = snap.label_style_dirty;
         self.world = snap.world.clone();
         self.world_dirty = snap.world_dirty;
         self.climate_applied_precip = snap.climate_applied_precip;
@@ -2883,6 +2967,170 @@ impl MapData {
             && b.name.trim().to_lowercase() == norm)
     }
 
+
+    // ---- Name generator (culture-flavoured, deterministic) ----
+
+    /// Placeholder names the bulk generator targets by default:
+    /// ARE-style single letters (A, Aa), "New Kingdom", "River 12".
+    pub fn is_placeholder_name(kind: &str, name: &str) -> bool {
+        let n = name.trim();
+        if n.is_empty() { return true; }
+        let lower = n.to_lowercase();
+        if lower.starts_with("new ") || lower.starts_with("unnamed") { return true; }
+        let letters: Vec<char> = n.chars().collect();
+        match kind {
+            "kingdom" | "culture" => {
+                (letters.len() <= 2 && letters.iter().all(|c| c.is_ascii_uppercase()))
+                    || lower.strip_prefix("kingdom ").map(|r| r.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+                    || lower.strip_prefix("culture ").map(|r| r.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+            }
+            "town" => letters.len() == 2
+                && letters[0].is_ascii_uppercase() && letters[1].is_ascii_lowercase(),
+            "river" => lower.strip_prefix("river ")
+                .map(|r| r.chars().all(|c| c.is_ascii_digit())).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn culture_flavour(culture: Option<&Culture>) -> &'static str {
+        let Some(c) = culture else { return "Lowland" };
+        let name = c.name.to_lowercase();
+        let base = c.base.to_lowercase();
+        // Name/type keywords first: ARE's cultures carry a template
+        // base ("korean") that says nothing about Hubert's peoples.
+        if name.contains("sorcer") || name.contains("desert") || name.contains("island") {
+            return "Desert";
+        }
+        if name.contains("fjord") || name.contains("western") { return "Fjord"; }
+        if name.contains("highland") || name.contains("mountain") || c.kind == "Highland" {
+            return "Highland";
+        }
+        if name.contains("river") || c.kind == "River" || c.kind == "Lake" { return "Riverine"; }
+        if name.contains("southern") || name.contains("south") { return "Southern"; }
+        if name.contains("northern") || name.contains("north") { return "Northern"; }
+        if c.kind == "Naval" { return "Coastal"; }
+        if c.kind == "Nomadic" { return "Steppe"; }
+        if c.kind == "Hunting" { return "Forest"; }
+        match base.as_str() {
+            "german" | "dutch" => "Northern",
+            "french" | "spanish" | "italian" | "portuguese" | "romanian" => "Southern",
+            "russian" | "polish" | "czech" | "ukrainian" | "bulgarian" | "serbian" => "Riverine",
+            "arabic" | "persian" | "turkish" => "Desert",
+            "norwegian" | "swedish" | "danish" | "icelandic" => "Fjord",
+            "mongolian" | "kazakh" | "tatar" => "Steppe",
+            _ => "Lowland",
+        }
+    }
+
+    fn dominant_culture(&self, state: u32) -> Option<&Culture> {
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for c in self.cells.iter().filter(|c| c.is_land() && c.state == state && c.culture != 0) {
+            *counts.entry(c.culture).or_default() += 1;
+        }
+        let id = counts.iter().max_by_key(|(_, &n)| n).map(|(&id, _)| id)?;
+        self.cultures.iter().find(|c| c.id == id && !c.removed)
+    }
+
+    /// Deterministic bulk name proposals. Same seed + same map =
+    /// same preview; regenerate bumps the seed. Names are unique
+    /// within their kind (towns within their kingdom) and never
+    /// collide with names that are staying.
+    pub fn propose_names(&self, seed: u64, kinds: &[&str], placeholders_only: bool)
+        -> Vec<NameProposal>
+    {
+        let mut taken: std::collections::HashSet<String> = Default::default();
+        let mut out: Vec<NameProposal> = Vec::new();
+        let gen = |kind: &str, id: u32, old: &str, flavour: &'static str,
+                       scope: u32, out: &mut Vec<NameProposal>,
+                       taken: &mut std::collections::HashSet<String>| {
+            for attempt in 0..200u64 {
+                let cand = generate_name(seed, kind, id, attempt, flavour);
+                let key = format!("{kind}:{scope}:{}", cand.to_lowercase());
+                if cand.eq_ignore_ascii_case(old) || taken.contains(&key) { continue; }
+                if self.name_taken(kind, &cand, id) { continue; }
+                taken.insert(key);
+                out.push(NameProposal { kind: kind.to_string(), id,
+                    old: old.to_string(), new: cand, flavour: flavour.to_string() });
+                return;
+            }
+        };
+        if kinds.contains(&"kingdom") {
+            for st in self.active_states() {
+                if placeholders_only && !Self::is_placeholder_name("kingdom", &st.name) { continue; }
+                let flavour = Self::culture_flavour(self.dominant_culture(st.id));
+                gen("kingdom", st.id, &st.name, flavour, 0, &mut out, &mut taken);
+            }
+        }
+        if kinds.contains(&"town") {
+            for b in self.active_burgs() {
+                if placeholders_only && !Self::is_placeholder_name("town", &b.name) { continue; }
+                let culture = self.cells.get(b.cell)
+                    .and_then(|cell| self.cultures.iter()
+                        .find(|c| c.id == cell.culture && !c.removed))
+                    .or_else(|| self.cultures.iter()
+                        .find(|c| c.id == b.culture && !c.removed));
+                let flavour = Self::culture_flavour(culture);
+                gen("town", b.id, &b.name, flavour, 0, &mut out, &mut taken); // globally unique, stricter than Azgaar
+            }
+        }
+        if kinds.contains(&"culture") {
+            for c in self.active_cultures() {
+                if placeholders_only && !Self::is_placeholder_name("culture", &c.name) { continue; }
+                let flavour = Self::culture_flavour(Some(c));
+                gen("culture", c.id, &c.name, flavour, 0, &mut out, &mut taken);
+            }
+        }
+        if kinds.contains(&"river") {
+            for r in self.active_rivers() {
+                if placeholders_only && !Self::is_placeholder_name("river", &r.name) { continue; }
+                let culture = r.cells.get(r.cells.len() / 2)
+                    .and_then(|&cell| self.cells.get(cell))
+                    .and_then(|cell| self.cultures.iter()
+                        .find(|c| c.id == cell.culture && !c.removed));
+                let flavour = Self::culture_flavour(culture);
+                gen("river", r.id, &r.name, flavour, 0, &mut out, &mut taken);
+            }
+        }
+        out
+    }
+
+    /// Apply previewed proposals; stale entries (renamed since the
+    /// preview) are skipped, never clobbered. Returns applied count.
+    pub fn apply_name_proposals(&mut self, proposals: &[NameProposal]) -> usize {
+        let mut applied = 0;
+        for p in proposals {
+            match p.kind.as_str() {
+                "kingdom" => if let Some(st) = self.states.iter_mut()
+                    .find(|s| s.id == p.id && !s.removed && s.name == p.old) {
+                    if st.full_name == st.name {
+                        st.full_name = p.new.clone();
+                    } else if let Some(prefix) = st.full_name.clone().strip_suffix(&st.name.clone()) {
+                        st.full_name = format!("{prefix}{}", p.new);
+                    }
+                    st.name = p.new.clone();
+                    applied += 1;
+                },
+                "town" => if let Some(b) = self.burgs.iter_mut()
+                    .find(|b| b.id == p.id && !b.removed && b.name == p.old) {
+                    b.name = p.new.clone();
+                    applied += 1;
+                },
+                "culture" => if let Some(c) = self.cultures.iter_mut()
+                    .find(|c| c.id == p.id && !c.removed && c.name == p.old) {
+                    c.name = p.new.clone();
+                    applied += 1;
+                },
+                "river" => if let Some(r) = self.rivers.iter_mut()
+                    .find(|r| r.id == p.id && !r.removed && r.name == p.old) {
+                    r.name = p.new.clone();
+                    applied += 1;
+                },
+                _ => {}
+            }
+        }
+        applied
+    }
+
     pub fn name_taken(&self, kind: &str, name: &str, exclude_id: u32) -> bool {
         let norm = name.trim().to_lowercase();
         if norm.is_empty() { return false; }
@@ -3048,7 +3296,7 @@ impl MapData {
             else if layers.biomes {
                 self.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
             } else if layers.cultures {
-                self.biomes.iter().filter(|b| b.id != 0).map(|b| (b.name.clone(), b.color)).collect()
+                self.active_cultures().map(|c| (c.name.clone(), c.color)).collect()
             } else {
                 self.active_states().map(|s| (s.full_name.clone(), s.color)).collect()
             };
@@ -3100,6 +3348,28 @@ impl MapData {
                 }
             }
         }
+        if layers.relief {
+            for icon in crate::render::relief_icons(self) {
+                let ink = icon.kind.ink();
+                let (segs, discs) = crate::render::relief_glyph(icon.kind, icon.variant);
+                o.push_str(&format!(
+                    "<g data-relief=\"{}\" stroke=\"#{:02x}{:02x}{:02x}\" stroke-width=\"0.9\" fill=\"none\" stroke-linecap=\"round\">\n",
+                    icon.kind.azgaar_type(), ink[0], ink[1], ink[2]));
+                for (a, b) in &segs {
+                    o.push_str(&format!(
+                        "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/>\n",
+                        icon.x + a.0 * icon.size, icon.y + a.1 * icon.size,
+                        icon.x + b.0 * icon.size, icon.y + b.1 * icon.size));
+                }
+                for (c, rad) in &discs {
+                    o.push_str(&format!(
+                        "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"none\"/>\n",
+                        icon.x + c.0 * icon.size, icon.y + c.1 * icon.size,
+                        rad * icon.size, ink[0], ink[1], ink[2]));
+                }
+                o.push_str("</g>\n");
+            }
+        }
         for route in self.active_routes().filter(|_| layers.routes) {
             let sea = route.group == "searoutes";
             let pts: Vec<String> = route.points.iter()
@@ -3131,11 +3401,35 @@ impl MapData {
                 gy += 100.0;
             }
         }
+        let ls = layers.label_style;
+        let halo_attrs = |g: crate::render::LabelGroupStyle| -> String {
+            if g.halo {
+                format!(" stroke=\"#{:02x}{:02x}{:02x}\" stroke-width=\"0.6\" paint-order=\"stroke\"",
+                    g.halo_color[0], g.halo_color[1], g.halo_color[2])
+            } else { String::new() }
+        };
         for s in self.active_states().filter(|_| layers.labels && layers.kingdoms) {
             if let Some((x, y)) = self.state_centroid(s.id) {
                 o.push_str(&format!(
-                    "<text x=\"{x:.0}\" y=\"{y:.0}\" text-anchor=\"middle\" font-family=\"Cinzel,serif\" font-size=\"17\" letter-spacing=\"3\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.6\">{}</text>\n",
-                    Self::esc(&s.name.to_uppercase())));
+                    "<text x=\"{x:.0}\" y=\"{y:.0}\" text-anchor=\"middle\" font-family=\"Cinzel,serif\" font-size=\"{:.1}\" letter-spacing=\"3\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
+                    17.0 * ls.kingdom.scale,
+                    ls.kingdom.color[0], ls.kingdom.color[1], ls.kingdom.color[2],
+                    halo_attrs(ls.kingdom), Self::esc(&s.name.to_uppercase())));
+            }
+        }
+        if layers.labels && layers.rivers {
+            let mut rivers: Vec<_> = self.active_rivers().collect();
+            rivers.sort_by(|a, b| b.length.partial_cmp(&a.length).unwrap());
+            for river in rivers.into_iter().take(40) {
+                if river.name.is_empty() || river.cells.len() < 3 { continue; }
+                let mid = river.cells[river.cells.len() / 2];
+                if let Some(c) = self.cells.get(mid) {
+                    o.push_str(&format!(
+                        "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-style=\"italic\" font-size=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
+                        c.x, c.y - 4.0, 10.0 * ls.river.scale,
+                        ls.river.color[0], ls.river.color[1], ls.river.color[2],
+                        halo_attrs(ls.river), Self::esc(&river.name)));
+                }
             }
         }
         for b in self.active_burgs().filter(|_| layers.towns) {
@@ -3145,8 +3439,10 @@ impl MapData {
                 b.x, b.y));
             if b.capital && layers.labels {
                 o.push_str(&format!(
-                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"12\" fill=\"#2b261e\" stroke=\"#f3eddc\" stroke-width=\"0.5\">{}</text>\n",
-                    b.x, b.y - 7.0, Self::esc(&b.name)));
+                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"Georgia,serif\" font-size=\"{:.1}\" fill=\"#{:02x}{:02x}{:02x}\"{}>{}</text>\n",
+                    b.x, b.y - 7.0, 12.0 * ls.capital.scale,
+                    ls.capital.color[0], ls.capital.color[1], ls.capital.color[2],
+                    halo_attrs(ls.capital), Self::esc(&b.name)));
             }
         }
         o.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#2b261e\" stroke-width=\"1.5\"/>\n"));
@@ -3336,6 +3632,17 @@ impl MapData {
         out.push_str(&format!("Rivers: {}\n", self.active_rivers().count()));
         out.push_str(&format!("Routes: {}\n", self.active_routes().count()));
         out.push_str(&format!("Provinces: {}\n", self.active_provinces().count()));
+        {
+            let icons = crate::render::relief_icons(self);
+            let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+            for i in &icons { *kinds.entry(i.kind.azgaar_type()).or_default() += 1; }
+            out.push_str(&format!("Relief icons (derived): {} {kinds:?}\n", icons.len()));
+            let ls = self.label_style;
+            out.push_str(&format!(
+                "Label style: kingdom x{:.2} #{:02x}{:02x}{:02x} halo {} · capital x{:.2} · town x{:.2} · river x{:.2} · route x{:.2}\n",
+                ls.kingdom.scale, ls.kingdom.color[0], ls.kingdom.color[1], ls.kingdom.color[2],
+                ls.kingdom.halo, ls.capital.scale, ls.town.scale, ls.river.scale, ls.route.scale));
+        }
         for p in self.active_provinces() {
             let cells = self.cells.iter().filter(|c| c.province == p.id).count();
             let owner = self.states.iter().find(|s| s.id == p.state).map(|s| s.name.as_str()).unwrap_or("-");
@@ -4026,6 +4333,147 @@ fn rng_seed(img: &HeightmapImage) -> u64 {
     }) % 1_000_000_000
 }
 
+
+/// One previewed bulk rename (name generator).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NameProposal {
+    pub kind: String,
+    pub id: u32,
+    pub old: String,
+    pub new: String,
+    pub flavour: String,
+}
+
+/// Invented syllable sets per culture flavour — flavour, not a
+/// claim about any real language. (onsets, vowels, codas,
+/// kingdom endings, town endings, river endings, culture endings)
+fn flavour_set(flavour: &str) -> (&'static [&'static str], &'static [&'static str],
+    &'static [&'static str], &'static [&'static str], &'static [&'static str],
+    &'static [&'static str], &'static [&'static str]) {
+    match flavour {
+        "Fjord" => (&["sk", "br", "gr", "h", "k", "n", "r", "s", "t", "v", "th", "dr"],
+            &["a", "e", "i", "o", "u", "ei", "au"],
+            &["rn", "rd", "nd", "g", "k", "m", "n", "r", "s", "v", "lf"],
+            &["fjord", "gard", "land", "mark", "rike"],
+            &["vik", "havn", "strand", "nes", "oy", "by"],
+            &["elv", "bekk", "foss", "aa"],
+            &["folk", "menn", "ar"]),
+        "Highland" => (&["br", "c", "d", "gl", "k", "m", "r", "t", "th", "dr", "f"],
+            &["a", "e", "i", "o", "u", "ae"],
+            &["g", "n", "r", "rn", "ch", "m", "th", "ll"],
+            &["gar", "more", "fell", "land", "shire"],
+            &["dun", "cairn", "ford", "glen", "brae"],
+            &["burn", "water", "beck"],
+            &["folk", "clans", "ach"]),
+        "Riverine" => (&["v", "m", "t", "z", "br", "d", "k", "l", "n", "r", "s", "vel", "mir"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "v", "m", "s", "k", "t"],
+            &["ovia", "ava", "ograd", "ia", "land"],
+            &["grad", "port", "brod", "most", "polje"],
+            &["ava", "ica", "ek", "a"],
+            &["ovians", "ans", "ici"]),
+        "Southern" => (&["v", "m", "s", "t", "l", "r", "c", "d", "f", "p", "val", "sol"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "l", "m", "s", "nt", "rd"],
+            &["oria", "terra", "ia", "ana", "doria"],
+            &["dora", "terra", "porto", "alta", "rocca", "villa"],
+            &["aro", "ino", "ella", "o"],
+            &["orians", "ani", "esi"]),
+        "Desert" => (&["q", "s", "z", "kh", "sh", "m", "n", "r", "t", "as", "sol"],
+            &["a", "i", "u", "aa", "ai"],
+            &["r", "m", "n", "s", "th", "q", "l"],
+            &["qasr", "mir", "stan", "ara", "shar"],
+            &["qasr", "sahra", "mir", "abad", "nur"],
+            &["wadi", "ain", "sail"],
+            &["ali", "ari", "im"]),
+        "Coastal" => (&["h", "m", "s", "t", "v", "br", "k", "l", "n", "hav"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "m", "s", "nd", "v"],
+            &["strand", "haven", "land", "mere"],
+            &["haven", "strand", "port", "mouth", "wick"],
+            &["mouth", "water", "fleet"],
+            &["folk", "ers", "ans"]),
+        "Steppe" => (&["k", "t", "s", "m", "n", "kh", "b", "d", "or", "ak"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "m", "k", "t", "gh"],
+            &["khanate", "stan", "orda", "land"],
+            &["orda", "khan", "su", "tau"],
+            &["su", "gol", "mur"],
+            &["lar", "tai", "i"]),
+        "Forest" => (&["f", "h", "w", "br", "d", "g", "l", "m", "r", "th"],
+            &["a", "e", "i", "o", "u", "y"],
+            &["n", "r", "m", "nd", "th", "w"],
+            &["wood", "mere", "land", "holt"],
+            &["holt", "wood", "ley", "thorpe", "den"],
+            &["brook", "beck", "water"],
+            &["folk", "ings", "ers"]),
+        "Northern" => (&["al", "br", "d", "h", "k", "m", "n", "r", "t", "th", "w"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "m", "nd", "rd", "st", "ld"],
+            &["mere", "land", "mark", "wick", "shire"],
+            &["ford", "wick", "mere", "ton", "ham", "bury"],
+            &["water", "bourne", "beck"],
+            &["folk", "ings", "ers"]),
+        _ => (&["al", "br", "d", "h", "k", "l", "m", "n", "r", "t", "v", "w"],
+            &["a", "e", "i", "o", "u"],
+            &["n", "r", "m", "nd", "st", "ld", "th"],
+            &["mere", "land", "ia", "mark", "dore"],
+            &["ford", "ton", "ham", "wick", "ley", "bury"],
+            &["water", "brook", "bourne"],
+            &["folk", "ans", "ers"]),
+    }
+}
+
+fn generate_name(seed: u64, kind: &str, id: u32, attempt: u64, flavour: &str) -> String {
+    let mut state = seed ^ ((id as u64) << 32) ^ attempt.wrapping_mul(0x9E37_79B9)
+        ^ (kind.len() as u64 * 0x2545_F491);
+    let mut next = move || {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        state
+    };
+    let pick = |next: &mut dyn FnMut() -> u64, set: &'static [&'static str]| {
+        set[(next() % set.len() as u64) as usize]
+    };
+    let (onsets, vowels, codas, k_end, t_end, r_end, c_end) = flavour_set(flavour);
+    let ending = match kind {
+        "kingdom" => pick(&mut next, k_end),
+        "town" => pick(&mut next, t_end),
+        "river" => pick(&mut next, r_end),
+        "culture" => pick(&mut next, c_end),
+        _ => "",
+    };
+    // Stem: mostly one syllable (endings carry the flavour);
+    // two only with a short ending, so names stay 5-11 letters.
+    let syllables = if ending.len() >= 5 || next() % 4 != 0 { 1 } else { 2 };
+    let mut stem = String::new();
+    for i in 0..syllables {
+        stem.push_str(pick(&mut next, onsets));
+        stem.push_str(pick(&mut next, vowels));
+        if i + 1 < syllables || next() % 2 == 0 {
+            stem.push_str(pick(&mut next, codas));
+        }
+    }
+    // Avoid stuttering joins (stem already ends with the ending).
+    let mut name = if stem.ends_with(ending) || ending.is_empty() {
+        stem
+    } else {
+        format!("{stem}{ending}")
+    };
+    // Collapse triple letters from joins.
+    let mut cleaned = String::new();
+    for ch in name.chars() {
+        if cleaned.chars().rev().take(2).filter(|&c| c == ch).count() < 2 {
+            cleaned.push(ch);
+        }
+    }
+    name = cleaned;
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Nameless".to_string(),
+    }
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     cells_state: Vec<u32>,
@@ -4045,6 +4493,8 @@ pub struct Snapshot {
     provinces: Vec<Province>,
     distance_scale: f64,
     distance_unit: String,
+    label_style: crate::render::LabelStyle,
+    label_style_dirty: bool,
     world: WorldSettings,
     world_dirty: bool,
     climate_applied_precip: f64,
@@ -4057,6 +4507,51 @@ pub struct Snapshot {
 fn json_array(line: &str) -> Result<Vec<Value>> {
     let v: Value = serde_json::from_str(line)?;
     Ok(v.as_array().cloned().unwrap_or_default())
+}
+
+/// Label style from the Azgaar style record: font-size % relative
+/// to each group's baseline, fill colour, text-shadow halo.
+/// Missing/unparseable record -> editor defaults (never bricks load).
+fn parse_label_style(line: Option<&str>) -> crate::render::LabelStyle {
+    let mut out = crate::render::LabelStyle::default();
+    let Some(style) = line.and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
+        return out;
+    };
+    let read = |group: &str, base: f64, slot: &mut crate::render::LabelGroupStyle| {
+        let attrs = &style["labels"]["groups"][group]["attrs"];
+        if !attrs.is_object() { return; }
+        if let Some(fs) = attrs["font-size"].as_str() {
+            if let Ok(pct) = fs.trim_end_matches('%').trim().parse::<f64>() {
+                if pct > 0.0 { slot.scale = (pct / base).clamp(0.4, 2.5); }
+            }
+        } else if let Some(pct) = attrs["font-size"].as_f64() {
+            if pct > 0.0 { slot.scale = (pct / base).clamp(0.4, 2.5); }
+        }
+        if let Some(fill) = attrs["fill"].as_str() {
+            if fill.starts_with('#') && fill.len() == 7 {
+                slot.color = parse_hex_color(fill);
+            }
+        }
+        if let Some(css) = attrs["style"].as_str() {
+            slot.halo = css.contains("text-shadow");
+            if let Some(rest) = css.split("text-shadow:").nth(1) {
+                let tok = rest.trim().split_whitespace().next().unwrap_or("");
+                if tok.starts_with('#') && tok.len() == 7 {
+                    slot.halo_color = parse_hex_color(tok);
+                } else if tok == "white" {
+                    slot.halo_color = [255, 255, 255];
+                } else if tok == "black" {
+                    slot.halo_color = [0, 0, 0];
+                }
+            }
+        }
+    };
+    read("state", 13.0, &mut out.kingdom);
+    read("capital", 9.0, &mut out.capital);
+    read("town", 5.0, &mut out.town);
+    read("river", 1.6, &mut out.river);
+    read("route", 1.6, &mut out.route);
+    out
 }
 
 fn parse_states(line: &str) -> Result<Vec<State>> {
@@ -4138,6 +4633,13 @@ fn parse_biomes(line: &str) -> Vec<Biome> {
         id: c["i"].as_u64().unwrap_or(0) as u32,
         name: c["name"].as_str().unwrap_or("").to_string(),
         color: parse_hex_color(c["color"].as_str().unwrap_or("#c0c0c0")),
+        icons: c["icons"].as_object().map(|o| {
+            let mut v: Vec<(String, f64)> = o.iter()
+                .map(|(k, v)| (k.clone(), v["weight"].as_f64().unwrap_or(1.0))).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        }).unwrap_or_default(),
+        icons_density: c["iconsDensity"].as_f64().unwrap_or(0.0),
     }).collect()
 }
 
@@ -5112,4 +5614,113 @@ mod tests {
         assert!(with_legend.height() > no_legend.height() + 20);
     }
 
+    #[test]
+    fn relief_label_style_and_name_generator() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ARE.map");
+        let mut map = MapData::load(&path).unwrap();
+        // Relief: deterministic, land-only, off river/burg cells.
+        let icons = crate::render::relief_icons(&map);
+        assert_eq!(icons, crate::render::relief_icons(&map));
+        assert!(icons.len() > 400 && icons.len() < 1600, "{}", icons.len());
+        let kinds: std::collections::HashSet<&str> =
+            icons.iter().map(|i| i.kind.azgaar_type()).collect();
+        assert!(kinds.contains("hill") && kinds.contains("deciduous"), "{kinds:?}");
+        for icon in &icons {
+            assert!(map.cells.iter().any(|c| c.is_land()
+                && (c.x - icon.x).abs() < 8.0 && (c.y - icon.y).abs() < 8.0));
+        }
+        // Mountain threshold: raise a cold land cell.
+        let idx = map.cells.iter().position(|c| c.is_land() && c.burg == 0
+            && c.river_owner == 0).unwrap();
+        map.cells[idx].height = 85.0;
+        let icons2 = crate::render::relief_icons(&map);
+        assert!(icons2.iter().any(|i| matches!(i.kind,
+            crate::render::ReliefKind::Mount | crate::render::ReliefKind::MountSnow)));
+        map.cells[idx].height = 30.0;
+        // Glyphs all non-empty.
+        for kind in [crate::render::ReliefKind::Mount, crate::render::ReliefKind::Hill,
+                     crate::render::ReliefKind::Deciduous, crate::render::ReliefKind::Cactus,
+                     crate::render::ReliefKind::Swamp, crate::render::ReliefKind::Vulcan] {
+            let (segs, discs) = crate::render::relief_glyph(kind, 1);
+            assert!(!segs.is_empty() || !discs.is_empty());
+        }
+
+        // Label style parsed from ARE style record.
+        assert!((map.label_style.kingdom.scale - 1.0).abs() < 0.02);
+        assert_eq!(map.label_style.kingdom.color, [0x3e, 0x3e, 0x4b]);
+        assert!(map.label_style.kingdom.halo);
+        // Untouched save keeps style record byte-identical.
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let style_line = |t: &str| t.lines().nth(174).unwrap_or("").to_string();
+        let out = std::env::temp_dir().join("fantasy-generator-pass15.map");
+        map.save(&out).unwrap();
+        assert_eq!(style_line(&std::fs::read_to_string(&out).unwrap()), style_line(&orig));
+        // Edited style round-trips.
+        let snap = map.snapshot();
+        let mut ls = map.label_style;
+        ls.kingdom.scale = 1.25;
+        ls.kingdom.color = [0x5b, 0x2a, 0x86];
+        ls.town.halo = false;
+        ls.river.scale = 1.5;
+        assert!(map.set_label_style(ls));
+        assert!(!map.set_label_style(ls), "no-op refused");
+        map.save(&out).unwrap();
+        let re = MapData::load(&out).unwrap();
+        assert!((re.label_style.kingdom.scale - 1.25).abs() < 0.01);
+        assert_eq!(re.label_style.kingdom.color, [0x5b, 0x2a, 0x86]);
+        assert!(!re.label_style.town.halo);
+        assert!((re.label_style.river.scale - 1.5).abs() < 0.02);
+        map.restore(&snap);
+        assert!((map.label_style.kingdom.scale - 1.0).abs() < 0.02);
+
+        // Name generator: placeholders, determinism, uniqueness, flavours.
+        assert!(MapData::is_placeholder_name("kingdom", "A"));
+        assert!(MapData::is_placeholder_name("town", "Aa"));
+        assert!(MapData::is_placeholder_name("river", "River 12"));
+        assert!(!MapData::is_placeholder_name("kingdom", "Aldenmere"));
+        assert!(!MapData::is_placeholder_name("culture", "Northern Lowlanders"));
+        let p1 = map.propose_names(15, &["kingdom", "town", "culture", "river"], true);
+        let p2 = map.propose_names(15, &["kingdom", "town", "culture", "river"], true);
+        assert_eq!(p1, p2, "deterministic");
+        let count = |k: &str| p1.iter().filter(|p| p.kind == k).count();
+        assert_eq!(count("kingdom"), 10);
+        assert_eq!(count("town"), 98);
+        assert_eq!(count("culture"), 0, "working labels are not placeholders");
+        let town_names: std::collections::HashSet<&str> =
+            p1.iter().filter(|p| p.kind == "town").map(|p| p.new.as_str()).collect();
+        assert_eq!(town_names.len(), 98, "town names unique");
+        assert!(p1.iter().all(|p| p.new.len() >= 4 && p.new.len() <= 13));
+        // Island kingdom H + its towns get Desert flavour.
+        assert!(p1.iter().any(|p| p.old == "H" && p.flavour == "Desert"));
+        assert!(p1.iter().any(|p| p.old == "Hb" && p.flavour == "Desert"));
+        assert!(p1.iter().any(|p| p.old == "C" && p.flavour == "Fjord"));
+        let p3 = map.propose_names(16, &["kingdom"], true);
+        assert_ne!(p1.iter().filter(|p| p.kind == "kingdom").map(|p| &p.new).collect::<Vec<_>>(),
+                   p3.iter().map(|p| &p.new).collect::<Vec<_>>());
+        // Apply + stale skip + fullName.
+        let snap = map.snapshot();
+        assert_eq!(map.apply_name_proposals(&p1), p1.len());
+        assert!(map.active_states().all(|s| !MapData::is_placeholder_name("kingdom", &s.name)));
+        assert!(map.active_burgs().all(|b| !MapData::is_placeholder_name("town", &b.name)));
+        assert_eq!(map.apply_name_proposals(&p1), 0, "stale proposals skipped");
+        map.restore(&snap);
+        assert!(map.active_states().any(|s| s.name == "A"));
+        // Non-placeholder mode includes cultures/rivers.
+        let all = map.propose_names(7, &["culture", "river"], false);
+        assert_eq!(all.iter().filter(|p| p.kind == "culture").count(), 8);
+        assert!(all.iter().filter(|p| p.kind == "river").count() > 100);
+
+        // SVG relief + styled labels.
+        let svg = map.export_svg_layers(crate::render::Layers::default());
+        assert!(svg.contains("data-relief=\"hill\""));
+        let mut layers = crate::render::Layers::default();
+        layers.relief = false;
+        assert!(!map.export_svg_layers(layers).contains("data-relief"));
+        // PNG relief changes pixels.
+        let mut l_on = crate::render::Layers::default();
+        let on = crate::render::render_image(&map, l_on, 0.5, true);
+        l_on.relief = false;
+        let off = crate::render::render_image(&map, l_on, 0.5, true);
+        assert_ne!(on.as_raw(), off.as_raw());
+    }
 }

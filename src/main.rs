@@ -34,6 +34,8 @@ fn print_usage() {
     eprintln!("  fantasy-generator --make-pass13-test <in.map> <out.map>  new river+route+culture (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass12-test <in.map> <out.map>  form/type/group/scale edits (Azgaar reload test)");
     eprintln!("  fantasy-generator --make-pass14-test <in.map> <out.map>  climate/coords edit + recompute (Azgaar reload test)");
+    eprintln!("  fantasy-generator --make-pass15-test <in.map> <out.map>  generated names + label style (Azgaar reload test)");
+    eprintln!("  fantasy-generator --generate-names <in.map> [seed]  preview culture-flavoured placeholder renames");
     eprintln!("  fantasy-generator --transform <in.map> <out.map> <flip-h|flip-v|rot90|rot180|rot270>  exact index-preserving transform");
     eprintln!("  fantasy-generator --new-from-heightmap <in.png> <out.map> [name] [preserve|portrait|landscape|square]  blank world scaffold");
 }
@@ -342,6 +344,68 @@ fn main() -> ExitCode {
                 }
                 Ok(format!("climate equator 30 northPole -30 precip 80 lat 60..35 winds E/W, temp recomputed {lo:.1}..{hi:.1}C biome-changed {changed}; counts {} kingdoms {} towns; saved {out} (reload-verified)",
                     re.active_states().count(), re.active_burgs().count()))
+            };
+            match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
+        }
+
+        Some("--generate-names") => {
+            let Some(inp) = args.get(1) else { print_usage(); return ExitCode::FAILURE; };
+            let seed: u64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(15);
+            match map::MapData::load(&PathBuf::from(inp)) {
+                Ok(m) => {
+                    let proposals = m.propose_names(seed,
+                        &["kingdom", "town", "culture", "river"], true);
+                    for p in &proposals {
+                        println!("{} {} -> {} ({})", p.kind, p.old, p.new, p.flavour);
+                    }
+                    println!("{} proposals (seed {seed}, placeholders only)", proposals.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+            }
+        }
+        Some("--make-pass15-test") => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else {
+                print_usage(); return ExitCode::FAILURE;
+            };
+            if same_path(inp, out) { eprintln!("error: in == out would destroy the original"); return ExitCode::FAILURE; }
+            let run = || -> Result<String, String> {
+                let mut m = map::MapData::load(&PathBuf::from(inp)).map_err(|e| e.to_string())?;
+                let proposals = m.propose_names(15,
+                    &["kingdom", "town", "culture", "river"], true);
+                let applied = m.apply_name_proposals(&proposals);
+                if applied == 0 || applied != proposals.len() {
+                    return Err(format!("name apply {applied}/{}", proposals.len()));
+                }
+                let mut ls = m.label_style;
+                ls.kingdom.scale = 1.25;
+                ls.kingdom.color = [0x5b, 0x2a, 0x86];
+                ls.capital.scale = 1.25;
+                ls.town.scale = 0.8;
+                ls.river.scale = 1.5;
+                ls.river.color = [0x1d, 0x4e, 0x9e];
+                ls.route.halo = false;
+                if !m.set_label_style(ls) { return Err("label style unchanged".into()); }
+                m.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let re = map::MapData::load(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+                let placeholders = re.active_states()
+                    .filter(|s| map::MapData::is_placeholder_name("kingdom", &s.name)).count()
+                    + re.active_burgs()
+                    .filter(|b| map::MapData::is_placeholder_name("town", &b.name)).count();
+                if placeholders != 0
+                    || (re.label_style.kingdom.scale - 1.25).abs() > 0.02
+                    || re.label_style.kingdom.color != [0x5b, 0x2a, 0x86]
+                    || re.label_style.route.halo
+                    || re.active_states().count() != m.active_states().count()
+                    || re.active_burgs().count() != m.active_burgs().count() {
+                    return Err("pass15 reload mismatch".into());
+                }
+                let kingdoms: Vec<String> = re.active_states().map(|s| s.name.clone()).collect();
+                let capitals: Vec<String> = re.capitals().iter().map(|b| b.name.clone()).collect();
+                Ok(format!("renamed {applied} placeholders (seed 15); kingdoms [{}]; capitals [{}]; label style kingdom x1.25 #5b2a86 capital x1.25 town x0.8 river x1.5 #1d4e9e route halo off; counts {} kingdoms {} towns {} rivers {} routes; saved {out} (reload-verified)",
+                    kingdoms.join(", "), capitals.join(", "),
+                    re.active_states().count(), re.active_burgs().count(),
+                    re.active_rivers().count(), re.active_routes().count()))
             };
             match run() { Ok(m) => { println!("{m}"); ExitCode::SUCCESS } Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE } }
         }

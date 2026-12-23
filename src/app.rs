@@ -2,9 +2,9 @@
 //! dark modern chrome, atlas canvas, left tool rail, right inspector,
 //! status bar. Map is the hero; colour is semantic; no floating editors.
 
-use crate::map::{HeightmapImage, MapData, ScaffoldAspect, Snapshot, Transform, WorldSettings,
+use crate::map::{HeightmapImage, MapData, NameProposal, ScaffoldAspect, Snapshot, Transform, WorldSettings,
     BURG_GROUPS, CULTURE_TYPES, RIVER_GROUPS, ROUTE_GROUPS, STATE_FORMS};
-use crate::render::{cell_color, shared_edge, Layers, GUI_HALO};
+use crate::render::{cell_color, relief_glyph, relief_icons, shared_edge, LabelStyle, Layers, ReliefIcon, GUI_HALO};
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -92,6 +92,7 @@ pub struct App {
     selected_river: Option<u32>,
     selected_route: Option<u32>,
     terrain_cache: Option<(u64, egui::Mesh)>,
+    relief_cache: Option<(u64, Vec<ReliefIcon>)>,
     /// Cached coarse land/state grid for label scoring (keyed by
     /// cell state+height hash); was rebuilt every frame.
     label_grid_cache: Option<(u64, std::rc::Rc<Vec<bool>>, std::rc::Rc<Vec<u32>>)>,
@@ -151,6 +152,20 @@ pub struct App {
     placing_culture: bool,
     /// World climate/coords + transform modal draft.
     world_draft: Option<WorldDraft>,
+    /// Label-style modal draft (applied to map + layers on Apply).
+    label_draft: Option<LabelStyle>,
+    /// Name-generator modal draft + preview.
+    names_draft: Option<NamesDraft>,
+}
+
+struct NamesDraft {
+    seed: u64,
+    kingdoms: bool,
+    towns: bool,
+    cultures: bool,
+    rivers: bool,
+    placeholders_only: bool,
+    proposals: Vec<NameProposal>,
 }
 
 struct WorldDraft {
@@ -217,6 +232,7 @@ impl App {
             selected_river: None,
             selected_route: None,
             terrain_cache: None,
+            relief_cache: None,
             label_grid_cache: None,
             frame_ms: 0.0,
             selected_burg: None,
@@ -264,6 +280,8 @@ impl App {
             new_culture_name: String::new(),
             placing_culture: false,
             world_draft: None, // FG_OPEN_WORLD=1 opens it (screenshots)
+            label_draft: None,
+            names_draft: None,
         };
         match initial {
             Some(path) => app.open(path),
@@ -314,6 +332,7 @@ impl App {
         self.selected_river = None;
         self.selected_route = None;
         self.terrain_cache = None;
+        self.relief_cache = None;
         self.label_grid_cache = None;
         self.pending_stroke_snapshot = None;
         self.stroke_snapshot_taken = false;
@@ -326,6 +345,11 @@ impl App {
         self.draft_edit_river = None;
         self.draft_edit_route = None;
         self.placing_culture = false;
+        self.label_draft = None;
+        self.names_draft = None;
+        if let Some(map) = &self.map {
+            self.layers.label_style = map.label_style;
+        }
         if let Some(map) = &self.map {
             if let Some(c) = map.cultures.iter().find(|c| c.id == self.paint_culture) {
                 self.culture_hex_text = format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]);
@@ -613,6 +637,70 @@ impl App {
         }
     }
 
+    fn open_labels(&mut self) {
+        if let Some(map) = &self.map {
+            self.label_draft = Some(map.label_style);
+        }
+    }
+
+    fn apply_labels(&mut self) {
+        let Some(draft) = self.label_draft.take() else { return };
+        if let Some(map) = &mut self.map {
+            let snap = map.snapshot();
+            if map.set_label_style(draft) {
+                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                self.layers.label_style = map.label_style;
+                self.dirty = true;
+                self.status = "Label style applied — saved into the .map style record".into();
+            } else {
+                self.status = "Label style unchanged".into();
+            }
+        }
+    }
+
+    fn open_names(&mut self) {
+        let mut draft = NamesDraft {
+            seed: 15, kingdoms: true, towns: true, cultures: true,
+            rivers: true, placeholders_only: true, proposals: Vec::new(),
+        };
+        if let Some(map) = &self.map {
+            draft.proposals = map.propose_names(draft.seed,
+                &["kingdom", "town", "culture", "river"], true);
+        }
+        self.names_draft = Some(draft);
+    }
+
+    fn refresh_names(&mut self) {
+        if let (Some(map), Some(d)) = (&self.map, &mut self.names_draft) {
+            let mut kinds: Vec<&str> = Vec::new();
+            if d.kingdoms { kinds.push("kingdom"); }
+            if d.towns { kinds.push("town"); }
+            if d.cultures { kinds.push("culture"); }
+            if d.rivers { kinds.push("river"); }
+            d.proposals = map.propose_names(d.seed, &kinds, d.placeholders_only);
+        }
+    }
+
+    fn apply_names(&mut self) {
+        let Some(draft) = self.names_draft.take() else { return };
+        if draft.proposals.is_empty() {
+            self.status = "No names to apply".into();
+            return;
+        }
+        if let Some(map) = &mut self.map {
+            let snap = map.snapshot();
+            let applied = map.apply_name_proposals(&draft.proposals);
+            if applied > 0 {
+                push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+                self.dirty = true;
+                self.duplicate_cache = map.duplicate_names();
+                self.status = format!("Renamed {applied} places (undo available)");
+            } else {
+                self.status = "Names already changed — preview was stale, nothing applied".into();
+            }
+        }
+    }
+
     fn apply_world(&mut self) {
         let Some(draft) = self.world_draft.take() else { return };
         if let Some(map) = &mut self.map {
@@ -670,6 +758,7 @@ impl App {
             self.redo.push(redo_snap);
             let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
+            self.layers.label_style = map.label_style;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None;
             self.label_grid_cache = None;
@@ -686,6 +775,7 @@ impl App {
             self.undo.push(undo_snap);
             let (ow, oh) = (map.width, map.height);
             map.restore(&snap);
+            self.layers.label_style = map.label_style;
             if (map.width, map.height) != (ow, oh) { self.fit_pending = true; }
             self.terrain_cache = None;
             self.label_grid_cache = None;
@@ -698,8 +788,10 @@ impl App {
     fn apply_preset(&mut self, preset: Preset) {
         self.preset = preset;
         let alpha = self.layers.kingdom_alpha;
+        let label_style = self.layers.label_style;
         let l = &mut self.layers;
-        *l = Layers { labels: true, towns: true, kingdom_alpha: alpha, ..Layers::default() };
+        *l = Layers { labels: true, towns: true, kingdom_alpha: alpha,
+                      label_style, ..Layers::default() };
         match preset {
             Preset::Political => {}
             Preset::Physical => {
@@ -708,6 +800,7 @@ impl App {
                 l.routes = false;
             }
             Preset::Height => {
+                l.relief = false;
                 l.contours = true;
                 l.kingdoms = false;
                 l.borders = false;
@@ -934,6 +1027,16 @@ impl eframe::App for App {
         // Any modal blocks input to everything beneath it: pointer
         // via the scrim below, keyboard (incl. Ctrl+S) gated here,
         // drag & drop ignored. Esc still cancels the topmost modal.
+        if std::env::var_os("FG_OPEN_NAMES").is_some() && self.names_draft.is_none()
+            && self.map.is_some() && self.undo.is_empty() && !self.dirty {
+            self.show_welcome = false;
+            self.open_names();
+        }
+        if std::env::var_os("FG_OPEN_LABELS").is_some() && self.label_draft.is_none()
+            && self.map.is_some() && self.undo.is_empty() && !self.dirty {
+            self.show_welcome = false;
+            self.open_labels();
+        }
         if std::env::var_os("FG_OPEN_WORLD").is_some() && self.world_draft.is_none()
             && self.map.is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -946,6 +1049,8 @@ impl eframe::App for App {
             || self.pending_scaffold || self.confirm_delete_kingdom.is_some()
             || self.pending_recovery.is_some() || self.pending_untitled_recovery.is_some()
             || self.world_draft.is_some()
+            || self.label_draft.is_some()
+            || self.names_draft.is_some()
             || self.show_help;
         // Drag & drop .map
         let dropped: Vec<PathBuf> = if modal_open { Vec::new() } else { ctx.input(|i| {
@@ -1039,6 +1144,12 @@ impl eframe::App for App {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
+            } else if self.names_draft.is_some() {
+                self.names_draft = None;
+                self.status = "Name generator cancelled".into();
+            } else if self.label_draft.is_some() {
+                self.label_draft = None;
+                self.status = "Label style cancelled".into();
             } else if self.world_draft.is_some() {
                 self.world_draft = None;
                 self.status = "World settings cancelled".into();
@@ -1152,6 +1263,8 @@ impl eframe::App for App {
                         if ui.button("Import heightmap PNG…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("New map from heightmap…").clicked() { self.import_heightmap_dialog(); ui.close(); }
                         if ui.button("World climate & coordinates…").clicked() { self.open_world(); ui.close(); }
+                        if ui.button("Label style…").clicked() { self.open_labels(); ui.close(); }
+                        if ui.button("Generate names…").clicked() { self.open_names(); ui.close(); }
                         if ui.button("Welcome / sample card").clicked() { self.show_welcome = true; ui.close(); }
                         if !self.recent.is_empty() {
                             ui.separator();
@@ -1532,6 +1645,120 @@ impl eframe::App for App {
             if apply { self.apply_world(); }
             if let Some(t) = transform { self.apply_transform(t); }
         }
+
+        if self.label_draft.is_some() {
+            let mut apply = false;
+            let mut cancel = false;
+            let mut reset = false;
+            let screen = ctx.content_rect();
+            egui::Window::new("Label style").order(egui::Order::Foreground)
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.set_width((screen.width() - 64.0).clamp(320.0, 520.0));
+                    ui.label(egui::RichText::new(
+                        "Size, ink and halo per label group. Saved into the .map style record, so Azgaar shows the same styling.")
+                        .color(MUTED).small());
+                    ui.add_space(8.0);
+                    if let Some(d) = &mut self.label_draft {
+                        egui::Grid::new("label-style").num_columns(5)
+                            .spacing([12.0, 8.0]).show(ui, |ui| {
+                            ui.label(egui::RichText::new("GROUP").color(MUTED).size(12.0).strong());
+                            ui.label(egui::RichText::new("SIZE").color(MUTED).size(12.0).strong());
+                            ui.label(egui::RichText::new("INK").color(MUTED).size(12.0).strong());
+                            ui.label(egui::RichText::new("HALO").color(MUTED).size(12.0).strong());
+                            ui.label(egui::RichText::new("HALO COLOUR").color(MUTED).size(12.0).strong());
+                            ui.end_row();
+                            for (name, g) in d.groups_mut() {
+                                ui.label(name);
+                                let mut scale = g.scale as f32;
+                                if ui.add(egui::Slider::new(&mut scale, 0.6..=1.8)
+                                    .fixed_decimals(2)).changed() {
+                                    g.scale = scale as f64;
+                                }
+                                ui.color_edit_button_srgb(&mut g.color);
+                                ui.checkbox(&mut g.halo, "");
+                                ui.color_edit_button_srgb(&mut g.halo_color);
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if primary(ui, "Apply label style").clicked() { apply = true; }
+                        if ui.button("Reset defaults").clicked() { reset = true; }
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                    });
+                });
+            if reset { self.label_draft = Some(LabelStyle::default()); }
+            if cancel { self.label_draft = None; }
+            if apply { self.apply_labels(); }
+        }
+        if self.names_draft.is_some() {
+            let mut apply = false;
+            let mut cancel = false;
+            let mut refresh = false;
+            let screen = ctx.content_rect();
+            egui::Window::new("Generate names").order(egui::Order::Foreground)
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.set_width((screen.width() - 64.0).clamp(340.0, 560.0));
+                    ui.label(egui::RichText::new(
+                        "Culture-flavoured names from each place's own culture (fjord, highland, riverine, southern, desert…). Preview first — nothing changes until Apply, and Apply is undoable.")
+                        .color(MUTED).small());
+                    ui.add_space(8.0);
+                    if let Some(d) = &mut self.names_draft {
+                        ui.horizontal_wrapped(|ui| {
+                            refresh |= ui.checkbox(&mut d.kingdoms, "Kingdoms").changed();
+                            refresh |= ui.checkbox(&mut d.towns, "Towns").changed();
+                            refresh |= ui.checkbox(&mut d.cultures, "Cultures").changed();
+                            refresh |= ui.checkbox(&mut d.rivers, "Rivers").changed();
+                        });
+                        refresh |= ui.checkbox(&mut d.placeholders_only,
+                            "Placeholders only (A, Aa, River 12…)").changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Seed");
+                            let resp = ui.add(egui::DragValue::new(&mut d.seed).range(0..=999_999));
+                            if resp.drag_stopped() || resp.lost_focus() { refresh = true; }
+                            if ui.button("Regenerate").clicked() {
+                                d.seed = d.seed.wrapping_add(1);
+                                refresh = true;
+                            }
+                            ui.label(egui::RichText::new(format!(
+                                "{} proposals", d.proposals.len())).color(MUTED).small());
+                        });
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical().id_salt("names-preview")
+                            .max_height(240.0)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                            .show(ui, |ui| {
+                                if d.proposals.is_empty() {
+                                    ui.label(egui::RichText::new(
+                                        "No placeholders found for the selected kinds. Untick \"Placeholders only\" to rename everything.")
+                                        .color(MUTED).small());
+                                }
+                                for p in &d.proposals {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(format!(
+                                            "{}  {} -> {}", p.kind, p.old, p.new)).size(13.0));
+                                        ui.label(egui::RichText::new(&p.flavour)
+                                            .color(MUTED).small());
+                                    });
+                                }
+                            });
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let n = self.names_draft.as_ref().map(|d| d.proposals.len()).unwrap_or(0);
+                        if primary(ui, &format!("Apply {n} names")).clicked() { apply = true; }
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                    });
+                });
+            if refresh && !apply && !cancel { self.refresh_names(); }
+            if cancel { self.names_draft = None; }
+            if apply { self.apply_names(); }
+        }
         if self.show_welcome && self.map.is_some() {
             let name = self.map.as_ref().map(|m| m.name.clone()).unwrap_or_default();
             let is_sample = self.path.is_none();
@@ -1758,6 +1985,8 @@ impl App {
         let avail = ui.available_height();
         let layers_h = (avail * 0.38).clamp(90.0, 240.0);
         let mut open_world_pending = false;
+        let mut open_labels_pending = false;
+        let mut open_names_pending = false;
         egui::ScrollArea::vertical()
             .id_salt("inspector-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -2753,6 +2982,10 @@ impl App {
                     map.world.lon_e.abs(), if map.world.lon_e >= 0.0 { "E" } else { "W" },
                     map.world.equator, map.world.precipitation)).color(MUTED).small());
                 if ui.button("World climate / transform…").clicked() { open_world_pending = true; }
+                ui.horizontal(|ui| {
+                    if ui.button("Label style…").clicked() { open_labels_pending = true; }
+                    if ui.button("Generate names…").clicked() { open_names_pending = true; }
+                });
                 ui.label(
                     egui::RichText::new(format!(
                         "{} towns · {} rivers · {} routes · {} cultures · {} provinces",
@@ -2769,6 +3002,8 @@ impl App {
 
         });
         if open_world_pending { self.open_world(); }
+        if open_labels_pending { self.open_labels(); }
+        if open_names_pending { self.open_names(); }
         egui::ScrollArea::vertical().id_salt("layers-scroll").max_height(layers_h)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
@@ -2800,6 +3035,7 @@ impl App {
                 changed |= cols[2].checkbox(&mut self.layers.labels, "Labels").changed();
                 changed |= cols[2].checkbox(&mut self.layers.contours, "Contours").changed();
                 changed |= cols[2].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
+                changed |= cols[2].checkbox(&mut self.layers.relief, "Relief").changed();
             });
             // Wash priority is exclusive; say so instead of surprising.
             let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
@@ -3304,6 +3540,44 @@ impl App {
             }
         }
 
+
+        if self.layers.relief {
+            // Cached derived icons (height/biome/burg/river hash).
+            let key = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                (map.width.to_bits(), map.height.to_bits(), map.cells.len()).hash(&mut h);
+                for c in &map.cells {
+                    (c.biome, c.burg, c.river_owner, c.height.to_bits()).hash(&mut h);
+                }
+                h.finish()
+            };
+            if self.relief_cache.as_ref().map(|(k, _)| *k) != Some(key) {
+                self.relief_cache = Some((key, relief_icons(map)));
+            }
+            if let Some((_, icons)) = &self.relief_cache {
+                for icon in icons {
+                    let center = to_screen(icon.x, icon.y);
+                    let size = icon.size as f32 * zoom;
+                    if size < 3.0 || !rect.expand(size).contains(center) { continue; }
+                    let ink = c32(icon.kind.ink());
+                    let (segs, discs) = relief_glyph(icon.kind, icon.variant);
+                    for (a, b) in &segs {
+                        painter.line_segment([
+                            center + Vec2::new(a.0 as f32 * size, a.1 as f32 * size),
+                            center + Vec2::new(b.0 as f32 * size, b.1 as f32 * size),
+                        ], Stroke::new(1.1, ink));
+                    }
+                    for (c, rad) in &discs {
+                        painter.circle_filled(
+                            center + Vec2::new(c.0 as f32 * size, c.1 as f32 * size),
+                            *rad as f32 * size, ink);
+                    }
+                }
+            }
+        }
+
         if self.layers.routes {
             for route in map.active_routes() {
                 let sea = route.group == "searoutes";
@@ -3458,7 +3732,7 @@ impl App {
                     // label inside their territory instead of a
                     // full-size one spilling over neighbours/sea.
                     let text = s.name.to_uppercase();
-                    let base_size = (26.0 * zoom).clamp(12.0, 30.0);
+                    let base_size = (26.0 * zoom * self.layers.label_style.kingdom.scale as f32).clamp(10.0, 42.0);
                     let offsets = [
                         Vec2::ZERO, Vec2::new(0.0, -30.0), Vec2::new(0.0, 30.0),
                         Vec2::new(-52.0, 0.0), Vec2::new(52.0, 0.0),
@@ -3508,10 +3782,13 @@ impl App {
                         || (cells < 260 && escape > 0.55)) {
                         continue;
                     }
-                    for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-                        painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &text, cinzel(size), Color32::from_rgb(246, 241, 226));
+                    let g = self.layers.label_style.kingdom;
+                    if g.halo {
+                        for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                            painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &text, cinzel(size), c32(g.halo_color));
+                        }
                     }
-                    painter.text(pos, egui::Align2::CENTER_CENTER, &text, cinzel(size), Color32::from_rgb(38, 32, 26));
+                    painter.text(pos, egui::Align2::CENTER_CENTER, &text, cinzel(size), c32(g.color));
                     placed.push(label_rect);
                 }
             }
@@ -3537,7 +3814,10 @@ impl App {
                     // x 2 distances), measured text, overlap-area cost.
                     // Non-capitals drop on any collision; capitals take
                     // the least-bad anchor instead of stacking.
-                    let size = if burg.capital { (20.0 * zoom).clamp(13.0, 18.0) } else { 15.0 };
+                    let gstyle = if burg.capital { self.layers.label_style.capital } else { self.layers.label_style.town };
+                    let size = if burg.capital {
+                        (20.0 * zoom * gstyle.scale as f32).clamp(11.0, 26.0)
+                    } else { 15.0 * gstyle.scale as f32 };
                     let tsize = painter.layout_no_wrap(burg.name.clone(), garamond(size), Color32::WHITE).size();
                     let mut best: Option<(f32, Pos2, egui::Rect, f32)> = None;
                     for gap in [8.0f32, 22.0, 40.0] {
@@ -3567,10 +3847,12 @@ impl App {
                     }
                     let (_, center, label_rect, overlap) = best.unwrap();
                     if burg.capital || overlap == 0.0 {
-                        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                            painter.text(center + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &burg.name, garamond(size), Color32::from_rgb(246, 241, 226));
+                        if gstyle.halo {
+                            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                                painter.text(center + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &burg.name, garamond(size), c32(gstyle.halo_color));
+                            }
                         }
-                        painter.text(center, egui::Align2::CENTER_CENTER, &burg.name, garamond(size), Color32::from_rgb(43, 38, 30));
+                        painter.text(center, egui::Align2::CENTER_CENTER, &burg.name, garamond(size), c32(gstyle.color));
                         placed.push(label_rect);
                     }
                 }
@@ -3591,12 +3873,15 @@ impl App {
                         let r = egui::Rect::from_center_size(pos, Vec2::new(w, 14.0));
                         if rect.contains_rect(r) && !placed.iter().any(|p| p.intersects(r)) {
                             let pos = pos + Vec2::new(0.0, -9.0);
-                            for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
-                                painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &river.name,
-                                    garamond(14.0), Color32::from_rgb(246, 241, 226));
+                            let g = self.layers.label_style.river;
+                            if g.halo {
+                                for (dx, dy) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0)] {
+                                    painter.text(pos + Vec2::new(dx, dy), egui::Align2::CENTER_CENTER, &river.name,
+                                        garamond(14.0 * g.scale as f32), c32(g.halo_color));
+                                }
                             }
                             painter.text(pos, egui::Align2::CENTER_CENTER, &river.name,
-                                garamond(14.0), Color32::from_rgb(38, 74, 130));
+                                garamond(14.0 * g.scale as f32), c32(g.color));
                             placed.push(r);
                         }
                     }

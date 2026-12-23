@@ -28,6 +28,9 @@ pub fn text_width(f: &FontRef, text: &str, px: f32, tracking: f32) -> f32 {
 }
 
 fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: bool) {
+    draw_text_halo(img, f, text, cx, cy, px, tracking, color, halo.then_some(HALO))
+}
+fn draw_text_halo(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: f32, tracking: f32, color: [u8;3], halo: Option<[u8;3]>) {
     let w = text_width(f, text, px, tracking) as f64;
     let sf = f.as_scaled(PxScale::from(px));
     let mut x = cx - w/2.0;
@@ -37,8 +40,9 @@ fn draw_text(img: &mut RgbImage, f: &FontRef, text: &str, cx: f64, cy: f64, px: 
         let glyph = gid.with_scale_and_position(PxScale::from(px), ab_glyph::point(x as f32, baseline as f32));
         if let Some(outlined) = f.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
-            let passes: &[(i32,i32,[u8;3])] = if halo {
-                &[(-1,0,HALO),(1,0,HALO),(0,-1,HALO),(0,1,HALO),(0,0,color),(0,0,color)]
+            let halo_col = halo.unwrap_or(color);
+            let passes: &[(i32,i32,[u8;3])] = if halo.is_some() {
+                &[(-1,0,halo_col),(1,0,halo_col),(0,-1,halo_col),(0,1,halo_col),(0,0,color),(0,0,color)]
             } else { &[(0,0,color)] };
             for &(dx,dy,col) in passes {
                 outlined.draw(|gx, gy, cov| {
@@ -187,7 +191,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
     for s in states {
         if let Some((x,y)) = map.state_centroid(s.id) {
             let (sx,sy) = pt(x,y);
-            let px = (30.0*scale.max(0.55)) as f32;
+            let px = (30.0*scale.max(0.55)*layers.label_style.kingdom.scale) as f32;
             let name = s.name.to_uppercase();
             let w = text_width(&f,&name,px,px*0.18) as f64;
             let h = px as f64 + 8.0;
@@ -211,7 +215,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             let (_,lx,ly,overlap) = best.unwrap();
             let cells = stats.get(&s.id).map(|v| v.0).unwrap_or(0);
             if scale < 0.85 && cells < 160 && overlap > (w+10.0)*h*0.30 { continue; }
-            draw_text(img,&f,&name,lx,ly,px,px*0.18,[38,32,26],true);
+            draw_text_halo(img,&f,&name,lx,ly,px,px*0.18,layers.label_style.kingdom.color,
+                layers.label_style.kingdom.halo.then_some(layers.label_style.kingdom.halo_color));
             placed.push(Placed{x:lx,y:ly,w:w+10.0,h});
         }
     }
@@ -225,7 +230,8 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
         if !b.capital && scale < 0.85 { continue; }
         let (sx,sy) = pt(b.x,b.y);
         // Garamond has a small x-height: size up vs Cinzel.
-        let px = if b.capital { (30.0*scale.max(0.55)) as f32 } else { (22.0*scale.max(0.55)) as f32 };
+        let gstyle = if b.capital { layers.label_style.capital } else { layers.label_style.town };
+        let px = (if b.capital { 30.0 } else { 22.0 } * scale.max(0.55) * gstyle.scale) as f32;
         let w = text_width(&gf,&b.name,px,0.3) as f64;
         let h = px as f64 * 0.72;
         let mut cands: Vec<(f64,f64)> = Vec::new();
@@ -267,7 +273,7 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
             lx = lx.clamp(w/2.0 + 14.0, img.width() as f64 - w/2.0 - 14.0);
             ly = ly.clamp(h/2.0 + 14.0, img.height() as f64 - h/2.0 - 14.0);
         }
-        draw_text(img,&gf,&b.name,lx,ly,px,0.3,INK,true);
+        draw_text_halo(img,&gf,&b.name,lx,ly,px,0.3,gstyle.color,gstyle.halo.then_some(gstyle.halo_color));
         placed.push(Placed{x:lx,y:ly,w:w+4.0,h:h+2.0});
     }
 }

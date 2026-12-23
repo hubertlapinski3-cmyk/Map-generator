@@ -3,8 +3,9 @@
 Editor first, generator later. Mac/Windows desktop, pure Rust + egui.
 Azgaar `.map` load **and** save compatibility is a hard requirement,
 verified by reloading edited files in Azgaar v1.163.2 (paint/rename/
-delete, provinces+notes, biome, blank scaffold, pass-12 forms/groups; pass-13/14 pending).
-Skip forever: religions, markers, military, emblems, events/wars.
+delete, provinces+notes, biome, blank scaffold, pass-12 forms/groups,
+pass-13 river/route/culture creation; pass-14/15 pending).
+Skip forever: religions, markers, military, emblems, events/wars, zones (event/hazard layer).
 
 ## Azgaar tool audit (pass 12, vs Azgaar source controllers/)
 
@@ -25,16 +26,16 @@ Map/country-creation tools only. Status is honest: ✅ done,
 | Routes editor | 🟡 | Select/rename/delete, group, **create by points / between towns (cheapest path) + drag point editing** (pass 13, cell links rebuilt). No split/join |
 | Notes editor | ✅ | Kingdom + town notes, Azgaar-verified |
 | Units editor (distance scale) | 🟡 | **Scale + unit editable, saved to settings** (pass 12). No area/height/population units |
-| Style editor / presets | 🟡 | Fixed Islamabad atlas + dark editor, layer toggles incl. **grid + legend** (pass 12), kingdom wash. No per-layer style editing |
-| Labels | 🟡 | Collision-aware kingdom/capital/town labels, inline rename. No label groups/paths |
+| Style editor / presets | 🟡 | Fixed Islamabad atlas + dark editor, layer toggles incl. grid + legend + **relief icons** (pass 15), kingdom wash. No per-layer style editing beyond label style |
+| Labels | 🟡 | Collision-aware labels, inline rename, **per-group size/ink/halo saved to style record** (pass 15). No label paths/curved text |
 | Measure / cell info | 🟡 | Measure in real units; hover readout. No elevation profile |
 | Transform / submap / wrap tools | 🟡 | **Flip/rotate with pack permutation + reference remap, spike-checked, undoable** (pass 14, Azgaar reload pending). No resample/submap/wrap/shift/scale (Azgaar's transform is destructive resampling) |
 | Export PNG / SVG / GeoJSON / JSON | ✅ | Atlas PNG with **labelled legend band**; SVG **honours layer toggles** (pass 13); GeoJSON, JSON. No tiles/print tiling |
 | Save/load .map, autosave, recent | ✅ | Atomic save, round-trip self-check, unknown lines preserved |
-| Religions / markers / military / emblems / wars / chronicle | 🚫 | Hubert: skip |
+| Religions / markers / military / emblems / wars / chronicle / zones | 🚫 | Hubert: skip (zones are event/hazard-adjacent) |
 | Generator (climate→rivers→cultures→states) | ❌ | Later, per spec. Heightmap scaffold is the seed |
 
-## Done so far (passes 1–14)
+## Done so far (passes 1–15)
 
 - [x] Exact pack geometry (JS Delaunator port, ARE outlines byte-exact)
 - [x] Editor shell: docked panels, grouped verb tools, segmented views,
@@ -45,7 +46,8 @@ Map/country-creation tools only. Status is honest: ✅ done,
 - [x] Atlas PNG + SVG + GeoJSON + JSON export
 - [x] River/route create + point editing, culture create/delete (pass 13)
 - [x] World climate/coords editor + exact flip/rotate transform (pass 14)
-- [x] Azgaar reload verification for edit classes through pass 12 (pass 13/14 pending)
+- [x] Relief icons + label style editor + culture-flavoured name generator (pass 15)
+- [x] Azgaar reload verification for edit classes through pass 13 (pass 14/15 pending)
 
 ## Next candidates (in value order)
 

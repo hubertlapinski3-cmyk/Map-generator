@@ -99,6 +99,63 @@ pub fn blend(base: [u8; 3], over: [u8; 3], alpha: f64) -> [u8; 3] {
     out
 }
 
+/// One label group's style: size multiplier vs the editor's base
+/// size, ink colour, and halo (Azgaar text-shadow) on/off + colour.
+/// Saved into the .map style record (labels.groups.*.attrs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelGroupStyle {
+    pub scale: f64,
+    pub color: [u8; 3],
+    pub halo: bool,
+    pub halo_color: [u8; 3],
+}
+impl LabelGroupStyle {
+    pub const fn new(color: [u8; 3]) -> Self {
+        Self { scale: 1.0, color, halo: true, halo_color: [246, 241, 226] }
+    }
+    pub fn valid(&self) -> bool {
+        self.scale.is_finite() && (0.4..=2.5).contains(&self.scale)
+    }
+    pub fn clamped(mut self) -> Self {
+        if !self.scale.is_finite() { self.scale = 1.0; }
+        self.scale = self.scale.clamp(0.4, 2.5);
+        self
+    }
+}
+
+/// Per-group label styles (kingdom/capital/town/river/route).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelStyle {
+    pub kingdom: LabelGroupStyle,
+    pub capital: LabelGroupStyle,
+    pub town: LabelGroupStyle,
+    pub river: LabelGroupStyle,
+    pub route: LabelGroupStyle,
+}
+impl Default for LabelStyle {
+    fn default() -> Self {
+        Self {
+            kingdom: LabelGroupStyle::new([38, 32, 26]),
+            capital: LabelGroupStyle::new([43, 38, 30]),
+            town: LabelGroupStyle::new([43, 38, 30]),
+            river: LabelGroupStyle::new([38, 74, 130]),
+            route: LabelGroupStyle::new([96, 66, 38]),
+        }
+    }
+}
+impl LabelStyle {
+    pub fn clamped(self) -> Self {
+        Self { kingdom: self.kingdom.clamped(), capital: self.capital.clamped(),
+               town: self.town.clamped(), river: self.river.clamped(),
+               route: self.route.clamped() }
+    }
+    pub fn groups_mut(&mut self) -> [(&'static str, &mut LabelGroupStyle); 5] {
+        [("Kingdoms", &mut self.kingdom), ("Capitals", &mut self.capital),
+         ("Towns", &mut self.town), ("Rivers", &mut self.river),
+         ("Routes", &mut self.route)]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Layers {
     pub terrain: bool,
@@ -115,12 +172,14 @@ pub struct Layers {
     pub contours: bool,
     pub grid: bool,
     pub legend: bool,
+    pub relief: bool,
     pub kingdom_alpha: f64,
+    pub label_style: LabelStyle,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, kingdom_alpha: 0.32 }
+        Layers { terrain: true, kingdoms: true, rivers: true, routes: true, towns: true, labels: true, borders: true, cultures: false, biomes: false, provinces: false, hillshade: true, contours: false, grid: false, legend: false, relief: true, kingdom_alpha: 0.32, label_style: LabelStyle::default() }
     }
 }
 
@@ -210,6 +269,233 @@ pub fn shared_edge(a: &crate::map::Cell, b: &crate::map::Cell) -> Option<((f64,f
         }
     }
     if common.len()>=2 { Some((common[0],common[1])) } else { None }
+}
+
+
+/// Relief icon kinds, named exactly as Azgaar's relief types
+/// (model/physical/relief-generator.ts TYPES).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReliefKind {
+    Mount, MountSnow, Vulcan, Hill, Dune, Deciduous, Conifer,
+    ConiferSnow, Acacia, Palm, Grass, Swamp, Cactus, DeadTree,
+}
+impl ReliefKind {
+    pub fn azgaar_type(&self) -> &'static str {
+        match self {
+            Self::Mount => "mount", Self::MountSnow => "mountSnow",
+            Self::Vulcan => "vulcan", Self::Hill => "hill",
+            Self::Dune => "dune", Self::Deciduous => "deciduous",
+            Self::Conifer => "conifer", Self::ConiferSnow => "coniferSnow",
+            Self::Acacia => "acacia", Self::Palm => "palm",
+            Self::Grass => "grass", Self::Swamp => "swamp",
+            Self::Cactus => "cactus", Self::DeadTree => "deadTree",
+        }
+    }
+    pub fn from_azgaar_type(t: &str) -> Option<Self> {
+        Some(match t {
+            "mount" => Self::Mount, "mountSnow" => Self::MountSnow,
+            "vulcan" => Self::Vulcan, "hill" => Self::Hill,
+            "dune" => Self::Dune, "deciduous" => Self::Deciduous,
+            "conifer" => Self::Conifer, "coniferSnow" => Self::ConiferSnow,
+            "acacia" => Self::Acacia, "palm" => Self::Palm,
+            "grass" => Self::Grass, "swamp" => Self::Swamp,
+            "cactus" => Self::Cactus, "deadTree" => Self::DeadTree,
+            _ => return None,
+        })
+    }
+    /// Ink colour for the line-art icon (atlas + GUI + SVG share it).
+    pub fn ink(&self) -> [u8; 3] {
+        match self {
+            Self::Mount | Self::MountSnow | Self::Vulcan | Self::Hill => [92, 70, 52],
+            Self::Dune | Self::Cactus | Self::DeadTree => [150, 116, 64],
+            Self::Grass | Self::Swamp => [74, 110, 58],
+            _ => [52, 92, 52],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliefIcon {
+    pub x: f64,
+    pub y: f64,
+    /// Icon box size in map units (Azgaar `s`).
+    pub size: f64,
+    pub kind: ReliefKind,
+    pub variant: u32,
+}
+
+/// Deterministic per-cell hash (splitmix64) so relief is stable
+/// across frames/exports and identical in GUI, PNG and SVG.
+fn cell_hash(idx: usize, salt: u64) -> u64 {
+    let mut z = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+fn hash01(idx: usize, salt: u64) -> f64 {
+    (cell_hash(idx, salt) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Derived relief icons: Azgaar's height rules (mount >= 71,
+/// snowy when temp <= -1, hill 50..70) override the biome's own
+/// icon pool (weights + density from the .map biome record).
+/// Sparser than Azgaar's Poisson scatter (one icon per selected
+/// cell, jittered) so labels stay readable; no icons on water,
+/// rivers or burg cells. Sorted by bottom edge like Azgaar.
+pub fn relief_icons(map: &MapData) -> Vec<ReliefIcon> {
+    let mut out = Vec::new();
+    for (idx, cell) in map.cells.iter().enumerate() {
+        if !cell.is_land() || cell.river_owner != 0 || cell.burg != 0 {
+            continue;
+        }
+        let roll = hash01(idx, 0xA11CE);
+        let (kind, size, keep) = if cell.height >= 71.0 {
+            let snow = map.cell_temp(idx) <= -1.0;
+            (if snow { ReliefKind::MountSnow } else { ReliefKind::Mount },
+             (20.8 + 0.8 * (cell.height - 71.0)).clamp(20.8, 44.0) * 0.62, 0.85)
+        } else if cell.height >= 50.0 {
+            (ReliefKind::Hill,
+             (8.0 + 0.8 * (cell.height - 50.0)).clamp(8.0, 12.0) * 0.95, 0.45)
+        } else {
+            let Some(biome) = map.biomes.iter().find(|b| b.id == cell.biome) else { continue };
+            if biome.icons.is_empty() || biome.icons_density <= 0.0 { continue; }
+            // Density -> keep probability: forest 120 -> ~0.29,
+            // wetland 250 -> 0.38 cap, desert 27 -> ~0.06.
+            // Sparser than Azgaar's scatter so labels stay readable.
+            let keep = (biome.icons_density / 420.0).clamp(0.03, 0.38);
+            let total: f64 = biome.icons.iter().map(|(_, w)| w.max(0.0)).sum();
+            if total <= 0.0 { continue; }
+            let mut pick = hash01(idx, 0xB10E) * total;
+            let mut chosen = biome.icons[0].0.as_str();
+            for (name, w) in &biome.icons {
+                pick -= w.max(0.0);
+                if pick <= 0.0 { chosen = name.as_str(); break; }
+            }
+            let Some(mut kind) = ReliefKind::from_azgaar_type(chosen) else { continue };
+            if kind == ReliefKind::Conifer && map.cell_temp(idx) < 0.0 {
+                kind = ReliefKind::ConiferSnow;
+            }
+            let size = match kind {
+                ReliefKind::Grass | ReliefKind::Swamp => 7.5,
+                ReliefKind::Dune => 11.0,
+                _ => 10.5,
+            } * (0.85 + hash01(idx, 0x512E) * 0.4);
+            (kind, size, keep)
+        };
+        if roll > keep { continue; }
+        let jx = (hash01(idx, 0x1177) - 0.5) * map.spacing * 0.55;
+        let jy = (hash01(idx, 0x2277) - 0.5) * map.spacing * 0.55;
+        out.push(ReliefIcon {
+            x: cell.x + jx, y: cell.y + jy, size, kind,
+            variant: 1 + (cell_hash(idx, 0x9A11) % 3) as u32,
+        });
+    }
+    out.sort_by(|a, b| (a.y + a.size / 2.0).partial_cmp(&(b.y + b.size / 2.0)).unwrap());
+    out
+}
+
+/// Line-art relief glyph as segments + filled discs in icon-box
+/// coordinates (-0.5..0.5). Shared by raster, GUI and SVG so the
+/// three renderers cannot drift apart.
+pub fn relief_glyph(kind: ReliefKind, variant: u32)
+    -> (Vec<((f64, f64), (f64, f64))>, Vec<((f64, f64), f64)>)
+{
+    let flip = if variant % 2 == 0 { -1.0 } else { 1.0 };
+    let seg = |a: (f64, f64), b: (f64, f64)| ((a.0 * flip, a.1), (b.0 * flip, b.1));
+    match kind {
+        ReliefKind::Mount | ReliefKind::MountSnow | ReliefKind::Vulcan => {
+            let mut v = vec![
+                seg((-0.48, 0.42), (-0.08, -0.42)), seg((-0.08, -0.42), (0.14, 0.02)),
+                seg((0.14, 0.02), (0.34, -0.30)), seg((0.34, -0.30), (0.50, 0.42)),
+                seg((-0.48, 0.42), (0.50, 0.42)),
+                seg((-0.08, -0.42), (0.02, 0.10)), seg((0.02, 0.10), (0.14, 0.02)),
+            ];
+            if kind == ReliefKind::MountSnow {
+                v.push(seg((-0.20, -0.18), (-0.08, -0.42)));
+                v.push(seg((-0.08, -0.42), (0.03, -0.16)));
+                v.push(seg((-0.20, -0.18), (-0.12, -0.10)));
+                v.push(seg((-0.12, -0.10), (-0.04, -0.20)));
+                v.push(seg((-0.04, -0.20), (0.03, -0.16)));
+            }
+            if kind == ReliefKind::Vulcan {
+                v.push(seg((-0.08, -0.42), (-0.16, -0.52)));
+                v.push(seg((0.02, -0.44), (0.06, -0.54)));
+            }
+            (v, vec![])
+        }
+        ReliefKind::Hill => (vec![
+            seg((-0.48, 0.34), (-0.28, 0.02)), seg((-0.28, 0.02), (-0.05, -0.16)),
+            seg((-0.05, -0.16), (0.22, 0.02)), seg((0.22, 0.02), (0.48, 0.34)),
+            seg((-0.20, 0.34), (-0.02, 0.10)), seg((-0.02, 0.10), (0.20, 0.34)),
+        ], vec![]),
+        ReliefKind::Conifer | ReliefKind::ConiferSnow => (vec![
+            seg((0.0, -0.48), (-0.30, 0.02)), seg((-0.30, 0.02), (0.30, 0.02)),
+            seg((0.30, 0.02), (0.0, -0.48)),
+            seg((-0.38, 0.30), (0.38, 0.30)),
+            seg((-0.30, 0.02), (-0.38, 0.30)), seg((0.30, 0.02), (0.38, 0.30)),
+            seg((0.0, 0.30), (0.0, 0.48)),
+        ], if kind == ReliefKind::ConiferSnow { vec![((0.0, -0.44), 0.07)] } else { vec![] }),
+        ReliefKind::Deciduous => (vec![
+            seg((0.0, 0.10), (0.0, 0.48)),
+            seg((0.0, 0.22), (-0.18, 0.02)), seg((0.0, 0.18), (0.18, -0.02)),
+        ], vec![((0.0, -0.16), 0.30), ((-0.22, 0.02), 0.19), ((0.22, 0.02), 0.19)]),
+        ReliefKind::Acacia => (vec![
+            seg((0.0, 0.48), (-0.06, 0.02)), seg((-0.06, 0.02), (-0.34, -0.18)),
+            seg((-0.06, 0.02), (0.30, -0.20)), seg((-0.44, -0.24), (0.44, -0.24)),
+            seg((-0.44, -0.24), (-0.30, -0.34)), seg((0.44, -0.24), (0.28, -0.34)),
+            seg((-0.30, -0.34), (0.28, -0.34)),
+        ], vec![]),
+        ReliefKind::Palm => (vec![
+            seg((-0.08, 0.48), (0.02, -0.10)),
+            seg((0.02, -0.10), (-0.42, -0.34)), seg((0.02, -0.10), (-0.20, -0.44)),
+            seg((0.02, -0.10), (0.16, -0.46)), seg((0.02, -0.10), (0.44, -0.30)),
+            seg((0.02, -0.10), (0.40, -0.02)),
+        ], vec![((0.02, -0.08), 0.06)]),
+        ReliefKind::Grass => (vec![
+            seg((-0.24, 0.42), (-0.34, -0.18)), seg((-0.08, 0.42), (-0.10, -0.34)),
+            seg((0.08, 0.42), (0.16, -0.28)), seg((0.24, 0.42), (0.38, -0.12)),
+            seg((0.0, 0.42), (0.02, -0.42)),
+        ], vec![]),
+        ReliefKind::Swamp => (vec![
+            seg((-0.30, 0.42), (-0.30, -0.28)), seg((0.0, 0.42), (0.0, -0.42)),
+            seg((0.30, 0.42), (0.30, -0.22)),
+            seg((-0.44, 0.42), (0.44, 0.42)),
+        ], vec![((-0.30, -0.34), 0.07), ((0.0, -0.46), 0.07), ((0.30, -0.28), 0.07)]),
+        ReliefKind::Dune => (vec![
+            seg((-0.48, 0.34), (-0.16, -0.08)), seg((-0.16, -0.08), (0.20, -0.16)),
+            seg((0.20, -0.16), (0.48, 0.34)),
+            seg((-0.30, 0.34), (0.02, 0.02)), seg((0.02, 0.02), (0.34, 0.34)),
+        ], vec![]),
+        ReliefKind::Cactus => (vec![
+            seg((0.0, 0.46), (0.0, -0.40)),
+            seg((0.0, 0.02), (-0.28, 0.02)), seg((-0.28, 0.02), (-0.28, -0.24)),
+            seg((0.0, -0.14), (0.28, -0.14)), seg((0.28, -0.14), (0.28, -0.36)),
+        ], vec![]),
+        ReliefKind::DeadTree => (vec![
+            seg((0.0, 0.48), (0.02, -0.20)),
+            seg((0.02, -0.05), (-0.34, -0.34)), seg((0.02, -0.18), (0.32, -0.42)),
+            seg((-0.16, -0.20), (-0.22, -0.44)), seg((0.18, -0.30), (0.36, -0.24)),
+        ], vec![]),
+    }
+}
+
+fn draw_relief(img: &mut RgbImage, map: &MapData, scale: f64, margin: f64, top: f64) {
+    for icon in relief_icons(map) {
+        let (cx, cy) = (margin + icon.x * scale, top + icon.y * scale);
+        let s = icon.size * scale;
+        if cx < -s || cy < -s || cx > img.width() as f64 + s || cy > img.height() as f64 + s {
+            continue;
+        }
+        let ink = icon.kind.ink();
+        let (segs, discs) = relief_glyph(icon.kind, icon.variant);
+        for (a, b) in &segs {
+            line_w(img, (cx + a.0 * s, cy + a.1 * s), (cx + b.0 * s, cy + b.1 * s),
+                   ink, 0.72 * scale.max(0.55));
+        }
+        for (c, rad) in &discs {
+            disc(img, cx + c.0 * s, cy + c.1 * s, rad * s, ink);
+        }
+    }
 }
 
 /// Render the map to a PNG at `scale` pixels per map unit.
@@ -327,6 +613,9 @@ pub fn render_image(map: &MapData, layers: Layers, scale: f64, atlas: bool) -> R
                 }
             }
         }
+    }
+    if layers.relief {
+        draw_relief(&mut img, map, scale, margin, top);
     }
     if layers.routes {
         for route in map.active_routes() {

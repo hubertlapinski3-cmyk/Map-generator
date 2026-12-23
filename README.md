@@ -23,7 +23,7 @@ Design research: [docs/DESIGN.md](docs/DESIGN.md) · Roadmap: [docs/ROADMAP.md](
 
 ![ARE atlas export](docs/are-atlas.png)
 
-Working now (v0.14, pass 14):
+Working now (v0.15, pass 15):
 
 - `.map` parser: header, settings, grid, states, burgs, cultures,
   rivers, routes, pack cell arrays (biome/burg/culture/population/state/…)
@@ -72,7 +72,8 @@ Working now (v0.14, pass 14):
   recomputes aggregates/poles (Azgaar redraws from data on load).
   Edited files reload-verified in Azgaar v1.163.2: paint/rename/
   delete, provinces+notes, biome paint, blank scaffold, state
-  forms/groups (pass-13/14 reload verification pending)
+  forms/groups, river/route/culture creation (pass-14/15 reload
+  verification pending)
 - World editor: climate (equator/pole temperatures, precipitation,
   winds) + coordinates (lat/lon frame, map size/shifts), optional
   temperature/precipitation recompute and opt-in biome re-derivation
@@ -81,6 +82,19 @@ Working now (v0.14, pass 14):
   + reference remapping, integrity + outline-spike checked, with
   undo — unlike Azgaar's destructive resample transform
   (Azgaar reload of pass-14 files pending)
+- Relief icons layer (GUI/atlas/SVG): mountains/hills by height,
+  trees/grass/swamp/dunes/cacti by biome icon pool + density,
+  Azgaar type names, deterministic; derived live, sparser than
+  Azgaar's scatter so labels stay readable. Azgaar's stored relief
+  record is preserved untouched (may be stale after terrain edits)
+- Label style editor: size/ink/halo per group (kingdoms, capitals,
+  towns, rivers, routes), parsed from and saved into the .map
+  style record; untouched maps keep the record byte-identical
+- Name generator: culture-flavoured syllable sets (fjord, highland,
+  riverine, southern, desert, northern, coastal, steppe, forest)
+  for kingdoms/towns/cultures/rivers, placeholder-only bulk rename
+  with preview, seed, uniqueness and undo
+  (CLI: `--generate-names in.map [seed]` preview)
 
 ## Usage
 
