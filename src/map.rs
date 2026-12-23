@@ -1193,6 +1193,13 @@ impl MapData {
             let c = &self.cells[cell];
             (c.x, c.y, c.state, c.culture)
         };
+        // Moving into a kingdom that already has a town with this
+        // name would create a same-kingdom duplicate: refuse.
+        if let Some(b) = self.burgs.iter().find(|b| b.id == id && !b.removed) {
+            if b.state != state && self.town_name_taken(&b.name.clone(), state, id) {
+                return false;
+            }
+        }
         let mut moved = false;
         if let Some(b) = self.burgs.iter_mut().find(|b| b.id == id && !b.removed) {
             b.cell = cell;
@@ -1889,15 +1896,17 @@ impl ScaffoldAspect {
         let (w, h) = self.dimensions(img);
         let img_a = img.width as f64 / img.height.max(1) as f64;
         let out_a = w / h;
-        let warning = match self {
+        let warning = if !(0.01..=0.95).contains(&img.land_fraction()) {
+            Some(format!("Land fraction {:.0}% — a new map needs 1-95% land; Create will refuse.", img.land_fraction() * 100.0))
+        } else { match self {
             ScaffoldAspect::PreserveImage if !(1.0 / 3.0..=3.0).contains(&img_a) => Some(format!(
                 "Image aspect {img_a:.2} is extreme — canvas clamped to {w:.0}x{h:.0} (max 3:1), so the doodle will stretch.")),
             ScaffoldAspect::PreserveImage => None,
             _ if (out_a / img_a - 1.0).abs() > 0.05 => Some(format!(
                 "Image aspect {img_a:.2} stretched to {out_a:.2} for this shape — landforms will distort. Match image keeps proportions.")),
             _ => None,
-        };
-        (w, h, warning)
+        } };
+        (w.trunc(), h.trunc(), warning)
     }
 }
 

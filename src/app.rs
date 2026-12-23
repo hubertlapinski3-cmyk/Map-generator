@@ -384,7 +384,43 @@ impl App {
         }
     }
 
+    /// Commit an in-progress inspector rename before Save/Undo so
+    /// the file/undo stack never races the buffer. Duplicate/empty
+    /// buffers are dropped (old name kept), matching blur refusal.
+    fn commit_pending_rename(&mut self) {
+        let Some((kind, id, _original, buffer)) = self.rename_session.take() else { return };
+        let name = buffer.trim().to_string();
+        if name.is_empty() { return; }
+        let Some(map) = &mut self.map else { return };
+        if map.name_taken(&kind, &name, id) {
+            self.status = format!("Rename refused (duplicate) — kept old name");
+            return;
+        }
+        let snap = map.snapshot();
+        let mut changed = false;
+        match kind.as_str() {
+            "kingdom" => if let Some(x) = map.states.iter_mut().find(|x| x.id == id) {
+                if x.full_name == x.name || x.full_name.ends_with(&x.name) {
+                    x.full_name = x.full_name.replace(&x.name.clone(), &name);
+                }
+                changed = x.name != name; x.name = name;
+            },
+            "town" => if let Some(x) = map.burgs.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
+            "province" => if let Some(x) = map.provinces.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
+            "culture" => if let Some(x) = map.cultures.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
+            "river" => if let Some(x) = map.rivers.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
+            "route" => if let Some(x) = map.routes.iter_mut().find(|x| x.id == id) { changed = x.name != name; x.name = name; },
+            _ => {}
+        }
+        if changed {
+            push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
+            self.dirty = true;
+            self.duplicate_cache = map.duplicate_names();
+        }
+    }
+
     fn save(&mut self) {
+        self.commit_pending_rename();
         match self.path.clone() {
             Some(p) => self.save_to(p),
             None => self.save_as(),
@@ -512,6 +548,7 @@ impl App {
     }
 
     fn do_undo(&mut self) {
+        self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.undo.pop()) {
             self.redo.push(map.snapshot());
             map.restore(&snap);
@@ -522,6 +559,7 @@ impl App {
     }
 
     fn do_redo(&mut self) {
+        self.commit_pending_rename();
         if let (Some(map), Some(snap)) = (&mut self.map, self.redo.pop()) {
             self.undo.push(map.snapshot());
             map.restore(&snap);
@@ -706,39 +744,43 @@ fn swatches(ui: &mut egui::Ui, current: [u8;3]) -> Option<[u8;3]> {
 enum RenameOutcome { Unchanged, Accepted(String), Duplicate(String), Cancelled }
 /// Inspector rename field: commit-on-blur/Enter, never per-keystroke
 /// (the map, search and labels keep the old name while typing).
-/// A name colliding within its kind (towns: within its kingdom) is
+/// Buffer+original live in egui temp data keyed by (kind, id), so
+/// switching directly between fields commits the first and never
+/// kills the second. A colliding name (towns: same kingdom) is
 /// refused and the original restored. Esc cancels.
 /// Returns (gained_focus, outcome).
 fn rename_field(ui: &mut egui::Ui, map: &MapData, kind: &str, id: u32, current: &str,
                 session: &mut Option<(String, u32, String, String)>)
     -> (bool, RenameOutcome) {
-    // Buffer lives in the session so it survives frames; a session
-    // for another field is replaced when this one gains focus.
-    let mut buffer = match session.as_ref() {
-        Some((k, i, _, buf)) if k == kind && *i == id => buf.clone(),
-        _ => current.to_string(),
-    };
+    let key = egui::Id::new(("rename-buffer", kind, id));
+    let stored: Option<(String, String)> = ui.ctx().data(|d| d.get_temp(key));
+    let (original, mut buffer) = stored.unwrap_or_else(|| (current.to_string(), current.to_string()));
     let resp = ui.text_edit_singleline(&mut buffer);
     if resp.gained_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(key, (current.to_string(), buffer.clone())));
         *session = Some((kind.to_string(), id, current.to_string(), buffer.clone()));
-    } else if let Some((k, i, _, buf)) = session.as_mut() {
-        if k == kind && *i == id { *buf = buffer.clone(); }
+    } else if resp.has_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(key, (original.clone(), buffer.clone())));
+        *session = Some((kind.to_string(), id, original.clone(), buffer.clone()));
     }
     if !resp.lost_focus() {
         return (resp.gained_focus(), RenameOutcome::Unchanged);
     }
-    // Blur or Enter: commit point. Esc cancels (global handler also
-    // restores; name was never mutated while typing).
-    let original = session.as_ref()
-        .filter(|(k, i, _, _)| k == kind && *i == id)
-        .map(|(_, _, o, _)| o.clone())
-        .unwrap_or_else(|| current.to_string());
-    *session = None;
+    // Blur or Enter: commit point. Clear only OUR stored buffer and
+    // only a session that matches this field.
+    ui.ctx().data_mut(|d| d.remove::<(String, String)>(key));
+    if session.as_ref().map(|(k, i, _, _)| k == kind && *i == id).unwrap_or(false) {
+        *session = None;
+    }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         return (false, RenameOutcome::Cancelled);
     }
     let name = buffer.trim().to_string();
-    if name == original {
+    if name == current.trim() {
+        // Already committed externally (Save/Undo clicked while
+        // editing): do not commit twice.
+        (false, RenameOutcome::Unchanged)
+    } else if name == original.trim() {
         (false, RenameOutcome::Unchanged)
     } else if name.is_empty() || map.name_taken(kind, &name, id) {
         (false, RenameOutcome::Duplicate(original))
@@ -1109,7 +1151,7 @@ impl eframe::App for App {
                 });
         }
         if self.show_help {
-            egui::Window::new("Shortcuts").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Shortcuts").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 for (k, v) in [
                     ("V B C H T F I M L R U P E", "Tools: Select, Kingdom, Culture, Height, Towns, Fill, Pick, Measure, Label, River, Route, Province, Biome"),
                     ("Space+drag / middle-drag", "Pan"),
@@ -1133,7 +1175,7 @@ impl eframe::App for App {
             });
         }
         if let Some(id) = self.confirm_delete_kingdom {
-            egui::Window::new("Delete kingdom?").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Delete kingdom?").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Territory becomes Neutrals, towns stay. Undo can bring it back.");
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
@@ -1158,7 +1200,7 @@ impl eframe::App for App {
             });
         }
         if self.confirm_close {
-            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save before closing?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1189,7 +1231,7 @@ impl eframe::App for App {
             });
         }
         if let Some(target) = self.pending_open.clone() {
-            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save current map before opening another?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1215,7 +1257,7 @@ impl eframe::App for App {
             });
         }
         if self.pending_scaffold {
-            egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Unsaved changes").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label("Save current map before creating a new one from the heightmap?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Save").clicked() {
@@ -1239,7 +1281,7 @@ impl eframe::App for App {
             let is_sample = self.path.is_none();
             // Centered modal + scrim, sans, no duplicate metrics.
             let screen = ctx.content_rect();
-            egui::Window::new("Welcome")
+            egui::Window::new("Welcome").order(egui::Order::Foreground)
                 .collapsible(false).resizable(false).title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(&ctx, |ui| {
@@ -1284,7 +1326,7 @@ impl eframe::App for App {
                     self.heightmap_texture = Some(ctx.load_texture("heightmap-preview", image, egui::TextureOptions::LINEAR));
                 }
             }
-            egui::Window::new("Import heightmap").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Import heightmap").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 if let Some(hm) = &self.heightmap {
                     ui.label(egui::RichText::new(hm.summary()).strong());
                     ui.label(egui::RichText::new(
@@ -1381,7 +1423,7 @@ impl eframe::App for App {
             }
         }
         if let Some((path, auto)) = self.pending_recovery.clone() {
-            egui::Window::new("Recovery autosave found").collapsible(false).resizable(false).show(&ctx, |ui| {
+            egui::Window::new("Recovery autosave found").order(egui::Order::Foreground).collapsible(false).resizable(false).show(&ctx, |ui| {
                 ui.label(format!("An autosave newer than {} exists.", path.display()));
                 ui.horizontal(|ui| {
                     if primary(ui, "Restore autosave").clicked() {
@@ -1413,7 +1455,7 @@ impl eframe::App for App {
 impl App {
     fn untitled_recovery_modal(&mut self, ctx: &egui::Context) {
         if let Some(auto) = self.pending_untitled_recovery.clone() {
-            egui::Window::new("Unsaved world found").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Unsaved world found").order(egui::Order::Foreground).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label("A previous session left an unsaved scaffold world. Restore it?");
                 ui.horizontal(|ui| {
                     if primary(ui, "Restore").clicked() {
@@ -1444,6 +1486,16 @@ impl App {
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
+        // Duplicate banner stays live: painting/moving can create a
+        // same-kingdom duplicate after load. A changed set re-shows
+        // a dismissed banner.
+        if let Some(map) = &self.map {
+            let now = map.duplicate_names();
+            if now != self.duplicate_cache {
+                self.duplicate_cache = now;
+                self.duplicates_dismissed = false;
+            }
+        }
         // Tool/selection cards scroll; Layers stays fixed at the bottom.
         // Short windows: layers shrink and scroll internally instead of
         // pushing the inspector content under/over them.
@@ -1461,7 +1513,8 @@ impl App {
                 let mut jump: Option<(f64, f64)> = None;
                 if let Some(map) = &self.map {
                     for b in map.active_burgs().filter(|b| b.name.to_lowercase().contains(&q)).take(8) {
-                        if ui.button(format!("⌂ {} {}", b.name, if b.capital { "(capital)" } else { "" })).clicked() {
+                        let kingdom = map.states.iter().find(|s| s.id == b.state).map(|s| s.name.as_str()).unwrap_or("Neutrals");
+                        if ui.button(format!("⌂ {} ({}){}", b.name, kingdom, if b.capital { " · capital" } else { "" })).clicked() {
                             self.selected_burg = Some(b.id);
                             jump = Some((b.x, b.y));
                         }
@@ -2151,8 +2204,8 @@ impl App {
                 changed |= cols[1].checkbox(&mut self.layers.routes, "Routes").changed();
                 changed |= cols[1].checkbox(&mut self.layers.towns, "Towns").changed();
                 changed |= cols[1].checkbox(&mut self.layers.labels, "Labels").changed();
-                cols[1].checkbox(&mut self.layers.contours, "Contours");
-                cols[1].checkbox(&mut self.layers.hillshade, "Hillshade");
+                changed |= cols[1].checkbox(&mut self.layers.contours, "Contours").changed();
+                changed |= cols[1].checkbox(&mut self.layers.hillshade, "Hillshade").changed();
             });
             // Wash priority is exclusive; say so instead of surprising.
             let wash = if self.layers.biomes { Some("Biomes wash overrides cultures/provinces/kingdoms") }
@@ -2339,7 +2392,7 @@ impl App {
                                 } else {
                                     self.new_town_name.trim().to_string()
                                 };
-                                let dup = map.name_taken("town", &name, 0);
+                                let dup = map.nearest_land_cell(mx, my).map(|ci| map.town_name_taken(&name, map.cells[ci].state, 0)).unwrap_or(false);
                                 self.selected_burg = map.add_burg(mx, my, name.clone());
                                 if self.selected_burg.is_some() {
                                     push_snapshot_raw(&mut self.undo, &mut self.redo, snap);
@@ -2742,11 +2795,12 @@ impl App {
                     for off in offsets {
                         let pos = base + off;
                         let r = egui::Rect::from_center_size(pos, tsize + Vec2::new(8.0, 4.0));
-                        let overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum::<f32>()
+                        let label_overlap: f32 = placed.iter().map(|p| overlap_area(*p, r)).sum();
+                        let overlap: f32 = label_overlap
                             + dot_obstacles.iter().map(|p| overlap_area(*p, r)).sum::<f32>() * 3.0;
                         let score = overlap * 4.0 + overflow(r) * 40.0 + off.length() * 1.5 + water_fraction(r) * 1500.0;
                         if best.map(|(bs, _, _, _)| score < bs).unwrap_or(true) {
-                            best = Some((score, pos, r, overlap));
+                            best = Some((score, pos, r, label_overlap));
                         }
                     }
                     let (_, pos, label_rect, overlap) = best.unwrap();
@@ -2876,7 +2930,7 @@ impl App {
         if let Some(edit) = &mut self.label_edit {
             let area = egui::Area::new(egui::Id::new("label-edit"))
                 .fixed_pos(edit.pos + Vec2::new(10.0, -14.0))
-                .order(egui::Order::Foreground);
+                .order(egui::Order::Middle);
             let mut commit = false;
             let mut cancel = false;
             area.show(ui.ctx(), |ui| {

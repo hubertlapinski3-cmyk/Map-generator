@@ -168,11 +168,15 @@ pub fn draw_atlas(img: &mut RgbImage, map: &MapData, layers: Layers, scale: f64,
                             (0.0,-68.0),(0.0,68.0),(-110.0,-34.0),(110.0,-34.0),
                             (-110.0,34.0),(110.0,34.0),(-110.0,0.0),(110.0,0.0)] {
                 let (lx,ly) = (sx+dx*scale.max(0.6), sy+dy*scale.max(0.6));
-                let overlap = overlap_area(&placed,lx,ly,w+10.0,h)
+                let label_overlap = overlap_area(&placed,lx,ly,w+10.0,h);
+                let overlap = label_overlap
                     + overlap_area(&dot_obstacles,lx,ly,w+10.0,h) * 8.0;
-                let score = overlap*4.0 + (dx*dx+dy*dy).sqrt()*1.5;
+                let over = (margin - (lx - w/2.0)).max(0.0) + ((lx + w/2.0) - (margin + map.width*scale)).max(0.0)
+                    + (top - (ly - h/2.0)).max(0.0) + ((ly + h/2.0) - (top + map.height*scale)).max(0.0);
+                let score = overlap*4.0 + (dx*dx+dy*dy).sqrt()*1.5
+                    + land_grid.water_fraction(lx, ly, w, h) * 1500.0 + over * 40.0;
                 if best.map(|(bs,_,_,_)| score<bs).unwrap_or(true) {
-                    best = Some((score,lx,ly,overlap));
+                    best = Some((score,lx,ly,label_overlap));
                 }
             }
             let (_,lx,ly,overlap) = best.unwrap();
