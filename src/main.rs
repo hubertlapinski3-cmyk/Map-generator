@@ -9,6 +9,7 @@
 mod app;
 mod bundle;
 mod export_job;
+mod icon_data;
 mod icons;
 mod delaunay_js;
 mod earth;
@@ -997,7 +998,7 @@ fn main() -> ExitCode {
 
         _ => {
             let initial = args.first().map(PathBuf::from);
-            let icon = image::load_from_memory(include_bytes!("../assets/icon/icon-256.png"))
+            let icon = image::load_from_memory(&icon_data::icon_png())
                 .map(|img| {
                     let rgba = img.to_rgba8();
                     let (width, height) = rgba.dimensions();

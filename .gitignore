@@ -3,4 +3,5 @@
 !tests/*.map
 !assets/*.map
 *.png
+!assets/icon/*.png
 .DS_Store
